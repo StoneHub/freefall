@@ -59,10 +59,50 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
 
             assert not commands
             assert session.job.done() and session.transcription.done()
-            assert session.describe(session.tasks.get(task["task_id"]))["state"] == "stopped"
+            desc = session.describe(session.tasks.get(task["task_id"]))
+            assert desc["state"] == "stopped"
+            expected = "Stopped: interrupted by user input" if scope == "user-input" else "Stopped by user (Esc)"
+            assert desc["notes"] == [expected]
             assert not session.pending and not session.turn_busy()
         finally:
             settled.set()
+            await session.close()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [
+        ("user-input", "Stopped: interrupted by user input"),
+        ("escape", "Stopped by user (Esc)"),
+    ],
+)
+def test_nack_records_task_note_and_logs_to_stderr(capsys, scope, expected):
+    async def run():
+        sent = []
+
+        async def send(raw):
+            sent.append(json.loads(raw))
+
+        session = Session(Config(provider="fake", decider="fake", stt="fake"), ws=SimpleNamespace(send=send))
+        try:
+            await session.receive(frame())
+            task = await session.start("open settings", user=True)
+            await asyncio.sleep(0)
+            await session.receive(
+                json.dumps({"type": "computer.input.nack", "data": {"scope": scope, "cmd_ids": [], "released": []}})
+            )
+            stopped_updates = [
+                ev["data"]
+                for ev in sent
+                if ev["type"] == "task.updated"
+                and ev["data"]["task_id"] == task["task_id"]
+                and ev["data"]["state"] == "stopped"
+            ]
+            assert stopped_updates and stopped_updates[-1]["notes"] == [expected]
+            assert f"task {task['task_id']} stopped: {expected}" in capsys.readouterr().err
+        finally:
             await session.close()
 
     asyncio.run(asyncio.wait_for(run(), 3))

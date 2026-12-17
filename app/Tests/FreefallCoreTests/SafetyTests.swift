@@ -110,6 +110,35 @@ import Testing
         #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1), agentBusy: true) == .interrupt)
     }
 
+    @Test func releasingTalkModifierAfterEndAudioDoesNotInterrupt() {
+        let control = Shortcut.Modifier.control.eventFlag
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1, flags: control), agentBusy: false) == .ignore)
+        a.ignoreRelease(of: Shortcut.defaultTalk.eventFlagsMask)
+        // Releasing the talk shortcut's modifier right as Thinking starts does not cancel the task.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: 0), agentBusy: true) == .ignore)
+        // Once released, a fresh press and release of the same modifier both interrupt normally.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 3, flags: control), agentBusy: true) == .interrupt)
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 4, flags: 0), agentBusy: true) == .interrupt)
+    }
+
+    @Test func releasingUnrelatedOrPressingNewModifierStillInterrupts() {
+        let control = Shortcut.Modifier.control.eventFlag
+        let command = Shortcut.Modifier.cmd.eventFlag
+        var a = InputArbiter()
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 1, flags: control | command), agentBusy: false) == .ignore)
+        a.ignoreRelease(of: control)
+        // Releasing a modifier that was not part of the talk shortcut still interrupts.
+        #expect(a.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: control), agentBusy: true) == .interrupt)
+
+        var b = InputArbiter()
+        #expect(b.observe(ObservedInput(kind: .flagsChanged, time: 1, flags: control), agentBusy: false) == .ignore)
+        b.ignoreRelease(of: control)
+        // Pressing a new modifier while still holding the talk modifier interrupts and clears the ignore mask.
+        #expect(b.observe(ObservedInput(kind: .flagsChanged, time: 2, flags: control | command), agentBusy: true) == .interrupt)
+        #expect(b.observe(ObservedInput(kind: .flagsChanged, time: 3, flags: command), agentBusy: true) == .interrupt)
+    }
+
     @Test func smallMouseJitterDoesNotInterrupt() {
         var a = InputArbiter()
         let d = run(&a, [

@@ -107,11 +107,22 @@ public struct InputArbiter: Sendable {
     /// Modifier state from the last untagged `flagsChanged` event that
     /// carried one; nothing held at start.
     public private(set) var lastFlags: UInt64 = 0
+    /// Modifiers still held from the push-to-talk shortcut when talk ended:
+    /// releasing them does not count as a user takeover.
+    private var ignoredReleaseMask: UInt64 = 0
 
     public init() {}
 
     public init(tolerance: PointerTolerance) {
         apply(tolerance)
+    }
+
+    /// Ignore the upcoming release of `modifiers` that are currently held
+    /// (e.g. the push-to-talk shortcut's modifier key released right after
+    /// the main key). Pressing any new modifier, or releasing a modifier
+    /// outside this mask, still interrupts.
+    public mutating func ignoreRelease(of modifiers: UInt64) {
+        ignoredReleaseMask |= modifiers & lastFlags
     }
 
     /// Use the motion rule of `t`. `.standard` is the rule above with its
@@ -126,9 +137,16 @@ public struct InputArbiter: Sendable {
     public mutating func observe(_ e: ObservedInput, agentBusy: Bool) -> Decision {
         if e.isOurs { return .ignore }
         if e.kind == .flagsChanged, let f = e.flags {
-            let unchanged = f == lastFlags
+            let prev = lastFlags
             lastFlags = f
-            if unchanged { return .ignore }
+            if f == prev { return .ignore }
+            let added = f & ~prev
+            let removed = prev & ~f
+            if added == 0, removed != 0, (removed & ~ignoredReleaseMask) == 0 {
+                ignoredReleaseMask &= ~removed
+                return .ignore
+            }
+            ignoredReleaseMask = 0
         }
         if e.kind == .keyDown, e.keyCode == Keys.escapeKeyCode {
             lastUserInput = e.time
