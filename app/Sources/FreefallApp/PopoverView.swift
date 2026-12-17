@@ -160,32 +160,71 @@ struct PopoverView: View {
         }
     }
 
+    static func micSymbol(listening: Bool) -> String {
+        listening ? "stop.fill" : "mic.fill"
+    }
+
+    static func micHelp(listening: Bool, shortcut: String) -> String {
+        listening ? "Click to stop listening" : "Click to talk, or hold \(shortcut)"
+    }
+
+    static func askPlaceholder(listening: Bool) -> String {
+        listening ? "Listening…" : "Ask Freefall to do something"
+    }
+
+    private var listeningRing: some View {
+        Group {
+            if Theme.Motion.reduce {
+                Circle()
+                    .stroke(P.canopy.opacity(0.45), lineWidth: 1.6)
+                    .scaleEffect(1.20)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
+                    let pulse = 0.5 - 0.5 * cos(ctx.date.timeIntervalSinceReferenceDate * 4.2)
+                    Circle()
+                        .stroke(P.canopy.opacity(0.60 - 0.35 * pulse), lineWidth: 1.5)
+                        .scaleEffect(1.08 + 0.18 * pulse)
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
     var askField: some View {
-        HStack(spacing: 8) {
+        let borderColor = state.listening ? P.canopy : (askFocused ? P.canopy.opacity(0.6) : P.hairline)
+        return HStack(spacing: 8) {
             Button { state.listening ? state.stopListening() : state.startListening() } label: {
                 ZStack {
+                    if state.listening { listeningRing }
                     Circle().fill(state.listening ? P.canopy : Color.clear)
                     Circle().stroke(state.listening ? Color.clear : P.canopy, lineWidth: 1.2)
-                    Image(systemName: "mic.fill").font(.system(size: 11, weight: .semibold))
+                    Image(systemName: Self.micSymbol(listening: state.listening))
+                        .font(.system(size: state.listening ? 9.5 : 11, weight: .semibold))
                         .foregroundStyle(state.listening ? .white : P.canopy)
                 }
                 .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(state.listening ? "Stop listening" : "Talk")
-            .help("Talk: hold \(state.companion.talk.display)")
-            TextField("Ask Freefall to do something", text: $state.draft)
+            .help(Self.micHelp(listening: state.listening, shortcut: state.companion.talk.display))
+            TextField(Self.askPlaceholder(listening: state.listening), text: $state.draft)
                 .textFieldStyle(.plain)
                 .font(T.body)
                 .foregroundStyle(P.ink)
                 .focused($askFocused)
                 .onSubmit { state.ask(state.draft) }
+            if state.listening {
+                Text("Click to stop")
+                    .font(T.caption)
+                    .foregroundStyle(P.ink2)
+                    .lineLimit(1)
+            }
         }
         .padding(.leading, 6)
         .padding(.trailing, 8)
         .frame(height: 40)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.field).fill(P.surfaceSunken))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field).stroke(askFocused ? P.canopy.opacity(0.6) : P.hairline, lineWidth: askFocused ? 1.5 : 0.5))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field).stroke(borderColor, lineWidth: (state.listening || askFocused) ? 1.5 : 0.5))
     }
 
     /// The talk shortcut, in words, right under the field (users asked for a

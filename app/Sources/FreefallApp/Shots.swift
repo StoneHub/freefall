@@ -29,7 +29,7 @@ enum Shots {
         let state = sample()
         let w: NSWindow
         switch name {
-        case "popover", "popover-demo":
+        case "popover", "popover-demo", "popover-listening":
             if name == "popover-demo" {  // the Demo model with a Codex CLI signed in
                 state.provider = "Demo"
                 state.model = "demo"
@@ -37,6 +37,9 @@ enum Shots {
                 state.tasks = []
                 state.chatgptSignIn = .chatgpt
                 state.keyIsSaved = { _ in false }
+            } else if name == "popover-listening" {
+                state.listening = true
+                state.label = .listening
             }
             let host = NSHostingView(rootView: PopoverView(state: state)
                 .background(P.surface)

@@ -67,3 +67,13 @@ import Testing
     state.tasks = []
     #expect(try await settle(overflow: false) == idle)
 }
+
+@MainActor
+@Test func popoverMicReflectsIdleAndListeningStates() {
+    #expect(PopoverView.micSymbol(listening: false) == "mic.fill")
+    #expect(PopoverView.micSymbol(listening: true) == "stop.fill")
+    #expect(PopoverView.micHelp(listening: false, shortcut: "⌃Space") == "Click to talk, or hold ⌃Space")
+    #expect(PopoverView.micHelp(listening: true, shortcut: "⌃Space") == "Click to stop listening")
+    #expect(PopoverView.askPlaceholder(listening: false) == "Ask Freefall to do something")
+    #expect(PopoverView.askPlaceholder(listening: true) == "Listening…")
+}
