@@ -293,8 +293,8 @@ public final class ClientSession {
             let t = makeTap(clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
-            t.onDecision = { [weak self] d, _ in
-                DispatchQueue.main.async { self?.userInput(d) }
+            t.onDecision = { [weak self] d, input in
+                DispatchQueue.main.async { self?.userInput(d, input: input) }
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -1507,12 +1507,12 @@ public final class ClientSession {
 
     // MARK: - Stop paths
 
-    func userInput(_ d: InputArbiter.Decision) {
+    func userInput(_ d: InputArbiter.Decision, input: ObservedInput? = nil) {
         switch d {
         case .ignore: return
-        case .interrupt: halt(nack: .userInput)
+        case .interrupt: halt(nack: .userInput, trigger: input)
         case .killAll:
-            halt(nack: .escape)
+            halt(nack: .escape, trigger: input)
             stopped = true
             overlay?.model.set(state: .paused, text: "Stopped")
         }
@@ -1523,8 +1523,21 @@ public final class ClientSession {
         halt(nack: .escape)
     }
 
+    /// Privacy-safe summary of the event that triggered a takeover NACK.
+    /// Omits `keyCode` so logs never record typed characters.
+    static func triggerSummary(_ input: ObservedInput?) -> String {
+        guard let input else { return "none" }
+        var parts = [input.kind.rawValue]
+        if let f = input.flags { parts.append(String(format: "flags=0x%llx", f)) }
+        if let x = input.x, let y = input.y { parts.append("ptr=(\(Int(x.rounded())),\(Int(y.rounded())))") }
+        if input.userData != 0 { parts.append("userData=\(input.userData)") }
+        return parts.joined(separator: " ")
+    }
+
     /// Cancel pending work, release held input, tell the brain.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, trigger: ObservedInput? = nil) {
+        let wasPlanning = planning
+        let wasBusy = busy
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
@@ -1546,7 +1559,7 @@ public final class ClientSession {
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput { takeoverPending = true }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
-            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released) trigger=[\(Self.triggerSummary(trigger))] planning=\(wasPlanning) busy=\(wasBusy) tol=\(config.takeoverTolerance.rawValue)")
         }
     }
 

@@ -60,4 +60,14 @@ import Testing
             #expect(!s.acceptsTakeover)
         }
     }
+
+    @Test func nackTriggerSummaryLogsEventKindAndOmitsKeyCode() {
+        #expect(ClientSession.triggerSummary(nil) == "none")
+        let key = ObservedInput(kind: .keyDown, keyCode: 12, userData: 0, time: 1)
+        #expect(ClientSession.triggerSummary(key) == "keyDown")
+        let mod = ObservedInput(kind: .flagsChanged, userData: 0, time: 2, flags: 0x40000)
+        #expect(ClientSession.triggerSummary(mod) == "flagsChanged flags=0x40000")
+        let move = ObservedInput(kind: .mouseMove, userData: 7, time: 3, x: 100.6, y: 200.2)
+        #expect(ClientSession.triggerSummary(move) == "mouseMove ptr=(101,200) userData=7")
+    }
 }
