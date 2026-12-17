@@ -1047,14 +1047,20 @@ final class AppState: ObservableObject {
         let shouldYield = !replay && effectiveMode == .drive && disclosureAccepted
         if let session, status == .connected, disclosureAccepted {
             draft = ""
-            if shouldYield { deactivateApp() }
+            if shouldYield {
+                NSLog("Freefall: ask yield focus (connected) frontmost=%@", Apps.frontmost?.localizedName ?? "nil")
+                deactivateApp()
+            }
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
             draft = ""
             if status != .connecting { connect() }
-            if shouldYield, status == .connecting || status == .connected { deactivateApp() }
+            if shouldYield, status == .connecting || status == .connected {
+                NSLog("Freefall: ask yield focus (status=%@) frontmost=%@", "\(status)", Apps.frontmost?.localizedName ?? "nil")
+                deactivateApp()
+            }
         }
     }
 

@@ -288,8 +288,8 @@ public final class ClientSession {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
-            t.onDecision = { [weak self] d, _ in
-                DispatchQueue.main.async { self?.userInput(d) }
+            t.onDecision = { [weak self] d, input in
+                DispatchQueue.main.async { self?.userInput(d, input: input) }
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -354,7 +354,7 @@ public final class ClientSession {
             data = .object(o)
         }
         connection.send(Envelope(type: EventType.sessionCreate, ts: clock.now(), data: data))
-        events.log("connected to brain, mode \(config.mode.rawValue)")
+        events.log("connected to brain, mode \(config.mode.rawValue) tol=\(config.takeoverTolerance.rawValue) interrupts=\(config.interruptsOnInput)")
         // A listener that never answers session.created gets nothing either;
         // the session ends instead of waiting forever.
         DispatchQueue.main.asyncAfter(deadline: .now() + createdTimeout) { [weak self] in
@@ -510,6 +510,7 @@ public final class ClientSession {
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false) {
         resumeInput()
+        events.log("sendText len=\(text.count) replay=\(replay) frontmost=\(Apps.frontmost?.localizedName ?? "nil")")
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
@@ -589,6 +590,7 @@ public final class ClientSession {
     public func endAudio() {
         talk.end()
         let p = Displays.pointer
+        events.log("endAudio ptr=(\(Int(p.x.rounded())),\(Int(p.y.rounded()))) frontmost=\(Apps.frontmost?.localizedName ?? "nil")")
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
 
@@ -906,6 +908,7 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
+                events.log("label -> \(l.label) planning=\(planning) takeoverPending=\(takeoverPending)")
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
                     halt(nack: nil)
@@ -914,8 +917,12 @@ public final class ClientSession {
                 events.label(l)
             }
         case EventType.commands:
-            guard !takeoverPending else { return }  // old commands may still be in flight
+            if takeoverPending {
+                events.log("commands dropped: takeoverPending=true")
+                return
+            }
             if let c = try? env.payload(CommandsEvent.self) {
+                events.log("commands count=\(c.cmds.count) mode=\(config.mode.rawValue) frontmost=\(Apps.frontmost?.localizedName ?? "nil")")
                 // A command delivered again never runs twice; the brain
                 // already has (or will get) the first run's result.
                 let fresh = c.cmds.filter { cmd in
@@ -1345,12 +1352,12 @@ public final class ClientSession {
 
     // MARK: - Stop paths
 
-    func userInput(_ d: InputArbiter.Decision) {
+    func userInput(_ d: InputArbiter.Decision, input: ObservedInput? = nil) {
         switch d {
         case .ignore: return
-        case .interrupt: halt(nack: .userInput)
+        case .interrupt: halt(nack: .userInput, trigger: input)
         case .killAll:
-            halt(nack: .escape)
+            halt(nack: .escape, trigger: input)
             stopped = true
             overlay?.model.set(state: .paused, text: "Stopped")
         }
@@ -1361,8 +1368,21 @@ public final class ClientSession {
         halt(nack: .escape)
     }
 
+    /// Privacy-safe description of the input event that triggered a takeover
+    /// (omits printable key codes; logs only kind, modifier flags, and pointer position).
+    private static func triggerSummary(_ input: ObservedInput?) -> String {
+        guard let input else { return "none" }
+        var parts = [input.kind.rawValue]
+        if let f = input.flags { parts.append(String(format: "flags=0x%llx", f)) }
+        if let x = input.x, let y = input.y { parts.append("ptr=(\(Int(x.rounded())),\(Int(y.rounded())))") }
+        if input.userData != 0 { parts.append("userData=\(input.userData)") }
+        return parts.joined(separator: " ")
+    }
+
     /// Cancel pending work, release held input, tell the brain.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, trigger: ObservedInput? = nil) {
+        let wasPlanning = planning
+        let wasBusy = busy
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
@@ -1384,7 +1404,7 @@ public final class ClientSession {
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput { takeoverPending = true }
             send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released))
-            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released) trigger=[\(Self.triggerSummary(trigger))] planning=\(wasPlanning) busy=\(wasBusy) tol=\(config.takeoverTolerance.rawValue)")
         }
     }
 
