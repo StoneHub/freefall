@@ -1694,7 +1694,8 @@ class Brain:
         """While the client holds screen frames, no turn starts: the newest
         frame is from before the hold and may be stale. Once frames flow
         again, wait for one newer than the hold. Returns the reason when the
-        run gives up (frames_held_max_s, or a stop)."""
+        run gives up: the hold outlasted frames_held_max_s, or the run was
+        stopped or taken over while it waited."""
         held = self.frames_held() if self.frames_held else None
         if held is None:
             frame = self.ring.newest()
@@ -1706,7 +1707,7 @@ class Brain:
         deadline = self.clock.now() + self.cfg.frames_held_max_s
         while self.frames_held and (held := self.frames_held()) is not None:
             reason, since = held
-            if self.clock.now() >= deadline or self.killswitch.stopped:
+            if self.clock.now() >= deadline or self._stopping():
                 return reason
             await asyncio.sleep(0.1)
         # A clear just before the deadline still gets a fair wait. A session
@@ -1714,7 +1715,7 @@ class Brain:
         # or a restarted capture sequence; other callers keep the time check.
         fresh = await self.ring.wait_for(
             lambda f: (
-                self.killswitch.stopped
+                self._stopping()
                 or (
                     not (self.frames_held and self.frames_held())
                     and (self.frame_ready(f) if self.frame_ready else f.t > since)
@@ -1723,7 +1724,7 @@ class Brain:
             max(2.0, deadline - self.clock.now()),
             poll=0.1,
         )
-        return None if fresh is not None and not self.killswitch.stopped else reason
+        return None if fresh is not None and not self._stopping() else reason
 
     def _frames_held_now(self) -> bool:
         frame = self.ring.newest()
@@ -2435,6 +2436,10 @@ class Brain:
                     result.status, result.summary, result.error = ended
                     break
             if (why := await self._wait_frames()) is not None:
+                if self._stopping():
+                    # The wait ended on a stop or a takeover, not on the hold:
+                    # the loop above reports that, not a capture error.
+                    continue
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
                 break
