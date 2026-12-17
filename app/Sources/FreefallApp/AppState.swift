@@ -413,6 +413,10 @@ final class AppState: ObservableObject {
     }
     /// Writes what the app found for `freefall-client doctor`; replaced in tests so no file is written.
     var recordReadiness: (InputReadiness.Status) -> Void = { InputReadiness.write($0) }
+    /// Yields app focus back to the app underneath so Drive-mode HID input does
+    /// not land on Freefall itself (matching `insertAnswer()`). Replaced in
+    /// tests; optional-chained so headless `swift test` stays safe when `NSApp` is nil.
+    var deactivateApp: () -> Void = { (NSApp as NSApplication?)?.deactivate() }
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
@@ -1037,14 +1041,20 @@ final class AppState: ObservableObject {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
+        // Opening the command box activates Freefall; yield focus back before
+        // Drive-mode HID input runs (the transient popover closes and the
+        // floating panel stays visible with `hidesOnDeactivate = false`).
+        let shouldYield = !replay && effectiveMode == .drive && disclosureAccepted
+        draft = ""
         if let session, status == .connected, disclosureAccepted {
+            if shouldYield { deactivateApp() }
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
             if status != .connecting { connect() }
+            if shouldYield, status == .connecting || status == .connected { deactivateApp() }
         }
-        draft = ""
     }
 
     // MARK: - First-run dry run
