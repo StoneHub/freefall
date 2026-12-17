@@ -20,9 +20,14 @@ class AXElement:
     w: float = 0.0
     h: float = 0.0
     ref: object = None
+    subrole: str = ""
+
+    @property
+    def is_secure(self) -> bool:
+        return self.role == "AXSecureTextField" or self.subrole == "AXSecureTextField"
 
     def label(self) -> str:
-        name = self.title or self.description or self.value
+        name = self.title or self.description or ("" if self.is_secure else self.value)
         name = (name or "").replace("\n", " ")[:60]
         return f"{self.role.removeprefix('AX') or 'element'} {name!r}".strip()
 
@@ -39,13 +44,17 @@ def _describe(AS, elem) -> AXElement:
     out = AXElement(ref=elem)
     for field, attr in (
         ("role", "AXRole"),
+        ("subrole", "AXSubrole"),
         ("title", "AXTitle"),
         ("description", "AXDescription"),
-        ("value", "AXValue"),
     ):
         v = _attr(AS, elem, attr)
         if isinstance(v, (str, int, float)):
             setattr(out, field, str(v))
+    if not out.is_secure:
+        v = _attr(AS, elem, "AXValue")
+        if isinstance(v, (str, int, float)):
+            out.value = str(v)
     pos = _attr(AS, elem, "AXPosition")
     size = _attr(AS, elem, "AXSize")
     try:

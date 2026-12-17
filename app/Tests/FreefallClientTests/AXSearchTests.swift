@@ -72,4 +72,14 @@ import Testing
         #expect(AXSearch.isSecure(role: "AXSecureTextField", subrole: ""))
         #expect(!AXSearch.isSecure(role: "AXTextField", subrole: ""))
     }
+
+    @Test func secureFieldsOmitValueInDescription() {
+        let marker = "fixture-entry-5520"
+        let bySubrole = AXNode.describe(role: "AXTextField", subrole: "AXSecureTextField", name: "Password", value: marker)
+        let byRole = AXNode.describe(role: "AXSecureTextField", subrole: "", name: "", value: marker)
+        let plain = AXNode.describe(role: "AXTextField", subrole: "", name: "Search", value: "hello")
+        #expect(bySubrole == "AXTextField 'Password'")
+        #expect(byRole == "AXSecureTextField")
+        #expect(plain == "AXTextField 'Search' value='hello'")
+    }
 }

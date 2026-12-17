@@ -66,6 +66,7 @@ enum Probe {
 
     static func read(app name: String, id: String) -> String {
         let n = node(app: name, id: id)
+        if n.isSecure { fail("refuses to read a password field") }
         return n.value ?? n.title
     }
 
