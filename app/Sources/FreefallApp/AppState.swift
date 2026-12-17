@@ -1045,13 +1045,14 @@ final class AppState: ObservableObject {
         // Drive-mode HID input runs (the transient popover closes and the
         // floating panel stays visible with `hidesOnDeactivate = false`).
         let shouldYield = !replay && effectiveMode == .drive && disclosureAccepted
-        draft = ""
         if let session, status == .connected, disclosureAccepted {
+            draft = ""
             if shouldYield { deactivateApp() }
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
+            draft = ""
             if status != .connecting { connect() }
             if shouldYield, status == .connecting || status == .connected { deactivateApp() }
         }
