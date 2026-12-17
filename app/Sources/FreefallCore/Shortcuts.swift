@@ -22,6 +22,15 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
             case .control: return 0x1000
             }
         }
+        /// Device-independent `CGEventFlags` / `NSEvent.ModifierFlags` bit.
+        public var eventFlag: UInt64 {
+            switch self {
+            case .control: return 0x0004_0000
+            case .option: return 0x0008_0000
+            case .shift: return 0x0002_0000
+            case .cmd: return 0x0010_0000
+            }
+        }
         public static func < (a: Modifier, b: Modifier) -> Bool {
             allCases.firstIndex(of: a)! < allCases.firstIndex(of: b)!
         }
@@ -64,6 +73,8 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
     public static let defaultOpen = Shortcut(keyCode: 49, modifiers: [.shift, .cmd])
 
     public var carbonModifiers: UInt32 { modifiers.reduce(0) { $0 | $1.carbon } }
+    /// Device-independent `CGEventFlags` mask for this shortcut's modifiers.
+    public var eventFlagsMask: UInt64 { modifiers.reduce(0) { $0 | $1.eventFlag } }
 
     /// From NSEvent.ModifierFlags raw bits (same values as CGEventFlags).
     public static func modifiers(fromFlags raw: UInt64) -> Set<Modifier> {

@@ -72,6 +72,10 @@ public final class UserInputTap {
 
     public func resetKillSwitch() { arbiter.killSwitch.reset() }
 
+    public func ignoreModifierRelease(of modifiers: UInt64) {
+        arbiter.ignoreRelease(of: modifiers)
+    }
+
     /// Install on the main run loop. Needs Accessibility or Input Monitoring;
     /// returns false (and sets `error`) when the system refuses.
     @discardableResult
