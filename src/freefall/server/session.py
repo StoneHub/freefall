@@ -61,6 +61,18 @@ class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
 
 
+class DriveNotAllowed(ValueError):
+    """A client asked for Drive on a brain whose config leaves drive_allowed off.
+
+    Also sent as a WebSocket 1008 close reason (RFC 6455 limit: 123 UTF-8 bytes).
+    """
+
+    MESSAGE = "drive is disabled by brain config; set drive_allowed = true in ~/.config/freefall/config.toml"
+
+    def __init__(self, message: str = MESSAGE):
+        super().__init__(message)
+
+
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
 MEMORY_END = "<<<END USER MEMORY>>>"
 
@@ -272,6 +284,7 @@ class Session:
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
+        self._consent_asked = False
         self._publish_lock = asyncio.Lock()
         self._published_tasks: dict[int, tuple[str, bool, bool]] = {}
         self._last_note_id = 0
@@ -439,6 +452,8 @@ class Session:
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
+            if self._consent_asked and not self.owner and getattr(self.cfg, "drive_allowed", False) is not True:
+                raise DriveNotAllowed()
             raise ValueError("drive requires explicit app consent")
 
     def scripted_ok(self, mode):
@@ -461,7 +476,9 @@ class Session:
         ):
             raise ValueError("invalid display")
         self.modes = MODES.intersection(modes) | {"dry-run"}
-        self.consent = self.drive_consent(data.get("drive_consent"))
+        consent = data.get("drive_consent")
+        self._consent_asked = consent is True
+        self.consent = self.drive_consent(consent)
         self.mode = data.get("mode", "dry-run")
         self.validate_mode(self.mode)
         if data.get("displays"):
@@ -828,6 +845,7 @@ class Session:
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
+                    self._consent_asked = d["drive_consent"] is True
                     self.consent = self.drive_consent(d["drive_consent"])
                     if not self.consent and self.mode == "drive":
                         await self.stop()
