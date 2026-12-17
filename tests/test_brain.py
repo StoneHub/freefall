@@ -82,6 +82,23 @@ def test_target_decider_sees_the_newest_frame():
     assert decide.await_args.kwargs["images"] == [newest]
 
 
+def test_ground_target_omits_password_field_value():
+    marker = "fixture-entry-7741"
+    brain, _, _, decider = make('done "ok"\n', verify_done=False)
+    brain.cursor = lambda: (50, 30)
+    brain.ax_chain = lambda x, y: [
+        AXElement("AXTextField", value=marker, subrole="AXSecureTextField"),
+        AXElement("AXWindow", "Sign in"),
+    ]
+    brain.transcript.append("Click this")
+    brain.ring.push(Frame(b"screen", 1280, 831, brain.clock.now(), display=DISPLAY))
+
+    asyncio.run(brain.run("Click this"))
+
+    assert all(marker not in hint for hint in brain.hints)
+    assert marker not in str(decider.calls)
+
+
 def test_commands_dispatch_while_model_is_still_streaming():
     script = "click 10 10\n" + "x" * 200 + '\ndone "ok"\n'
     brain, provider, backend, _ = make(script, delay=0.005)

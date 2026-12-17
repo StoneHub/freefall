@@ -179,9 +179,14 @@ public struct AXNode: CustomStringConvertible {
         return d
     }
 
+    static func describe(role: String, subrole: String, name: String, value: String?) -> String {
+        let shown = AXSearch.isSecure(role: role, subrole: subrole) ? nil : value
+        return "\(role)\(name.isEmpty ? "" : " '\(name)'")\(shown.map { " value='\($0.prefix(60))'" } ?? "")"
+    }
+
     public var description: String {
         let name = [title, label, identifier].first(where: { !$0.isEmpty }) ?? ""
-        return "\(role)\(name.isEmpty ? "" : " '\(name)'")\(value.map { " value='\($0.prefix(60))'" } ?? "")"
+        return Self.describe(role: role, subrole: subrole, name: name, value: value)
     }
 }
 
