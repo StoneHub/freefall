@@ -15,7 +15,7 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 
 from freefall.config import Config
 from freefall.server import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, OWNER_TOKEN_ENV, Hub, owner_proof, take_owner_token
-from freefall.server.session import LiveStartError, Session
+from freefall.server.session import DriveNotAllowed, LiveStartError, Session
 
 STRANGERS = [
     {},  # no proof: another local process or user
@@ -113,22 +113,55 @@ def test_another_client_cannot_turn_confirmations_off_or_allow_drive(token):
             assert not s.owner
             assert s.confirmations is True
             assert s.consent is False
-            with pytest.raises(ValueError):
+            with pytest.raises(DriveNotAllowed, match="drive_allowed = true"):
                 s.validate_mode("drive")
+            # Withdrawing consent reverts to the missing-consent error.
+            await send(ws, "client.state", drive_consent=False)
+            await asyncio.sleep(0.05)
+            with pytest.raises(ValueError, match="explicit app consent") as missing:
+                s.validate_mode("drive")
+            assert not isinstance(missing.value, DriveNotAllowed)
             # A later client.state cannot grant Drive either.
             await send(ws, "client.state", drive_consent=True)
             await asyncio.sleep(0.05)
             assert s.consent is False
+            with pytest.raises(DriveNotAllowed):
+                s.validate_mode("drive")
 
     asyncio.run(run())
 
 
 def test_another_client_asking_for_drive_at_session_create_is_refused():
     async def run():
-        # The brain closes the socket: Drive without consent (policy violation).
-        with pytest.raises(ConnectionClosed):
+        # The brain closes the socket: Drive refused by brain config (policy violation).
+        with pytest.raises(ConnectionClosed) as closed:
             async with client("drive", owner_token=None, drive_consent=True):
                 pass
+        assert closed.value.rcvd.code == 1008
+        assert closed.value.rcvd.reason == DriveNotAllowed.MESSAGE
+        assert "drive_allowed = true" in closed.value.rcvd.reason
+        assert "~/.config/freefall/config.toml" in closed.value.rcvd.reason
+        assert len(DriveNotAllowed.MESSAGE.encode()) <= 123
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("extra", [{}, {"drive_consent": False}, {"drive_consent": "yes"}])
+def test_drive_missing_consent_keeps_generic_close_reason(extra):
+    async def run():
+        base = {"modes": ["dry-run", "drive"], "mode": "drive"}
+        for hub in (Hub(Config()), Hub(Config(drive_allowed=True))):
+            answer = await _create(hub, **base, **extra)
+            assert answer.code == 1008
+            assert answer.reason == "invalid session.create or missing consent"
+        owner_hub = Hub(Config(), owner_token=APP_OWNER_TOKEN)
+        owner_answer = await _create(owner_hub, **base, **owner_fields(), **extra)
+        assert owner_answer.code == 1008
+        assert owner_answer.reason == "invalid session.create or missing consent"
+        # A stranger on an owner-only brain is rejected before drive_allowed is checked.
+        stranger = await _create(owner_hub, **base, drive_consent=True)
+        assert stranger.code == 1008
+        assert "only the app that started it" in stranger.reason
 
     asyncio.run(run())
 

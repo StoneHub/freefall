@@ -26,7 +26,7 @@ from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgra
 from ..config import ConfigError
 from ..redact import redact
 from .dispatch import DryRunOnly, MissingKey
-from .session import Session
+from .session import DriveNotAllowed, Session
 
 
 def socket_path(port):
@@ -180,6 +180,8 @@ class Hub:
                         code="bad_event",
                         message="Invalid event or busy session",
                     )
+        except DriveNotAllowed as exc:
+            await ws.close(1008, str(exc))
         except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
             await ws.close(1008, "invalid session.create or missing consent")
         except ConnectionClosed:
