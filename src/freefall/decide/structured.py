@@ -136,5 +136,9 @@ class StructuredDecider:
 
 def create(spec_rest, config):
     from ..providers import get_provider
+    from ..providers.anthropic import AnthropicProvider
 
-    return StructuredDecider(get_provider(spec_rest, config))
+    provider = get_provider(spec_rest, config)
+    if isinstance(provider, AnthropicProvider):
+        provider.least_thinking = False  # a risk judgement keeps the model's own default
+    return StructuredDecider(provider)

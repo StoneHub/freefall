@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
+import re
 from typing import AsyncIterator, Sequence
 
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
+# These models think before they answer unless told not to: seconds before the
+# first command line, out of the same max_tokens. The least each one accepts
+# (any other value is a 400). Opus 5.5 and Fable cannot turn it off, and older
+# models do not think unless asked, so neither is listed.
+LEAST_THINKING = {
+    "claude-haiku-5-5": "disabled",
+    "claude-sonnet-5-5": "between_tools",
+    "claude-sonnet-5": "disabled",
+    "claude-opus-5": "disabled",
+}
 
 
-def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+def build_payload(
+    model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int, least_thinking: bool = True
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     convo: list[dict] = []
     for m in messages:
@@ -28,12 +41,18 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
     if system:
         payload["system"] = system
+    thinking = LEAST_THINKING.get(re.sub(r"-\d{8}$", "", model))  # with or without a date
+    if thinking and least_thinking:
+        payload["thinking"] = {"type": thinking}
     return payload
 
 
 class AnthropicProvider:
     supports_images = True
     supports_audio_in = False
+    # The planner's first command line should not wait for thinking. A
+    # structured decider judges risk with this adapter and turns this off.
+    least_thinking = True
 
     def __init__(self, model: str, api_key: str | None, base_url: str):
         self.model = model
@@ -54,7 +73,7 @@ class AnthropicProvider:
             raise ProviderError("no Anthropic API key (set ANTHROPIC_API_KEY)")
         self.timing = StreamTiming()
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
-        payload = build_payload(self.model, messages, images, max_tokens)
+        payload = build_payload(self.model, messages, images, max_tokens, self.least_thinking)
         async for ev in sse_json(
             f"{self.base_url}/messages",
             headers=headers,
