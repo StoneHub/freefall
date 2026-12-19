@@ -107,6 +107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.popover.performClose(nil)
             self?.commandPanel?.orderOut(nil)
         }
+        state.revealCommandBox = { [weak self] in
+            self?.openCommandBox()
+        }
         registerShortcuts()
         state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model

@@ -368,3 +368,33 @@ private func makeAskState(
     bg.taskUpdated(TaskUpdated(taskID: "2", state: "active", title: "open Calculator", notes: nil, origin: "user"))
     #expect(bgHides == 0)
 }
+
+@MainActor @Test func answerReopensCommandBoxAfterTaskEndsAndImmediatelyWhenIdle() {
+    let (s, _) = makeAskState(mode: .drive)
+    s.brainSession = "current-session"
+    // A stale "active" task from a prior crashed session must not block reopening.
+    s.tasks.insert(
+        TaskRecord(id: "stale", run: "earlier-session/99", title: "Interrupted run", state: "active", started: Date(), ended: nil, mode: "drive", notes: []),
+        at: 0
+    )
+    var reveals = 0
+    s.revealCommandBox = { reveals += 1 }
+
+    // While a task is active in this session, an answer defers reopening so it won't block clicks.
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "Switch account", notes: nil, origin: "user"))
+    s.showAnswer("Should I add another account?")
+    #expect(reveals == 0)
+
+    // Once the task finishes, the command box pops back open with the question.
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "Switch account", notes: nil, origin: "user"))
+    #expect(reveals == 1)
+
+    // When idle (even with a stale history entry), an answer or problem reopens immediately.
+    s.showProblem("Something went wrong")
+    #expect(reveals == 2)
+
+    // Quiet self-test sessions never reopen the command box.
+    s.quietSessions = true
+    s.showAnswer("Self test")
+    #expect(reveals == 2)
+}
