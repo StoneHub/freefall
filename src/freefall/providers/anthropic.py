@@ -9,16 +9,20 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
-# These models think before they answer unless told not to: seconds before the
-# first command line, out of the same max_tokens. The least each one accepts
-# (any other value is a 400). Opus 5.5 and Fable cannot turn it off, and older
-# models do not think unless asked, so neither is listed.
-LEAST_THINKING = {
-    "claude-haiku-5-5": "disabled",
-    "claude-sonnet-5-5": "between_tools",
-    "claude-sonnet-5": "disabled",
-    "claude-opus-5": "disabled",
-}
+# Thinking tokens count against max_tokens: without extra room a 600-token
+# planner turn can spend everything thinking and return no command. Unused
+# room costs nothing (matches gemini.py / openrouter.py).
+THINKING_HEADROOM = 2048
+# Low-effort adaptive thinking keeps click accuracy and recovery while cutting
+# turn latency; models that do not think by default are omitted.
+LOW_EFFORT_MODELS = frozenset({
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5",
+    "claude-opus-5",
+})
 
 
 def build_payload(
@@ -38,12 +42,13 @@ def build_payload(
         ]
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
-    payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
+    base_model = re.sub(r"-\d{8}$", "", model)  # with or without a date
+    effective_max = max_tokens + THINKING_HEADROOM if base_model in LOW_EFFORT_MODELS else max_tokens
+    payload = {"model": model, "max_tokens": effective_max, "messages": convo, "stream": True}
     if system:
         payload["system"] = system
-    thinking = LEAST_THINKING.get(re.sub(r"-\d{8}$", "", model))  # with or without a date
-    if thinking and least_thinking:
-        payload["thinking"] = {"type": thinking}
+    if base_model in LOW_EFFORT_MODELS and least_thinking:
+        payload["output_config"] = {"effort": "low"}
     return payload
 
 

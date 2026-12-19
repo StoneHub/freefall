@@ -1,4 +1,4 @@
-"""Claude plans without thinking first; as a structured decider it keeps its default.
+"""Claude planners use low thinking effort with headroom; deciders keep default effort.
 
 Offline: httpx mock transport only.
 """
@@ -12,34 +12,35 @@ import pytest
 from freefall.config import Config
 from freefall.decide import Question, get_decider
 from freefall.providers import _http, get_provider
-from freefall.providers.anthropic import build_payload
+from freefall.providers.anthropic import THINKING_HEADROOM, build_payload
 from freefall.providers.base import Message
 
 ASK = [Message("user", "hello")]
 
 
 @pytest.mark.parametrize(
-    ("model", "thinking"),
+    ("model", "effort", "expected_max"),
     [
-        ("claude-haiku-5-5", {"type": "disabled"}),
-        ("claude-haiku-5-5-20261001", {"type": "disabled"}),
-        ("claude-sonnet-5", {"type": "disabled"}),
-        ("claude-opus-5", {"type": "disabled"}),
-        # Rejects "disabled" with a 400; this is its lowest setting.
-        ("claude-sonnet-5-5", {"type": "between_tools"}),
-        # Thinking cannot be turned off: any value but adaptive is a 400.
-        ("claude-opus-5-5", None),
-        ("claude-fable-5-2", None),
-        # Off unless asked for, or unknown: the request stays as it was.
-        ("claude-haiku-4-5-20251001", None),
-        ("some-other-model", None),
+        ("claude-haiku-5-5", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        ("claude-haiku-5-5-20261001", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        ("claude-sonnet-5", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        ("claude-opus-5", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        ("claude-sonnet-5-5", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        ("claude-opus-5-5", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        ("claude-fable-5-2", {"effort": "low"}, 600 + THINKING_HEADROOM),
+        # Older or unknown models: keep payload unchanged.
+        ("claude-haiku-4-5-20251001", None, 600),
+        ("some-other-model", None, 600),
     ],
 )
-def test_claude_answers_without_thinking_first_where_it_can(model, thinking):
-    assert build_payload(model, ASK, [], 600).get("thinking") == thinking
+def test_claude_planners_use_low_effort_with_headroom(model, effort, expected_max):
+    payload = build_payload(model, ASK, [], 600)
+    assert payload.get("output_config") == effort
+    assert payload["max_tokens"] == expected_max
+    assert "thinking" not in payload
 
 
-def test_only_the_planner_turns_thinking_down(monkeypatch):
+def test_only_the_planner_lowers_effort(monkeypatch):
     bodies = []
 
     def handle(request):
@@ -65,5 +66,7 @@ def test_only_the_planner_turns_thinking_down(monkeypatch):
 
     asyncio.run(work())
     planner, decider = bodies
-    assert planner["thinking"] == {"type": "disabled"}
-    assert "thinking" not in decider
+    assert planner["output_config"] == {"effort": "low"}
+    assert planner["max_tokens"] == 800 + THINKING_HEADROOM
+    assert "output_config" not in decider
+    assert decider["max_tokens"] == 800 + THINKING_HEADROOM
