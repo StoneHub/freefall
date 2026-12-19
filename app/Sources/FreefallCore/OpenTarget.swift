@@ -77,6 +77,41 @@ public enum OpenTarget: Equatable, Sendable {
         for dir in appDirectories(home: home) {
             if let hit = list(dir).first(where: { $0.lowercased() == want }) { return .app(path: dir + "/" + hit) }
         }
-        return nil
+        // Fallback when no exact filename matches: accept an unambiguous
+        // contiguous whole-word match (e.g. "T3 Code" -> "T3 Code (Beta).app",
+        // "Chrome" -> "Google Chrome.app"). Never guess across 2+ apps.
+        guard !low.hasSuffix(".app") else { return nil }
+        let queryWords = words(n)
+        guard !queryWords.isEmpty else { return nil }
+        var hits: [String] = []
+        for dir in appDirectories(home: home) {
+            for entry in list(dir) where entry.lowercased().hasSuffix(".app") {
+                let stem = String(entry.dropLast(4))
+                if containsWordSequence(queryWords, in: words(stem)) {
+                    hits.append(dir + "/" + entry)
+                }
+            }
+        }
+        return hits.count == 1 ? .app(path: hits[0]) : nil
+    }
+
+    /// Lowercase alphanumeric whole words (splits on spaces, parentheses, hyphens, etc.).
+    public static func words(_ text: String) -> [String] {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+    }
+
+    /// True when `query` appears as a contiguous sequence of whole words in `candidate`.
+    public static func containsWordSequence(_ query: [String], in candidate: [String]) -> Bool {
+        guard !query.isEmpty, query.count <= candidate.count else { return false }
+        for start in 0...(candidate.count - query.count) {
+            if Array(candidate[start..<(start + query.count)]) == query { return true }
+        }
+        return false
+    }
+
+    public static func matchesWords(_ query: String, candidate: String) -> Bool {
+        containsWordSequence(words(query), in: words(candidate))
     }
 }

@@ -417,6 +417,9 @@ final class AppState: ObservableObject {
     /// not land on Freefall itself (matching `insertAnswer()`). Replaced in
     /// tests; optional-chained so headless `swift test` stays safe when `NSApp` is nil.
     var deactivateApp: () -> Void = { (NSApp as NSApplication?)?.deactivate() }
+    /// Hides the command box (both menu-bar popover and floating panel) so it
+    /// does not cover Drive-mode clicks. Wired in AppDelegate; replaced in tests.
+    var hideCommandBox: () -> Void = {}
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
@@ -1041,14 +1044,15 @@ final class AppState: ObservableObject {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
-        // Opening the command box activates Freefall; yield focus back before
-        // Drive-mode HID input runs (the transient popover closes and the
-        // floating panel stays visible with `hidesOnDeactivate = false`).
+        // Opening the command box activates Freefall; hide it and yield focus
+        // back before Drive-mode HID input runs so the floating panel does not
+        // cover clicks and keystrokes do not land on Freefall itself.
         let shouldYield = !replay && effectiveMode == .drive && disclosureAccepted
         if let session, status == .connected, disclosureAccepted {
             draft = ""
             if shouldYield {
                 NSLog("Freefall: ask yield focus (connected) frontmost=%@", Apps.frontmost?.localizedName ?? "nil")
+                hideCommandBox()
                 deactivateApp()
             }
             session.sendText(t, replay: replay)  // also resumes input after a stop
@@ -1059,6 +1063,7 @@ final class AppState: ObservableObject {
             if status != .connecting { connect() }
             if shouldYield, status == .connecting || status == .connected {
                 NSLog("Freefall: ask yield focus (status=%@) frontmost=%@", "\(status)", Apps.frontmost?.localizedName ?? "nil")
+                hideCommandBox()
                 deactivateApp()
             }
         }
@@ -1388,6 +1393,10 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        if effectiveMode == .drive && disclosureAccepted {
+            hideCommandBox()
+            deactivateApp()
+        }
         session?.endAudio(ignoringModifierRelease: companion.talk.eventFlagsMask)
         overlay.model.set(state: .thinking)
     }
@@ -1510,6 +1519,9 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        if t.state == "active" && effectiveMode == .drive {
+            hideCommandBox()
+        }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
