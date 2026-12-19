@@ -19,7 +19,7 @@ import Testing
     let home = "/Homes/me"
     let folders: Set<String> = ["/Homes/me", "/Homes/me/Downloads", "/Homes/me/Desktop", "/Homes/me/Projects", "/Applications"]
     let apps: [String: [String]] = [
-        "/Applications": ["Safari.app", "Visual Studio Code.app", "Notes.txt"],
+        "/Applications": ["Safari.app", "Visual Studio Code.app", "T3 Code (Beta).app", "Google Chrome.app", "Notes.txt"],
         "/System/Applications": ["System Settings.app", "Notes.app"],
         "/System/Applications/Utilities": ["Terminal.app"],
     ]
@@ -50,5 +50,23 @@ import Testing
         #expect(resolve("~/Downloads/../Desktop") == .folder(path: "/Homes/me/Desktop"))
         #expect(resolve("Utilities/Terminal") == nil)  // app names have no slash
         #expect(resolve("~someone") == nil)
+    }
+
+    @Test func resolvesUnambiguousWholeWordMatchesAndRefusesAmbiguous() {
+        #expect(resolve("T3 Code") == .app(path: "/Applications/T3 Code (Beta).app"))
+        #expect(resolve("Chrome") == .app(path: "/Applications/Google Chrome.app"))
+        #expect(resolve("Chro") == nil)  // partial word never matches
+        #expect(resolve("Cod") == nil)
+
+        // Ambiguous: two apps contain "Code" -> refuse rather than guess.
+        #expect(resolve("Code") == nil)
+
+        // Exact match wins even when another app also contains the word.
+        let withHelper: [String: [String]] = [
+            "/Applications": ["Notes Helper.app"],
+            "/System/Applications": ["Notes.app"],
+        ]
+        let hit = OpenTarget.resolve("Notes", home: home, isFolder: { _ in false }, list: { withHelper[$0] ?? [] })
+        #expect(hit == .app(path: "/System/Applications/Notes.app"))
     }
 }

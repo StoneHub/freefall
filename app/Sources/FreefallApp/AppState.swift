@@ -442,6 +442,9 @@ final class AppState: ObservableObject {
     /// Set when a typed, non-replay Drive request is queued while disclosure is
     /// still pending; consumed once when `events.connected` drains it after consent.
     private(set) var pendingFocusYield = false
+    /// Hides the command box (both menu-bar popover and floating panel) so it
+    /// does not cover Drive-mode clicks. Wired in AppDelegate; replaced in tests.
+    var hideCommandBox: () -> Void = {}
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
@@ -1120,14 +1123,17 @@ final class AppState: ObservableObject {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
-        // Opening the command box activates Freefall; yield focus back before
-        // Drive-mode HID input runs (the transient popover closes and the
-        // floating panel stays visible with `hidesOnDeactivate = false`).
+        // Opening the command box activates Freefall; hide it and yield focus
+        // back before Drive-mode HID input runs so the floating panel does not
+        // cover clicks and keystrokes do not land on Freefall itself.
         let isLiveDrive = !replay && effectiveMode == .drive
         let shouldYield = isLiveDrive && disclosureAccepted
         if let session, status == .connected, disclosureAccepted {
             draft = ""
-            if shouldYield { deactivateApp() }
+            if shouldYield {
+                hideCommandBox()
+                deactivateApp()
+            }
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
@@ -1135,7 +1141,10 @@ final class AppState: ObservableObject {
             if isLiveDrive && !disclosureAccepted { pendingFocusYield = true }
             draft = ""
             if status != .connecting { connect() }
-            if shouldYield, status == .connecting || status == .connected { deactivateApp() }
+            if shouldYield, status == .connecting || status == .connected {
+                hideCommandBox()
+                deactivateApp()
+            }
         }
     }
 
@@ -1468,6 +1477,10 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        if effectiveMode == .drive && disclosureAccepted {
+            hideCommandBox()
+            deactivateApp()
+        }
         session?.endAudio(ignoringModifierRelease: companion.talk.eventFlagsMask)
         overlay.model.set(state: .thinking)
     }
@@ -1590,6 +1603,9 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        if t.state == "active" && effectiveMode == .drive {
+            hideCommandBox()
+        }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),

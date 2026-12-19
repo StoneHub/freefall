@@ -44,6 +44,8 @@ private func makeAskState(
     var deactivations = 0
     s.deactivateApp = { deactivations += 1 }
     s.appIsActive = { true }
+    var hides = 0
+    s.hideCommandBox = { hides += 1 }
     if connected {
         s.session = ClientSession(config: SessionConfig())
         s.status = .connected
@@ -342,4 +344,27 @@ private func makeAskState(
         session: "s-extra-2", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
         stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
     #expect(stoppedCount() == 1)
+}
+
+@MainActor @Test func driveTasksHideCommandBoxAndNonDriveModesKeepItVisible() {
+    let (s, _) = makeAskState(mode: .drive)
+    var hides = 0
+    s.hideCommandBox = { hides += 1 }
+    s.ask("open Calculator")
+    #expect(hides == 1)
+
+    // Active task callback in Drive mode also hides the floating command box.
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "active", title: "open Calculator", notes: nil, origin: "user"))
+    #expect(hides == 2)
+    // Completed task does not hide it again.
+    s.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "open Calculator", notes: nil, origin: "user"))
+    #expect(hides == 2)
+
+    // Non-Drive modes leave the command box open.
+    let (bg, _) = makeAskState(mode: .background)
+    var bgHides = 0
+    bg.hideCommandBox = { bgHides += 1 }
+    bg.ask("open Calculator")
+    bg.taskUpdated(TaskUpdated(taskID: "2", state: "active", title: "open Calculator", notes: nil, origin: "user"))
+    #expect(bgHides == 0)
 }
