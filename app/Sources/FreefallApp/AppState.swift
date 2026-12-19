@@ -420,6 +420,12 @@ final class AppState: ObservableObject {
     /// Hides the command box (both menu-bar popover and floating panel) so it
     /// does not cover Drive-mode clicks. Wired in AppDelegate; replaced in tests.
     var hideCommandBox: () -> Void = {}
+    /// Brings the command box back into view when Freefall asks a question or
+    /// finishes with an answer/problem so the user can read it and reply.
+    var revealCommandBox: () -> Void = {}
+    /// Set when an answer/question arrives during an active task so the command
+    /// box pops back open once the task finishes (never mid-click).
+    var pendingRevealForAnswer = false
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
@@ -1415,6 +1421,7 @@ final class AppState: ObservableObject {
         answer = t
         answerNote = nil
         answerIsProblem = false
+        revealOrDeferAnswer()
     }
 
     /// What went wrong, in full, in the answer card ("What happened").
@@ -1424,6 +1431,17 @@ final class AppState: ObservableObject {
         answer = t
         answerNote = nil
         answerIsProblem = true
+        revealOrDeferAnswer()
+    }
+
+    private func revealOrDeferAnswer() {
+        guard !quietSessions else { return }
+        if TaskBook.activeIndex(session: brainSession, in: tasks) != nil {
+            pendingRevealForAnswer = true
+        } else {
+            pendingRevealForAnswer = false
+            revealCommandBox()
+        }
     }
 
     /// The companion says it in a few words (40 characters at most), the
@@ -1520,6 +1538,7 @@ final class AppState: ObservableObject {
 
     func taskUpdated(_ t: TaskUpdated) {
         if t.state == "active" && effectiveMode == .drive {
+            pendingRevealForAnswer = false
             hideCommandBox()
         }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
@@ -1530,6 +1549,10 @@ final class AppState: ObservableObject {
         }
         HistoryStore.save(tasks, session: brainSession)
         demoProgress(t)
+        if t.state != "active", pendingRevealForAnswer, TaskBook.activeIndex(session: brainSession, in: tasks) == nil {
+            pendingRevealForAnswer = false
+            if !quietSessions { revealCommandBox() }
+        }
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
