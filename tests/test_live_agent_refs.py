@@ -126,3 +126,114 @@ def test_drag_rejects_ungrounded_destination_coordinates():
             await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_live_prompt_and_act_tool_include_macos_guidance():
+    import sys
+
+    from freefall.live.agent import LIVE_PROMPT, TOOLS
+
+    assert 'drag @"from" @"to"' in LIVE_PROMPT
+    assert 'click @"target" right' in LIVE_PROMPT
+    assert 'open "App Name"' in LIVE_PROMPT
+    assert 'open "https://..."' in LIVE_PROMPT
+    assert "Altimeter" in LIVE_PROMPT and "minimize" in LIVE_PROMPT and "drag" in LIVE_PROMPT
+    act_tool = next(t for t in TOOLS if t.name == "act")
+    assert 'open "App Name"' in act_tool.description
+    assert 'drag @"from" @"to"' in act_tool.description
+    assert 'click @"target" right' in act_tool.description
+    if sys.platform != "win32":
+        assert "Spotlight (cmd+space)" in LIVE_PROMPT
+        assert "menu bar" in LIVE_PROMPT and "cmd+shift+/" in LIVE_PROMPT
+
+
+def test_tool_act_resolves_open_drag_and_right_click():
+    async def run():
+        s = _session()
+        sent: list[str] = []
+
+        async def live_act(lines):
+            sent.extend(lines)
+            return [f"{line} (ok)" for line in lines]
+
+        s.live_act = live_act
+        await s.live_start()
+        try:
+            a = s.live
+            res = await a.tool_act(
+                [
+                    'open "Google Chrome"',
+                    'drag @"search field" @"Search button"',
+                    'click @"Search button" right',
+                ]
+            )
+            assert res["ok"] is True, res
+            assert sent == [
+                'open "Google Chrome"',
+                "drag 1036 568 1200 568",
+                "click 1200 568 right",
+            ]
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_live_session_writes_jsonl_events(tmp_path):
+    from freefall.live.base import LiveEvent, Usage
+    from freefall.telemetry import read_run
+
+    async def run():
+        cfg = Config(
+            provider="fake:scripted",
+            decider="local",
+            grounder="",
+            live_provider="fake:fixture",
+            log_sessions=True,
+            runs_dir=str(tmp_path),
+        )
+        s = Session(cfg)
+        s.capabilities = {"ax.query"}
+        s.ring.push(Frame(_jpeg(), 1280, 831, s.clock.now()))
+
+        async def ax_query():
+            return FIXTURE
+
+        s.ax_query = ax_query
+        log_path = s.telemetry.path
+        await s.live_start()
+        try:
+            a = s.live
+            a.backend.model = "gemini-4-live"
+            await a._on_event(LiveEvent("transcript_in", text="search using sk-testsecret123456", final=True))
+            await a._on_event(
+                LiveEvent("tool_call", call_id="c1", name="act", args={"lines": ['open "Google Chrome"']})
+            )
+            await asyncio.gather(*list(a.tasks))
+            await a._on_event(LiveEvent("transcript_out", text="Opening Chrome."))
+            await a._on_event(LiveEvent("turn_complete"))
+            await a._on_event(LiveEvent("usage", usage=Usage(in_text=1000, out_text=200)))
+            # Flush check: events are readable before close.
+            mid_types = [r["type"] for r in read_run(log_path)]
+            assert "live_start" in mid_types
+            assert "live_tool" in mid_types
+            assert "live_transcript" in mid_types
+            assert "live_usage" in mid_types
+        finally:
+            await s.close()
+        return read_run(log_path)
+
+    records = asyncio.run(run())
+    types = [r["type"] for r in records]
+    for expected in ("live_start", "live_transcript", "live_tool", "live_usage", "live_end"):
+        assert expected in types, types
+    start = next(r for r in records if r["type"] == "live_start")
+    assert "model" in start and "fps" in start
+    tool = next(r for r in records if r["type"] == "live_tool")
+    assert tool["name"] == "act" and "ms" in tool and isinstance(tool["ok"], bool)
+    usage = next(r for r in records if r["type"] == "live_usage")
+    assert usage["tokens"] == 1200 and usage["cost_usd"] > 0
+    end = next(r for r in records if r["type"] == "live_end")
+    assert end["tool_calls"] == 1 and end["cost_usd"] > 0
+    raw = "\n".join(str(r) for r in records)
+    assert "sk-testsecret123456" not in raw

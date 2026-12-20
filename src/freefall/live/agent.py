@@ -29,20 +29,34 @@ from .. import draw
 from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
+from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+_IS_WIN = sys.platform == "win32"
+_MOD = "ctrl" if _IS_WIN else "cmd"
+_MAC_GUIDANCE = (
+    ""
+    if _IS_WIN
+    else (
+        '\n  To open or switch to an app (or open a URL), use open "App Name" (or open "https://...") instead of Spotlight (cmd+space).'
+        "\n  Never click the macOS menu bar in Drive mode (it is refused); use keyboard shortcuts (cmd+o, cmd+s, cmd+,) or cmd+shift+/ to search the Help menu."
+    )
+)
+
+LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if _IS_WIN else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
-    click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    click @"target"    click @"target" right    double @"target"    drag @"from" @"to"
+    move @"target"     scroll @"target" 0 5     open "App Name"     open "https://..."
+    type "text"        press enter              press {_MOD}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  To fill a field: click @"the field", then type "text", then press enter if it should submit.{_MAC_GUIDANCE}
+  If a floating window or always-on-top widget (like Altimeter) covers a target, minimize it or drag it out of the way first instead of repeating a blocked click.
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
@@ -66,7 +80,7 @@ HEARD_STOP = "refused: the user said stop; nothing runs until they ask again"
 TOOLS = [
     ToolSpec(
         "act",
-        'Run Freefall command lines in order (click @"target", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
+        'Run Freefall command lines in order (click @"target", click @"target" right, drag @"from" @"to", open "App Name", open "https://...", type "text", press KEY, scroll, wait). Use @"description" or a find ref instead of coordinates.',
         {
             "type": "object",
             "properties": {
@@ -250,6 +264,16 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+def _safe_log_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return redact(value)[:400]
+    if isinstance(value, list):
+        return [_safe_log_value(v) for v in value[:20]]
+    if isinstance(value, dict):
+        return {str(k): _safe_log_value(v) for k, v in value.items()}
+    return value
+
+
 class LiveAgent:
     def __init__(
         self,
@@ -305,6 +329,8 @@ class LiveAgent:
         self.agent_text = ""
         self.user_text = ""
         self.closed = False
+        self._started = False
+        self._ended_logged = False
         # Full-duplex models (gemini-live-duplex-1) send no `interrupted` and
         # cancel no tool calls: the agent does both when the user talks.
         self.duplex = getattr(backend, "full_duplex", False) is True
@@ -314,10 +340,21 @@ class LiveAgent:
         # voice is dropped and its tool calls (duplex ones come late) refused.
         self.heard_stop = False
 
+    def _log(self, type_: str, **fields: Any) -> None:
+        tele = getattr(self.s, "telemetry", None)
+        if tele is None:
+            return
+        try:
+            tele.event(type_, **fields)
+        except OSError:
+            pass
+
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         await self.backend.connect(LIVE_PROMPT, TOOLS)
         self.metrics.started_t = self.s.clock.now()
+        self._started = True
+        self._log("live_start", model=self.backend.model, provider=self.backend.name, fps=self.backend.max_fps)
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
@@ -332,7 +369,16 @@ class LiveAgent:
         for t in others:
             t.cancel()
         await asyncio.gather(*others, return_exceptions=True)
-        await self.backend.close()
+        try:
+            await self.backend.close()
+        finally:
+            if self._started and not self._ended_logged:
+                self._ended_logged = True
+                if getattr(self.s, "telemetry", None) is not None:
+                    summ = self.summary()
+                    if summ.get("errors"):
+                        summ["errors"] = [redact(str(e))[:200] for e in summ["errors"]]
+                    self._log("live_end", **summ)
 
     def cancel_tools(self) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
@@ -489,8 +535,11 @@ class LiveAgent:
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
-                await self._spoken_stop()
+            if ev.final:
+                if self.user_text.strip():
+                    self._log("live_transcript", role="user", text=redact(self.user_text[-400:]))
+                if self.duplex and is_stop(ev.text):
+                    await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
                 return
@@ -520,9 +569,27 @@ class LiveAgent:
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=True)
+                self._log("live_transcript", role="agent", text=redact(self.agent_text[-400:]))
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
+            if ev.usage.total() > 0:
+                mins = max(1e-6, (s.clock.now() - self.metrics.started_t) / 60) if self.metrics.started_t else 0.0
+                session_cost = self.metrics.usage.cost(self.backend.model) + mins * PER_MINUTE.get(
+                    self.backend.model, 0.0
+                )
+                self._log(
+                    "live_usage",
+                    model=self.backend.model,
+                    in_text=ev.usage.in_text,
+                    in_audio=ev.usage.in_audio,
+                    in_image=ev.usage.in_image,
+                    out_text=ev.usage.out_text,
+                    out_audio=ev.usage.out_audio,
+                    tokens=ev.usage.total(),
+                    cost_usd=round(ev.usage.cost(self.backend.model), 6),
+                    session_cost_usd=round(session_cost, 6),
+                )
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
 
@@ -585,12 +652,23 @@ class LiveAgent:
             result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]}
         done = self.s.clock.now()
         self.last_tool_t = done
+        ok = bool(result.get("ok", True))
+        ms = round((done - t0) * 1000)
         self.metrics.tool_calls.append(
-            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": bool(result.get("ok", True))}
+            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok}
         )
         self.trace.append(
-            {"t": round(t0, 3), "ms": round((done - t0) * 1000), "tool": ev.name, "args": ev.args, "result": result}
+            {"t": round(t0, 3), "ms": ms, "tool": ev.name, "args": ev.args, "result": result}
         )
+        tool_fields: dict[str, Any] = {
+            "name": ev.name,
+            "args": _safe_log_value(ev.args),
+            "ok": ok,
+            "ms": ms,
+        }
+        if result.get("error"):
+            tool_fields["error"] = redact(str(result["error"]))[:200]
+        self._log("live_tool", **tool_fields)
         await self._reply(ev, result)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
@@ -811,7 +889,7 @@ class LiveAgent:
             "tool_calls": len(m.tool_calls),
             "usage": json.loads(json.dumps(m.usage.__dict__)),
             "cost_usd": round(m.usage.cost(self.backend.model) + mins * PER_MINUTE.get(self.backend.model, 0.0), 5),
-            "resolver": dict(self.resolver.stats),
+            "resolver": dict(self.resolver.stats) if self.resolver is not None else {},
             "decisions": m.decisions,
             "interrupts": m.interrupts,
             "errors": m.errors[-5:],
