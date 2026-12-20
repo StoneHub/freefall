@@ -70,7 +70,7 @@ class DriveNotAllowed(ValueError):
     Also sent as a WebSocket 1008 close reason (RFC 6455 limit: 123 UTF-8 bytes).
     """
 
-    MESSAGE = "drive is disabled by brain config; set drive_allowed = true in ~/.config/freefall/config.toml"
+    MESSAGE = "drive is disabled; set drive_allowed = true in the active server config"
 
     def __init__(self, message: str = MESSAGE):
         super().__init__(message)
