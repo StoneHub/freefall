@@ -1,6 +1,6 @@
 import Foundation
 import FreefallClient
-import FreefallCore
+@testable import FreefallCore
 import Testing
 @testable import FreefallApp
 
@@ -43,6 +43,7 @@ private func makeAskState(
     s.ensureBrain = { _, _ in }
     var deactivations = 0
     s.deactivateApp = { deactivations += 1 }
+    s.appIsActive = { true }
     if connected {
         s.session = ClientSession(config: SessionConfig())
         s.status = .connected
@@ -143,4 +144,107 @@ private func makeAskState(
     #expect(deactivations() == 0)
     #expect(showedDisclosure == 1)
     #expect(s.needsDisclosure)
+    #expect(s.pendingFocusYield)
+}
+
+@MainActor @Test func disclosureDeferredDriveSubmitYieldsOnceAfterConsentAndConnect() {
+    let (s, deactivations) = makeAskState(disclosureAccepted: false, connected: false)
+    var showedDisclosure = 0
+    s.showDisclosure = { showedDisclosure += 1 }
+    s.ask("open Help menu")
+    #expect(showedDisclosure == 1)
+    #expect(deactivations() == 0)
+    #expect(s.pendingFocusYield)
+    #expect(s.pendingText.map(\.text) == ["open Help menu"])
+
+    // A connected event before consent keeps both the request and deferred yield.
+    let early = ClientSession(config: SessionConfig())
+    s.wire(early)
+    s.session = early
+    early.events.connected(SessionCreated(session: "early"))
+    #expect(deactivations() == 0)
+    #expect(s.pendingFocusYield)
+    #expect(s.pendingText.map(\.text) == ["open Help menu"])
+
+    s.acceptDisclosure()
+    let session = ClientSession(config: SessionConfig())
+    s.wire(session)
+    s.session = session
+    session.events.connected(SessionCreated(session: "offline"))
+    #expect(s.status == .connected)
+    #expect(s.effectiveMode == .drive)
+    #expect(s.pendingText.isEmpty)
+    #expect(!s.pendingFocusYield)
+    #expect(deactivations() == 1)
+
+    // A later reconnect does not yield a second time.
+    session.events.connected(SessionCreated(session: "offline-2"))
+    #expect(deactivations() == 1)
+}
+
+@MainActor @Test func disclosureDeferredDriveSubmitDoesNotYieldIfModeChangedOrFocusLostOrStopped() {
+    // Switched away from Drive before connect drains.
+    let (modeChanged, modeDeactivations) = makeAskState(disclosureAccepted: false, connected: false)
+    modeChanged.ask("open Help menu")
+    modeChanged.mode = .dryRun
+    modeChanged.acceptDisclosure()
+    let modeSession = ClientSession(config: SessionConfig())
+    modeChanged.wire(modeSession)
+    modeChanged.session = modeSession
+    modeSession.events.connected(SessionCreated(session: "offline"))
+    #expect(modeChanged.pendingText.isEmpty)
+    #expect(!modeChanged.pendingFocusYield)
+    #expect(modeDeactivations() == 0)
+
+    // Freefall no longer owns focus before connect drains.
+    let (inactive, inactiveDeactivations) = makeAskState(disclosureAccepted: false, connected: false)
+    inactive.ask("open Help menu")
+    inactive.appIsActive = { false }
+    inactive.acceptDisclosure()
+    let inactiveSession = ClientSession(config: SessionConfig())
+    inactive.wire(inactiveSession)
+    inactive.session = inactiveSession
+    inactiveSession.events.connected(SessionCreated(session: "offline"))
+    #expect(inactive.pendingText.isEmpty)
+    #expect(!inactive.pendingFocusYield)
+    #expect(inactiveDeactivations() == 0)
+
+    // Stopped before accepting disclosure clears the deferred yield.
+    let (stopped, stoppedDeactivations) = makeAskState(disclosureAccepted: false, connected: false)
+    stopped.ask("open Help menu")
+    #expect(stopped.pendingFocusYield)
+    stopped.stop()
+    #expect(stopped.pendingText.isEmpty)
+    #expect(!stopped.pendingFocusYield)
+    stopped.acceptDisclosure()
+    let stoppedSession = ClientSession(config: SessionConfig())
+    stopped.wire(stoppedSession)
+    stopped.session = stoppedSession
+    stoppedSession.events.connected(SessionCreated(session: "offline"))
+    #expect(stoppedDeactivations() == 0)
+}
+
+@MainActor @Test func connectingDriveSubmitAfterConsentDoesNotYieldTwice() {
+    let (s, deactivations) = makeAskState(disclosureAccepted: true, connected: false)
+    s.ask("open Help menu")
+    #expect(deactivations() == 1)
+    #expect(!s.pendingFocusYield)
+
+    let session = ClientSession(config: SessionConfig())
+    s.wire(session)
+    s.session = session
+    session.events.connected(SessionCreated(session: "offline"))
+    #expect(deactivations() == 1)
+}
+
+@MainActor @Test func disclosureDeferredReplayDoesNotYieldAfterConsent() {
+    let (s, deactivations) = makeAskState(disclosureAccepted: false, connected: false)
+    s.ask("open Help menu", replay: true)
+    #expect(!s.pendingFocusYield)
+    s.acceptDisclosure()
+    let session = ClientSession(config: SessionConfig())
+    s.wire(session)
+    s.session = session
+    session.events.connected(SessionCreated(session: "offline"))
+    #expect(deactivations() == 0)
 }

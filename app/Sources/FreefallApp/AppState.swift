@@ -417,6 +417,12 @@ final class AppState: ObservableObject {
     /// not land on Freefall itself (matching `insertAnswer()`). Replaced in
     /// tests; optional-chained so headless `swift test` stays safe when `NSApp` is nil.
     var deactivateApp: () -> Void = { (NSApp as NSApplication?)?.deactivate() }
+    /// Whether Freefall currently owns focus. Replaced in tests; optional-chained
+    /// so headless `swift test` stays safe when `NSApp` is nil.
+    var appIsActive: () -> Bool = { (NSApp as NSApplication?)?.isActive ?? false }
+    /// Set when a typed, non-replay Drive request is queued while disclosure is
+    /// still pending; consumed once when `events.connected` drains it after consent.
+    private(set) var pendingFocusYield = false
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
@@ -882,6 +888,7 @@ final class AppState: ObservableObject {
 
     func failPending(_ why: String) {
         pendingText.removeAll()
+        pendingFocusYield = false
         if firstLook {
             firstLookState = .failed(why)
             endFirstLook()
@@ -977,6 +984,11 @@ final class AppState: ObservableObject {
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             let queued = self.pendingText
             self.pendingText.removeAll()
+            let yieldAfterConsent = self.pendingFocusYield
+            self.pendingFocusYield = false
+            if yieldAfterConsent, !queued.isEmpty, self.effectiveMode == .drive, self.appIsActive() {
+                self.deactivateApp()
+            }
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
@@ -1044,7 +1056,8 @@ final class AppState: ObservableObject {
         // Opening the command box activates Freefall; yield focus back before
         // Drive-mode HID input runs (the transient popover closes and the
         // floating panel stays visible with `hidesOnDeactivate = false`).
-        let shouldYield = !replay && effectiveMode == .drive && disclosureAccepted
+        let isLiveDrive = !replay && effectiveMode == .drive
+        let shouldYield = isLiveDrive && disclosureAccepted
         if let session, status == .connected, disclosureAccepted {
             draft = ""
             if shouldYield { deactivateApp() }
@@ -1052,6 +1065,7 @@ final class AppState: ObservableObject {
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
+            if isLiveDrive && !disclosureAccepted { pendingFocusYield = true }
             draft = ""
             if status != .connecting { connect() }
             if shouldYield, status == .connecting || status == .connected { deactivateApp() }
@@ -1081,6 +1095,7 @@ final class AppState: ObservableObject {
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
+        pendingFocusYield = false
         pendingText = ["Find the most obvious button on screen and say what it does. Dry run: do not change anything."]
         connect()
     }
@@ -1097,6 +1112,7 @@ final class AppState: ObservableObject {
         demoSaid = ""
         demoTaskID = nil
         forcedMode = .dryRun
+        pendingFocusYield = false
         pendingText = [PendingText(text: Self.instantDemoText)]
         connect()
     }
@@ -1142,6 +1158,7 @@ final class AppState: ObservableObject {
         firstLookTaskID = nil
         firstLookStarted = audioClock()
         forcedMode = .dryRun
+        pendingFocusYield = false
         pendingText = [PendingText(text: Self.instantDemoText)]
         connect()
     }
@@ -1154,6 +1171,7 @@ final class AppState: ObservableObject {
         firstLook = false
         forcedMode = nil
         pendingText.removeAll()
+        pendingFocusYield = false
         session?.close()
         session = nil
         status = .off
@@ -1186,6 +1204,7 @@ final class AppState: ObservableObject {
 
     func stop() {
         pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        pendingFocusYield = false
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")
     }
