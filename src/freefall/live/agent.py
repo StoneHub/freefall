@@ -61,14 +61,13 @@ Tools:
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
 - draw(lines): draw on the user's screen, never acting, one line per item (up to 12 lines; up to 8 with keep):
-    circle X Y R [color=yellow] [width=4]         circle @"target" 30
-    ellipse X Y W H                               box X Y W H ["label"]
-    line X1 Y1 X2 Y2                              arrow X1 Y1 X2 Y2 ["label"]
-    stroke X1 Y1 X2 Y2 ...                        text X Y "label"
-    card X Y "text"                               step 1 @"target" "Type here"
-    label @"target" "This one"                    answer "written answer"    clear
-  Options: color=orange|yellow|cyan|green|red|white|gray|#RRGGBB, width=1-24, keep (stays until clear/Esc).
-  Unlike act, draw accepts raw pixel coordinates inside the screen size (call stats() if you want exact screen width/height). @"target" becomes the target's centre. For a sketch (e.g. a smiley face: head circle, two eye circles, curved smile stroke) or a chart (axes lines, curve stroke, text labels), use pixel coordinates directly. Drawings fade after a few seconds unless keep is set; Esc clears them.
+    pen X Y DX DY [DX DY ...] [speed=normal]      marker X Y DX DY [DX DY ...]  (animated live ink: start X Y, then relative DX DY moves, up to 64 moves)
+    stroke X1 Y1 X2 Y2 ...                        line X1 Y1 X2 Y2              arrow X1 Y1 X2 Y2 ["label"]
+    circle X Y R [color=yellow] [width=4]         circle @"target" 30           ellipse X Y W H
+    box X Y W H ["label"]                         text X Y "label"              card X Y "text"
+    step 1 @"target" "Type here"                  label @"target" "This one"    answer "written answer"    clear
+  Options: color=orange|yellow|cyan|green|red|white|gray|#RRGGBB, width=1-24, speed=slow|normal|fast (for pen/marker), keep (stays until clear/Esc).
+  Unlike act, draw accepts raw pixel coordinates inside the screen size (call stats() if you want exact screen width/height). @"target" becomes the target's centre. For freehand pictures or sketches (e.g. a bird, smiley face, diagram), prefer smooth animated pen/stroke curves with color and width and omit text labels; for charts, combine axes lines, a curve stroke, and text labels. Drawings fade after a few seconds unless keep is set; Esc clears them.
 - stats(): read-only session info returning screen dimensions (width, height), elapsed seconds, live API spend (total USD, rate/min, audio/screen/text breakdown), and a timestamped spend series you can plot with draw().
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
@@ -116,7 +115,7 @@ TOOLS = [
     ),
     ToolSpec(
         "draw",
-        'Draw on the user\'s screen (circle, ellipse, box, line, arrow, stroke, text, card, step, label, answer, clear; options: color=..., width=N, keep). Never acts. Accepts either @"description" or pixel coordinates inside the screen size.',
+        'Draw on the user\'s screen (pen, marker, stroke, line, circle, ellipse, box, arrow, text, card, step, label, answer, clear; options: color=..., width=N, speed=slow|normal|fast, keep). Never acts. Accepts either @"description" or pixel coordinates inside the screen size.',
         {
             "type": "object",
             "properties": {

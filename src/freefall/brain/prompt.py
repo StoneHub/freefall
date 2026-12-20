@@ -97,12 +97,16 @@ DRAW_IN_APP = f"""- You can draw. To draw in an app (a canvas, paint program, wh
 # capability; removed from the prompt for clients without it).
 DRAW_SECTION = """
 Marking up the user's screen (an overlay: shown, never clicked; nothing in the app changes; to draw in the app itself, use the mouse as said below):
+pen X Y DX DY [DX DY ...]                 (animated live freehand ink: start X Y, then relative DX DY moves; color=..., width=N, speed=slow|normal|fast, keep)
+marker X Y DX DY [DX DY ...]              (animated wide highlighter stroke)
+stroke X1 Y1 X2 Y2 ...                    (smoothed curve through absolute points; line X1 Y1 X2 Y2 for straight lines)
 box X Y W H "label"  or  box #N "label"   (outline a target; circle X Y R and ellipse X Y W H work too)
 arrow X1 Y1 X2 Y2 "label"                 (a curved arrow to the second point)
 step K X Y "label"                        (numbered badge K)
 label X Y "text"                          (a short tag)
 erase @id | clear                         (remove a named drawing, or all)
 answer "text"                             (a written answer card: full detail, \\n for new lines, ## headings, 1. steps, - lists)
+- When asked to draw or sketch a picture on the screen (like a bird or face), use smooth pen or stroke curves with color=... and width=... and omit text labels (never stamp callout tags onto a sketch).
 - Just before a step the user should see coming (sending, deleting, a hard-to-find control), box or arrow its target with a 1-3 word label, then act.
 - When the user asks a question instead of giving a task, write the answer in full with answer "...", then done.
 """
