@@ -140,8 +140,36 @@ def test_another_client_asking_for_drive_at_session_create_is_refused():
         assert closed.value.rcvd.code == 1008
         assert closed.value.rcvd.reason == DriveNotAllowed.MESSAGE
         assert "drive_allowed = true" in closed.value.rcvd.reason
-        assert "~/.config/freefall/config.toml" in closed.value.rcvd.reason
+        assert "active server config" in closed.value.rcvd.reason
+        assert "~/.config/freefall/config.toml" not in closed.value.rcvd.reason
         assert len(DriveNotAllowed.MESSAGE.encode()) <= 123
+
+    asyncio.run(run())
+
+
+def test_custom_config_controls_drive_allowed_independently_of_default(tmp_path, monkeypatch):
+    from freefall import config as config_mod
+
+    default_cfg = tmp_path / "default.toml"
+    custom_cfg = tmp_path / "custom.toml"
+    default_cfg.write_text("drive_allowed = true\n", encoding="utf-8")
+    custom_cfg.write_text("drive_allowed = false\n", encoding="utf-8")
+    monkeypatch.setattr(config_mod, "CONFIG_PATHS", [default_cfg])
+
+    async def run():
+        # Active --config keeps Drive refused even when the default config enables it.
+        refused_hub = Hub(config_mod.load_config(custom_cfg))
+        answer = await _create(refused_hub, modes=["dry-run", "drive"], mode="drive", drive_consent=True)
+        assert answer.code == 1008
+        assert answer.reason == DriveNotAllowed.MESSAGE
+        assert len(answer.reason.encode()) <= 123
+        assert "~/.config/freefall/config.toml" not in answer.reason
+
+        # Enabling drive_allowed in the active custom config allows external Drive.
+        custom_cfg.write_text("drive_allowed = true\n", encoding="utf-8")
+        allowed_hub = Hub(config_mod.load_config(custom_cfg))
+        created = await _create(allowed_hub, modes=["dry-run", "drive"], mode="drive", drive_consent=True)
+        assert created["type"] == "session.created"
 
     asyncio.run(run())
 
