@@ -26,14 +26,16 @@ from freefall.types import ToolSpec
 from test_live import local_session
 
 STUB = Path(__file__).with_name("glint_stub.py")
+DIAGRAM_STUB = Path(__file__).with_name("glint_diagram_stub.py")
 posix = pytest.mark.skipif(not hasattr(os, "getuid"), reason="glint-mcp is a macOS program; needs POSIX ownership")
 
 
-def stub(tmp_path, mode="", *args, **kw) -> tuple[McpStdio, Path]:
+def stub(tmp_path, mode="", *args, script: Path = STUB, **kw) -> tuple[McpStdio, Path]:
     """The stub as a child of this test, with a log of what it received."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     log = tmp_path / "glint.log"
     env = dict(os.environ, GLINT_STUB_LOG=str(log), GLINT_STUB_MODE=mode)
-    return McpStdio([sys.executable, str(STUB), *(args or ("--headless",))], env=env, **kw), log
+    return McpStdio([sys.executable, str(script), *(args or ("--headless",))], env=env, **kw), log
 
 
 def read(log: Path) -> list[dict]:
@@ -727,8 +729,8 @@ def test_live_shows_a_scene_in_dry_run_and_guide_without_acting(tmp_path, monkey
         return backend, at_start, shown, looked, again, acts, during, list(s.acted), proc.returncode, mcp, read(log)
 
     backend, at_start, shown, looked, again, acts, during, acted, code, mcp, entries = asyncio.run(run())
-    assert backend.tools == [*(t.name for t in TOOLS), "scene", "scene_view"]
-    assert backend.system.startswith(LIVE_PROMPT) and backend.system.endswith(glint.PROMPT)
+    assert backend.tools == [*(t.name for t in TOOLS), "scene", "scene_view", "chart"]
+    assert backend.system.startswith(LIVE_PROMPT) and glint.PROMPT in backend.system
     assert at_start == (False, False)  # Live started; the program did not
     assert shown["ok"] and shown["kind"] == "model" and looked["ok"] and looked["selected"] == "post"
     assert again == looked
@@ -898,6 +900,526 @@ def test_an_extra_cannot_replace_a_built_in_tool():
     assert extra == {"ok": True, "from": "extra"} and sneaky.called == ["extra"] and sneaky.closed
 
 
+# ------------------------------------------------------------------ labeled edges, modes & incremental edits
+def test_diagram_styles_labeled_edges_and_sequence_repeated_messages():
+    # Default diagram omits diagramStyle and blank edge labels.
+    plain = glint.diagram_scene(
+        "Plain",
+        [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+        [{"from": "a", "to": "b", "label": "   \u200b\ud83d  "}],
+    )
+    assert "diagramStyle" not in plain
+    assert plain["edges"] == [{"from": "a", "to": "b"}]
+
+    # All four modes are accepted and normalized.
+    for mode in ("flow", "Architecture", "mindmap", "SEQUENCE"):
+        s = glint.diagram_scene("S", [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}], [], style=mode)
+        assert s["diagramStyle"] == mode.lower()
+
+    # Invalid style is rejected cleanly.
+    with pytest.raises(GlintError, match="diagram style"):
+        glint.diagram_scene("S", [{"id": "a", "label": "A"}], [], style="pie")
+
+    # Edge labels are sanitized and clamped to 80 UTF-8 bytes without breaking multi-byte chars.
+    long_label = "é" * 60
+    labeled = glint.diagram_scene(
+        "Flow",
+        [{"id": "c", "label": "Client"}, {"id": "s", "label": "Server"}],
+        [{"from": "c", "to": "s", "label": f"  {long_label}\ud83d\n "}],
+        style="flow",
+    )
+    edge_label = labeled["edges"][0]["label"]
+    assert len(edge_label.encode("utf-8")) <= 80 and edge_label.startswith("é")
+    json.dumps(labeled, ensure_ascii=False).encode("utf-8")
+
+    # Sequence mode keeps repeated distinct ordered messages on the same pair (and repeated later messages).
+    seq = glint.diagram_scene(
+        "Login",
+        [{"id": "client", "label": "Browser"}, {"id": "api", "label": "API"}, {"id": "db", "label": "DB"}],
+        [
+            {"from": "client", "to": "api", "label": "POST /login"},
+            {"from": "api", "to": "db", "label": "SELECT user"},
+            {"from": "db", "to": "api", "label": "row"},
+            {"from": "api", "to": "client", "label": "200 OK"},
+            {"from": "client", "to": "api", "label": "GET /me"},
+            {"from": "client", "to": "api", "label": "POST /login"},
+        ],
+        style="sequence",
+    )
+    assert seq["diagramStyle"] == "sequence"
+    assert seq["edges"] == [
+        {"from": "client", "to": "api", "label": "POST /login"},
+        {"from": "api", "to": "db", "label": "SELECT user"},
+        {"from": "db", "to": "api", "label": "row"},
+        {"from": "api", "to": "client", "label": "200 OK"},
+        {"from": "client", "to": "api", "label": "GET /me"},
+        {"from": "client", "to": "api", "label": "POST /login"},
+    ]
+    # Sequence participants sit left-to-right in declaration order inside 0.1..0.9.
+    xs = [n["x"] for n in seq["nodes"]]
+    assert xs == sorted(xs) and len(set(xs)) == 3
+    assert all(0.1 <= n[k] <= 0.9 for n in seq["nodes"] for k in "xy")
+
+
+def test_new_unrelated_scenes_get_fresh_scene_ids_while_follow_up_edits_keep_id():
+    d1 = glint.diagram_scene("First", [{"id": "a", "label": "A"}], [])
+    d2 = glint.diagram_scene("Second", [{"id": "a", "label": "A"}], [])
+    m1 = glint.model_scene("M1", MODEL["parts"])
+    m2 = glint.model_scene("M2", MODEL["parts"])
+    n1 = glint.note_scene("N1", "one")
+    n2 = glint.note_scene("N2", "two")
+    assert len({d1["id"], d2["id"], m1["id"], m2["id"], n1["id"], n2["id"]}) == 6
+
+    edited = glint.apply_diagram_edits(d1, edits=[{"action": "add", "id": "b", "label": "B"}])
+    assert edited["id"] == d1["id"]
+    assert edited["title"] == "First"
+
+
+def test_apply_diagram_edits_preserves_ids_positions_title_and_supports_all_ops():
+    base = glint.diagram_scene(
+        "Request Flow",
+        [
+            {"id": "client", "label": "Browser", "x": 0.15, "y": 0.4},
+            {"id": "api", "label": "API", "x": 0.52, "y": 0.6},
+            {"id": "db", "label": "Postgres", "x": 0.85, "y": 0.45},
+        ],
+        [
+            {"from": "client", "to": "api", "label": "HTTPS"},
+            {"from": "api", "to": "db", "label": "SQL"},
+        ],
+        style="architecture",
+    )
+    snapshot_before = json.loads(json.dumps(base))
+
+    # Add cache, rename API -> Gateway, unlink api->db, link Gateway->cache and cache->db (using new label too).
+    step1 = glint.apply_diagram_edits(
+        base,
+        edits=[
+            {"action": "add", "id": "cache", "label": "Redis"},
+            {"action": "rename", "id": "api", "label": "Gateway"},
+            {"action": "unlink", "from": "api", "to": "db"},
+            {"action": "link", "from": "Gateway", "to": "cache", "label": "lookup"},
+            {"action": "link", "from": "cache", "to": "db", "label": "miss"},
+        ],
+    )
+    assert base == snapshot_before  # pure: never mutates caller dict
+    assert step1["id"] == base["id"]
+    assert step1["title"] == "Request Flow"
+    assert step1["diagramStyle"] == "architecture"
+    by_id = {n["id"]: n for n in step1["nodes"]}
+    # Existing node IDs and exact positions are preserved.
+    assert (by_id["client"]["x"], by_id["client"]["y"]) == (0.15, 0.4)
+    assert (by_id["api"]["x"], by_id["api"]["y"]) == (0.52, 0.6)
+    assert by_id["api"]["label"] == "Gateway"
+    assert (by_id["db"]["x"], by_id["db"]["y"]) == (0.85, 0.45)
+    # New node is placed inside bounds and does not sit on top of an existing node.
+    cx, cy = by_id["cache"]["x"], by_id["cache"]["y"]
+    assert 0.1 <= cx <= 0.9 and 0.1 <= cy <= 0.9
+    for existing_id in ("client", "api", "db"):
+        ex, ey = by_id[existing_id]["x"], by_id[existing_id]["y"]
+        assert ((cx - ex) ** 2 + (cy - ey) ** 2) ** 0.5 >= 0.08
+    assert step1["edges"] == [
+        {"from": "client", "to": "api", "label": "HTTPS"},
+        {"from": "api", "to": "cache", "label": "lookup"},
+        {"from": "cache", "to": "db", "label": "miss"},
+    ]
+
+    # Removing a node also removes its incident edges, and title/style can be updated explicitly.
+    step2 = glint.apply_diagram_edits(
+        step1,
+        edits=[{"action": "remove", "id": "Redis"}],
+        title="Direct Flow",
+        style="flow",
+    )
+    assert step2["id"] == base["id"]
+    assert step2["title"] == "Direct Flow" and step2["diagramStyle"] == "flow"
+    assert [n["id"] for n in step2["nodes"]] == ["client", "api", "db"]
+    assert step2["edges"] == [{"from": "client", "to": "api", "label": "HTTPS"}]
+
+
+def test_sequence_incremental_link_and_unlink_by_label():
+    seq = glint.diagram_scene(
+        "Auth",
+        [{"id": "c", "label": "Client"}, {"id": "s", "label": "Server"}],
+        [
+            {"from": "c", "to": "s", "label": "POST /login"},
+            {"from": "s", "to": "c", "label": "200 OK"},
+            {"from": "c", "to": "s", "label": "GET /me"},
+        ],
+        style="sequence",
+    )
+    # Adding another c->s message preserves all prior messages in order.
+    added = glint.apply_diagram_edits(
+        seq,
+        edits=[{"action": "link", "from": "c", "to": "s", "label": "POST /logout"}],
+    )
+    assert [e["label"] for e in added["edges"]] == ["POST /login", "200 OK", "GET /me", "POST /logout"]
+
+    # Unlinking without a label is refused when multiple labeled edges share (from, to).
+    with pytest.raises(GlintError, match="include label"):
+        glint.apply_diagram_edits(added, edits=[{"action": "unlink", "from": "c", "to": "s"}])
+
+    # Unlinking with label removes only that message.
+    unlinked = glint.apply_diagram_edits(
+        added,
+        edits=[{"action": "unlink", "from": "c", "to": "s", "label": "get /me"}],
+    )
+    assert [e["label"] for e in unlinked["edges"]] == ["POST /login", "200 OK", "POST /logout"]
+
+    # Switching from sequence to flow collapses duplicate (from, to) pairs; re-linking updates label in place.
+    as_flow = glint.apply_diagram_edits(
+        unlinked,
+        style="flow",
+        edits=[{"action": "link", "from": "c", "to": "s", "label": "HTTPS"}],
+    )
+    assert as_flow["diagramStyle"] == "flow"
+    assert as_flow["edges"] == [
+        {"from": "c", "to": "s", "label": "HTTPS"},
+        {"from": "s", "to": "c", "label": "200 OK"},
+    ]
+
+    # Adding a node without explicit id auto-generates a unique id even when label already exists.
+    auto_id = glint.apply_diagram_edits(
+        as_flow,
+        edits=[{"action": "add", "label": "Client"}],
+    )
+    assert [n["id"] for n in auto_id["nodes"]] == ["c", "s", "Client"]
+    auto_id2 = glint.apply_diagram_edits(auto_id, edits=[{"action": "add", "label": "Client"}])
+    assert [n["id"] for n in auto_id2["nodes"]] == ["c", "s", "Client", "Client-2"]
+
+
+def test_edit_re_shows_hidden_overlay_and_works_in_live_session(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path / "hidden", "", "--attach", "/private/control", script=DIAGRAM_STUB)
+        tools = GlintTools(mcp)
+        await tools.call("scene", dict(DIAGRAM))
+        hidden = await tools.call("scene", {"op": "hide"})
+        edited = await tools.call("scene", {"op": "edit", "edits": [{"action": "rename", "id": "mic", "label": "Mic"}]})
+        await tools.close()
+        return hidden, edited, calls(log)
+
+    hidden, edited, sent = asyncio.run(run())
+    assert hidden["ok"] and hidden["on_screen"] is False
+    assert edited["ok"] and edited["on_screen"] is True
+    assert [name for name, _ in sent] == [
+        "scene_replace",
+        "overlay_set",
+        "overlay_set",
+        "workspace_get",
+        "scene_replace",
+        "overlay_set",
+    ]
+    assert sent[-1] == ("overlay_set", {"visible": True, "expectedRevision": 4})
+
+
+def test_incremental_edits_end_to_end_selection_retention_and_status_inspection(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path, "", "--attach", "/private/control", script=DIAGRAM_STUB)
+        tools = GlintTools(mcp)
+        created = await tools.call(
+            "scene",
+            {
+                "op": "diagram",
+                "title": "Auth Flow",
+                "style": "architecture",
+                "nodes": [{"id": "gw", "label": "Gateway"}, {"id": "svc", "label": "Service"}],
+                "edges": [{"from": "gw", "to": "svc", "label": "gRPC"}],
+            },
+        )
+        selected = await tools.call("scene_view", {"select": "Gateway"})
+        inspected = await tools.call("scene", {"op": "status"})
+        edited = await tools.call(
+            "scene",
+            {
+                "op": "edit",
+                "expected_revision": inspected["revision"],
+                "edits": [
+                    {"action": "add", "id": "db", "label": "Postgres"},
+                    {"action": "link", "from": "svc", "to": "db", "label": "SQL"},
+                    {"action": "rename", "id": "svc", "label": "Auth Service"},
+                ],
+            },
+        )
+        # Removing the selected node clears selection while keeping scene ID.
+        removed_selected = await tools.call("scene", {"op": "edit", "edits": [{"action": "remove", "id": "gw"}]})
+        # Re-select svc, then create a brand-new unrelated diagram that also has id "svc": fresh ID clears selection!
+        reselected = await tools.call("scene_view", {"select": "svc"})
+        unrelated = await tools.call(
+            "scene",
+            {
+                "op": "diagram",
+                "title": "Unrelated CI",
+                "nodes": [{"id": "svc", "label": "Build"}],
+                "edges": [],
+            },
+        )
+        await tools.close()
+        return created, selected, inspected, edited, removed_selected, reselected, unrelated, calls(log)
+
+    created, selected, inspected, edited, removed_selected, reselected, unrelated, sent = asyncio.run(run())
+    assert created["ok"] and created["style"] == "architecture" and created["on_screen"] is True
+    assert created["nodes"] == [{"id": "gw", "label": "Gateway"}, {"id": "svc", "label": "Service"}]
+    assert created["edges"] == [{"from": "gw", "to": "svc", "label": "gRPC"}]
+    assert selected["ok"] and selected["selected"] == "gw"
+    assert inspected["ok"] and inspected["style"] == "architecture" and inspected["revision"] == 3
+    assert inspected["nodes"] == [{"id": "gw", "label": "Gateway"}, {"id": "svc", "label": "Service"}]
+    assert inspected["edges"] == [{"from": "gw", "to": "svc", "label": "gRPC"}]
+
+    # Follow-up edit retained selection ("gw"), preserved scene ID, and skipped redundant overlay_set.
+    assert edited["ok"] and edited["selected"] == "gw" and edited["on_screen"] is True
+    assert edited["nodes"] == [
+        {"id": "gw", "label": "Gateway"},
+        {"id": "svc", "label": "Auth Service"},
+        {"id": "db", "label": "Postgres"},
+    ]
+    assert edited["edges"] == [
+        {"from": "gw", "to": "svc", "label": "gRPC"},
+        {"from": "svc", "to": "db", "label": "SQL"},
+    ]
+    assert removed_selected["ok"] and removed_selected["selected"] is None
+    assert removed_selected["edges"] == [{"from": "svc", "to": "db", "label": "SQL"}]
+    assert reselected["ok"] and reselected["selected"] == "svc"
+    assert unrelated["ok"] and unrelated["selected"] is None  # fresh scene ID cleared selection
+
+    replaces = [args for name, args in sent if name == "scene_replace"]
+    assert len(replaces) == 4
+    first_id = replaces[0]["scene"]["id"]
+    assert replaces[1]["scene"]["id"] == first_id and replaces[1]["expectedRevision"] == 3
+    assert replaces[2]["scene"]["id"] == first_id and replaces[2]["expectedRevision"] == 4
+    assert replaces[3]["scene"]["id"] != first_id and "expectedRevision" not in replaces[3]
+    # Preserved positions of gw and svc between initial diagram and first edit.
+    pos0 = {n["id"]: (n["x"], n["y"]) for n in replaces[0]["scene"]["nodes"]}
+    pos1 = {n["id"]: (n["x"], n["y"]) for n in replaces[1]["scene"]["nodes"]}
+    assert pos1["gw"] == pos0["gw"] and pos1["svc"] == pos0["svc"]
+
+
+def test_incremental_edit_race_safe_expected_revision_rejects_stale_write(tmp_path):
+    """Replay-first race test: stub bumps revision right after workspace_get,
+    proving expectedRevision rejects the stale scene_replace without mutating
+    state or calling overlay_set."""
+
+    async def run():
+        mcp, log = stub(tmp_path, "bump_after_get", "--attach", "/private/control", script=DIAGRAM_STUB)
+        tools = GlintTools(mcp)
+        created = await tools.call(
+            "scene",
+            {
+                "op": "diagram",
+                "title": "Original",
+                "nodes": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+                "edges": [{"from": "a", "to": "b"}],
+            },
+        )
+        raced = await tools.call("scene", {"op": "edit", "edits": [{"action": "rename", "id": "a", "label": "Alpha"}]})
+        after = await tools.call("scene", {"op": "status"})
+        await tools.close()
+        return created, raced, after, calls(log)
+
+    created, raced, after, sent = asyncio.run(run())
+    assert created["ok"] and created["revision"] == 2
+    assert not raced["ok"] and "Revision conflict" in raced["error"]
+    # The concurrent external update survived untouched and our stale rename was never applied.
+    assert after["ok"] and after["title"] == "Concurrent external update"
+    assert after["nodes"] == [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}]
+    # Exact call order: create (replace, overlay), edit (get, failed replace -- NO overlay_set), status (get).
+    assert [name for name, _ in sent] == [
+        "scene_replace",
+        "overlay_set",
+        "workspace_get",
+        "scene_replace",
+        "workspace_get",
+    ]
+    assert sent[3][1]["expectedRevision"] == 2
+
+
+def test_invalid_edits_make_zero_state_changes_and_stay_honest_when_headless(tmp_path):
+    async def run():
+        # Part 1: syntactically invalid edits never even start glint-mcp.
+        mcp0, log0 = stub(tmp_path / "syntax", script=DIAGRAM_STUB)
+        tools0 = GlintTools(mcp0)
+        syntax_bad = [
+            await tools0.call("scene", {"op": "edit"}),
+            await tools0.call("scene", {"op": "edit", "edits": []}),
+            await tools0.call("scene", {"op": "edit", "edits": "add a"}),
+            await tools0.call("scene", {"op": "edit", "edits": [123]}),
+            await tools0.call("scene", {"op": "edit", "edits": [{"action": "explode"}]}),
+            await tools0.call("scene", {"op": "edit", "edits": [{"action": "add"}]}),
+            await tools0.call("scene", {"op": "edit", "edits": [{"action": "remove"}]}),
+            await tools0.call("scene", {"op": "edit", "edits": [{"action": "rename", "id": "a", "label": "   "}]}),
+            await tools0.call("scene", {"op": "edit", "edits": [{"action": "link", "from": "a"}]}),
+            await tools0.call("scene", {"op": "edit", "style": "radial"}),
+            await tools0.call("scene", {"op": "edit", "title": "   "}),
+            await tools0.call("scene", {"op": "edit", "title": "Ok", "expected_revision": "2"}),
+            await tools0.call("scene", {"op": "edit", "title": "Ok", "expected_revision": True}),
+            await tools0.call("scene", {"op": "edit", "title": "Ok", "expected_revision": -1}),
+            await tools0.call("scene", {"op": "diagram", "style": "pie", "nodes": [{"label": "A"}]}),
+        ]
+        starts0 = mcp0.starts
+        await tools0.close()
+
+        # Part 2: semantic failures against live headless workspace leave revision and scene untouched.
+        mcp, log = stub(tmp_path / "semantic", script=DIAGRAM_STUB)
+        tools = GlintTools(mcp)
+        model_shown = await tools.call("scene", dict(MODEL))
+        edit_on_model = await tools.call("scene", {"op": "edit", "title": "Nope"})
+        diag = await tools.call(
+            "scene",
+            {
+                "op": "diagram",
+                "title": "Keep Me",
+                "style": "flow",
+                "nodes": [
+                    {"id": "a", "label": "Worker"},
+                    {"id": "b", "label": "Worker"},
+                ],
+                "edges": [{"from": "a", "to": "b", "label": "step"}],
+            },
+        )
+        rev_before = diag["revision"]
+        semantic_bad = [
+            # Wrong expected_revision
+            await tools.call("scene", {"op": "edit", "title": "X", "expected_revision": rev_before + 9}),
+            # Atomic batch: valid add + valid rename + invalid link -> nothing changes
+            await tools.call(
+                "scene",
+                {
+                    "op": "edit",
+                    "edits": [
+                        {"action": "add", "id": "c", "label": "C"},
+                        {"action": "rename", "id": "a", "label": "Changed"},
+                        {"action": "link", "from": "c", "to": "missing"},
+                    ],
+                },
+            ),
+            # Duplicate explicit ID
+            await tools.call("scene", {"op": "edit", "edits": [{"action": "add", "id": "a", "label": "Dup"}]}),
+            # Self-loop
+            await tools.call("scene", {"op": "edit", "edits": [{"action": "link", "from": "a", "to": "a"}]}),
+            # Unlink non-existent edge / wrong label
+            await tools.call("scene", {"op": "edit", "edits": [{"action": "unlink", "from": "b", "to": "a"}]}),
+            await tools.call(
+                "scene", {"op": "edit", "edits": [{"action": "unlink", "from": "a", "to": "b", "label": "other"}]}
+            ),
+            # Ambiguous label reference
+            await tools.call("scene", {"op": "edit", "edits": [{"action": "remove", "id": "Worker"}]}),
+            # Removing all nodes
+            await tools.call(
+                "scene",
+                {"op": "edit", "edits": [{"action": "remove", "id": "a"}, {"action": "remove", "id": "b"}]},
+            ),
+        ]
+        status_after = await tools.call("scene", {"op": "status"})
+        # Valid headless edit succeeds, and still reports on_screen=False + headless note.
+        valid_edit = await tools.call(
+            "scene", {"op": "edit", "edits": [{"action": "rename", "id": "a", "label": "Primary"}]}
+        )
+        await tools.close()
+        return (
+            syntax_bad,
+            starts0,
+            log0.exists(),
+            model_shown,
+            edit_on_model,
+            diag,
+            semantic_bad,
+            status_after,
+            valid_edit,
+            calls(log),
+        )
+
+    (
+        syntax_bad,
+        starts0,
+        logged0,
+        model_shown,
+        edit_on_model,
+        diag,
+        semantic_bad,
+        status_after,
+        valid_edit,
+        sent,
+    ) = asyncio.run(run())
+
+    assert not any(r["ok"] for r in syntax_bad) and (starts0, logged0) == (0, False)
+    assert model_shown["ok"] and not edit_on_model["ok"] and "no diagram is open" in edit_on_model["error"]
+    assert diag["ok"] and diag["on_screen"] is False and diag["note"] == glint.HEADLESS
+    assert not any(r["ok"] for r in semantic_bad), semantic_bad
+    # Revision and graph are completely unchanged after all 8 failed semantic edits!
+    assert status_after["revision"] == diag["revision"]
+    assert status_after["title"] == "Keep Me"
+    assert status_after["nodes"] == [{"id": "a", "label": "Worker"}, {"id": "b", "label": "Worker"}]
+    assert status_after["edges"] == [{"from": "a", "to": "b", "label": "step"}]
+    # Headless edit never claims on_screen=True.
+    assert valid_edit["ok"] and valid_edit["on_screen"] is False and valid_edit["note"] == glint.HEADLESS
+    assert valid_edit["nodes"][0] == {"id": "a", "label": "Primary"}
+    # Only 3 scene_replace calls happened in total: model, diagram, and the single valid edit.
+    assert [name for name, _ in sent].count("scene_replace") == 3
+
+
+def test_prompt_routing_headless_honesty_chart_report_and_gemini_live_schema_compatibility():
+    from freefall.live.interactions import create_event
+    from freefall.live.openai import OpenAIRealtimeBackend
+    from freefall.providers.gemini_live import LiveSessionConfig, build_setup_message
+
+    # Prompt routing: draw (screen annotations/sketches), scene (diagrams/models/notes/toolpaths), chart (data series),
+    # incremental edit + status inspection, and headless/on_screen honesty.
+    prompt_low = glint.PROMPT.lower()
+    assert "draw" in prompt_low and "annotations" in prompt_low
+    assert "chart" in prompt_low and "data series" in prompt_low
+    assert '"edit"' in glint.PROMPT and '"status"' in glint.PROMPT
+    assert "on_screen" in prompt_low and "headless" in prompt_low
+
+    # GlintTools.report works cleanly for a separate chart LiveExtra scene (no diagram-only fields leaked).
+    tools = GlintTools(None)
+    chart_report = tools.report(
+        {
+            "mode": "headless",
+            "revision": 7,
+            "selectedID": None,
+            "overlay": {"requestedVisible": True, "rendered": False},
+            "scene": {"version": 1, "id": "chart-1", "title": "Session Spend", "kind": "chart"},
+        }
+    )
+    assert chart_report == {
+        "ok": True,
+        "kind": "chart",
+        "title": "Session Spend",
+        "on_screen": False,
+        "selected": None,
+        "revision": 7,
+        "note": glint.HEADLESS,
+    }
+
+    # Gemini Live (BidiGenerateContent + Interactions duplex) & OpenAI Realtime schema compatibility.
+    allowed_keys = {"type", "properties", "required", "items", "enum", "description"}
+    allowed_types = {"object", "array", "string", "number", "integer", "boolean"}
+
+    def assert_gemini_live_schema(schema: dict) -> None:
+        assert isinstance(schema, dict)
+        assert set(schema) <= allowed_keys, f"unsupported Gemini Live schema keys: {set(schema) - allowed_keys}"
+        typ = schema.get("type")
+        assert isinstance(typ, str) and typ in allowed_types
+        if "enum" in schema:
+            assert typ == "string" and all(isinstance(v, str) for v in schema["enum"])
+        if typ == "object":
+            props = schema.get("properties")
+            assert isinstance(props, dict) and props
+            for prop in props.values():
+                assert_gemini_live_schema(prop)
+        if typ == "array":
+            assert "items" in schema
+            assert_gemini_live_schema(schema["items"])
+
+    for spec in glint.TOOLS:
+        assert_gemini_live_schema(spec.parameters)
+
+    bidi = build_setup_message("gemini-4-live", LiveSessionConfig(thinking_level="LOW"), tools=glint.TOOLS)
+    duplex = create_event("gemini-live-duplex-1", glint.PROMPT, glint.TOOLS, thinking="low", voice=None)
+    openai_cfg = OpenAIRealtimeBackend("gpt-realtime-2.1", api_key="test").session_update(glint.PROMPT, glint.TOOLS)
+    for payload in (bidi, duplex, openai_cfg):
+        json.dumps(payload, allow_nan=False)
+
+
 # ------------------------------------------------------------------ the real program (opt-in)
 @posix
 @pytest.mark.skipif(not os.environ.get("FREEFALL_TEST_GLINT_MCP"), reason="set FREEFALL_TEST_GLINT_MCP to a glint-mcp")
@@ -908,7 +1430,43 @@ def test_the_real_glint_mcp_accepts_what_the_bridge_sends():
         cfg = Config(glint_mcp_bin=os.environ["FREEFALL_TEST_GLINT_MCP"])
         tools = glint.from_config(cfg)
         out = [
-            await tools.call("scene", dict(DIAGRAM)),
+            await tools.call(
+                "scene",
+                {
+                    **DIAGRAM,
+                    "style": "flow",
+                    "edges": [
+                        {"from": "mic", "to": "model", "label": "audio"},
+                        {"from": "model", "to": "Your Mac", "label": "commands"},
+                    ],
+                },
+            ),
+            await tools.call("scene_view", {"select": "mic"}),
+            await tools.call(
+                "scene",
+                {
+                    "op": "edit",
+                    "edits": [
+                        {"action": "add", "id": "speaker", "label": "Speaker"},
+                        {"action": "rename", "id": "model", "label": "Gemini Live"},
+                        {"action": "link", "from": "model", "to": "speaker", "label": "voice"},
+                    ],
+                },
+            ),
+            await tools.call(
+                "scene",
+                {
+                    "op": "diagram",
+                    "title": "Handshake",
+                    "style": "sequence",
+                    "nodes": [{"id": "c", "label": "Client"}, {"id": "s", "label": "Server"}],
+                    "edges": [
+                        {"from": "c", "to": "s", "label": "SYN"},
+                        {"from": "s", "to": "c", "label": "SYN-ACK"},
+                        {"from": "c", "to": "s", "label": "ACK"},
+                    ],
+                },
+            ),
             await tools.call("scene", dict(MODEL)),
             await tools.call("scene_view", {"select": "Base plate", "yaw": 30, "pitch": 40, "zoom": 1.5}),
             await tools.call("scene", {"op": "note", "title": "Why", "text": "Because."}),
@@ -921,5 +1479,8 @@ def test_the_real_glint_mcp_accepts_what_the_bridge_sends():
 
     out, code = asyncio.run(run())
     assert all(r["ok"] for r in out), out
-    assert out[2]["selected"] == "base" and out[2]["view"]["yaw"] == 30.0
+    assert out[0]["style"] == "flow" and out[0]["on_screen"] is False and out[0]["note"] == glint.HEADLESS
+    assert out[2]["selected"] == "mic" and any(n["id"] == "speaker" for n in out[2]["nodes"])
+    assert out[3]["style"] == "sequence" and len(out[3]["edges"]) == 3
+    assert out[5]["selected"] == "base" and out[5]["view"]["yaw"] == 30.0
     assert code == 0

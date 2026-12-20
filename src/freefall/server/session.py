@@ -1525,7 +1525,7 @@ class Session:
 
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
-        from ..live import glint
+        from ..live import chart, glint
 
         if self.live is not None or self.guard_tripped():
             return
@@ -1570,7 +1570,7 @@ class Session:
         # Optional Glint scene tools (live/glint.py): none unless glint_mcp_bin
         # is set, and its program starts only when the model first uses one.
         extra = glint.from_config(cfg)
-        extras = [extra] if extra is not None else []
+        extras = [extra, chart.ChartTools(extra)] if extra is not None else []
         first_reason = ""
         for n, candidate in enumerate(candidates):
             backend = None
