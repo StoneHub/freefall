@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import shlex
+import stat
 import sys
 import time
 from pathlib import Path
@@ -224,6 +225,16 @@ def test_model_and_note_scenes_stay_inside_glints_limits():
     assert len(glint.note_scene("", "é" * 5000)["text"].encode()) <= 2048
     with pytest.raises(GlintError, match="needs text"):
         glint.note_scene("x", "  ")
+
+
+def test_a_number_is_clamped_whatever_its_size_and_nan_is_not_one():
+    huge = 10**400  # too large for a float, and JSON can carry it
+    assert glint._number(huge, 0.05, 5.0, 1.0) == 5.0
+    assert glint._number(-huge, -10.0, 10.0, 0.0) == -10.0
+    assert glint._number(float("inf"), 0.05, 5.0, 1.0) == 5.0
+    assert glint._number(float("nan"), 0.05, 5.0, 1.0) == 1.0
+    assert glint._number(True, 0.05, 5.0, 1.0) == 1.0
+    assert glint._number("3", 0.05, 5.0, 1.0) == 1.0
 
 
 def test_pick_reads_an_id_a_label_or_a_layer_number():
@@ -590,6 +601,7 @@ def test_bad_tool_input_never_reaches_glint(tmp_path):
             await tools.call("scene_view", {"isolate": "yes"}),
             await tools.call("scene_window", {}),
             await tools.call("scene", {"op": "status", "window": "front"}),
+            await tools.call("scene_view", {"zoom": float("nan")}),
         ]
         await tools.close()
         return out, mcp.starts, log.exists()
@@ -599,6 +611,7 @@ def test_bad_tool_input_never_reaches_glint(tmp_path):
     assert "unknown op" in out[0]["error"] and "at least one node" in out[1]["error"]
     assert "glint_scenes_dir" in out[2]["error"] and "unknown tool" in out[6]["error"]
     assert out[7]["error"].startswith("bad arguments")
+    assert out[4]["error"] == out[8]["error"] == "zoom must be a number"
     assert (starts, logged) == (0, False)  # the program was never even started
 
 
@@ -783,7 +796,7 @@ def test_a_glint_that_cannot_run_leaves_live_working_and_says_why(tmp_path, caps
     elif problem == "relative":
         path = "glint-mcp"
     elif problem == "world-writable":
-        os.chmod(path, 0o777)  # anyone could swap the program
+        os.chmod(path, os.stat(path).st_mode | stat.S_IWOTH)  # anyone could swap the program
     else:
         control = "control"  # not an absolute path
 
