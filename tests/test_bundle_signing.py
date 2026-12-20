@@ -52,6 +52,11 @@ def listing(*lines: str) -> str:
     [
         ((), False, "local"),
         ((DEV,), False, "dev 0123456789ABCDEF0123456789ABCDEF01234567 Apple Development: Ada Lovelace (TEAM123456)"),
+        (
+            (DEV, DEV.replace("  1) ", "  2) ")),
+            False,
+            "dev 0123456789ABCDEF0123456789ABCDEF01234567 Apple Development: Ada Lovelace (TEAM123456)",
+        ),  # duplicate listing of the same cert SHA-1/name (seen on macOS Keychain search lists)
         ((DEV, DEV2), False, "local"),  # two: no guessing which one is the user's
         ((DEVID,), False, "local"),  # a Developer ID is for releases (FREEFALL_SIGN_ID), never picked by itself
         (
