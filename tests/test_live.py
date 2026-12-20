@@ -945,7 +945,7 @@ def test_default_grounder_and_risk_timeout():
 
     cfg = Config()
     assert cfg.risk_timeout_s == 4.5
-    assert cfg.grounder == "gemini:gemini-2.5-flash"
+    assert cfg.grounder == "gemini:gemini-3.5-flash"
     assert ProviderGrounder(cfg.grounder, cfg).provider.coordinate_space == "norm1000"
 
 

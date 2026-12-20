@@ -143,8 +143,8 @@ def test_serve_falls_back_to_gemini_stt_when_openai_key_missing(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "gem-secret-key")
     cfg = Config(provider="anthropic:claude-haiku-5-5", decider="local")
     notes = serve_notes(cfg)
-    assert cfg.stt == "gemini:gemini-2.5-flash"
-    assert any("gemini:gemini-2.5-flash" in n for n in notes)
+    assert cfg.stt == "gemini:gemini-3.5-flash"
+    assert any("gemini:gemini-3.5-flash" in n for n in notes)
     # Explicit stt choice is never silently rerouted to Gemini.
     named = Config(provider="anthropic:claude-haiku-5-5", decider="local", named=frozenset({"stt"}))
     serve_notes(named)

@@ -1740,8 +1740,8 @@ def serve_notes(cfg: Config) -> list[str]:
         and "stt" not in cfg.named
         and cfg.api_key("gemini")
     ):
-        notes.append(f"speech-to-text {cfg.stt} has no key, using gemini:gemini-2.5-flash")
-        cfg.stt = "gemini:gemini-2.5-flash"
+        notes.append(f"speech-to-text {cfg.stt} has no key, using gemini:gemini-3.5-flash")
+        cfg.stt = "gemini:gemini-3.5-flash"
     if not _vendor_has_key(cfg, cfg.stt):
         # As the checker above: a speech-to-text without its key is never
         # reported in session.created as a company the app must name (public
