@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import sys
@@ -61,7 +62,6 @@ MAX_EDGES = 100
 MAX_LISTED = 40
 SHAPES = ("box", "sphere", "cylinder")
 OPS = ("diagram", "model", "note", "open", "list", "show", "hide", "clear", "status")
-_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _NOT_ID = re.compile(r"[^A-Za-z0-9_-]+")
 
 PROMPT = """Extra tools (Glint, a floating overlay beside the user's work; it never clicks or types):
@@ -433,8 +433,17 @@ def _ident(raw: Any, used: set[str], prefix: str) -> str:
     return out
 
 
+def _is_number(value: Any) -> bool:
+    """A JSON number: not true or false, and not NaN, which no clamp can place.
+    Only a float is asked whether it is NaN: an integer too large for a float
+    is still a number, and the clamp brings it into range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return not (isinstance(value, float) and math.isnan(value))
+
+
 def _number(value: Any, low: float, high: float, default: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+    if not _is_number(value):
         return default
     return float(min(high, max(low, value)))
 
@@ -676,7 +685,7 @@ class GlintTools:
             ("zoom", zoom, 0.3, 5.0),
         ):
             if value is not None:
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+                if not _is_number(value):
                     return {"ok": False, "error": f"{key.removesuffix('Degrees')} must be a number"}
                 settings[key] = float(min(high, max(low, value)))
         for name, key, value in (
