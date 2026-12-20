@@ -6,6 +6,7 @@ import os
 import uuid
 from contextlib import suppress
 from io import BytesIO
+from typing import Any
 
 from PIL import Image
 from .. import draw
@@ -362,6 +363,42 @@ class WireSink(Executor):
                 result.opened_app = display
         return result
 
+    async def execute_draw_batch(self, items: list[tuple[str, Command]], frame) -> dict[str, ExecResult]:
+        """Send a pre-approved batch of non-element draw commands in one
+        `computer.commands` frame and collect every item's own acknowledgement."""
+        s = self.s
+        if self.scripted and not s.scripted_ok(s.mode):
+            return {cid: ExecResult(cmd, error="dry_run_only") for cid, cmd in items}
+        if any(
+            cmd.verb not in draw.DRAW_VERBS or (s.mode == "guide" and cmd.verb not in GUIDE_VERBS) for _, cmd in items
+        ):
+            return {cid: ExecResult(cmd, error="not a draw batch") for cid, cmd in items}
+        s.validate_mode(s.mode)
+        await s.label("Working")
+        if self.stopping():
+            return {cid: ExecResult(cmd, error=STOPPED_BEFORE_SEND) for cid, cmd in items}
+        if not self.releasing() and s.frame_hold(frame) is not None:
+            held = s.held_message()
+            return {cid: ExecResult(cmd, error=held) for cid, cmd in items}
+        wire_cmds = [
+            dict(cmd_id=cid, line=cmd.raw, seq=frame.seq, frame_seq=frame.seq, mode=s.mode) for cid, cmd in items
+        ]
+        s.sent_cmd_id = items[-1][0]
+        replies = await s.request_batch([cid for cid, _ in items], "computer.commands", 30, cmds=wire_cmds)
+        out: dict[str, ExecResult] = {}
+        now = s.clock.now()
+        for cid, cmd in items:
+            reply = replies.get(cid)
+            if not reply or reply.get("ok") is not True:
+                out[cid] = ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+                continue
+            at = reply.get("at")
+            client_t = (
+                float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
+            )
+            out[cid] = ExecResult(cmd, posted_t=now, posted_client_t=client_t)
+        return out
+
 
 # Client refusals the planner can work around. Nothing was posted for any of
 # them, so another turn is safe. A safety denial, a failed post or anything
@@ -668,27 +705,111 @@ class SessionBrain(Brain):
         self._planned_held = set(self.gate.held)
         with self.acting():
             try:
-                for i, cmd in enumerate(commands, 1):
-                    if self.elements:
-                        # The gate names what a pixel click lands on from this
-                        # table (`_plan`, then the name and dialog floors). A
-                        # direct command has no task words for the offline
-                        # decider to score, so without it a click on Send ran
-                        # as an ordinary click (public #1573). Each line reads
-                        # the table for the newest frame: an earlier line of
-                        # the batch may have opened a dialog.
-                        newest = self.ring.newest() or frame
-                        self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
-                    t = self.clock.now()
-                    await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
-                    last = self.timings[-1].extra
-                    if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
-                        break
+                if len(commands) > 1 and not self.executor.s.local and all(c.verb in draw.DRAW_VERBS for c in commands):
+                    await self._dispatch_draw_batch(commands, frame)
+                else:
+                    for i, cmd in enumerate(commands, 1):
+                        if self.elements:
+                            # The gate names what a pixel click lands on from this
+                            # table (`_plan`, then the name and dialog floors). A
+                            # direct command has no task words for the offline
+                            # decider to score, so without it a click on Send ran
+                            # as an ordinary click (public #1573). Each line reads
+                            # the table for the newest frame: an earlier line of
+                            # the batch may have opened a dialog.
+                            newest = self.ring.newest() or frame
+                            self.table = await self.elements.wait_for(newest.seq, frame.width, frame.height)
+                        t = self.clock.now()
+                        await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+                        last = self.timings[-1].extra
+                        if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
+                            break
             finally:
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
                 await self._let_go_bounded("direct commands ended")
         return self.confirmed
+
+    async def _dispatch_draw_batch(self, commands: list[Command], frame) -> None:
+        """Gate every draw command in `commands` and send all approved ones in
+        one `computer.commands` payload, preserving 1-to-1 ordered receipts."""
+        s = self.executor.s
+        slots: list[str | None] = [None] * len(commands)
+        approved: list[tuple[int, str, Command, ActionTiming, Any]] = []
+        base_len = len(self.confirmed)
+        for idx, cmd in enumerate(commands):
+            t = self.clock.now()
+            timing = ActionTiming(1, idx + 1, cmd.raw, frame.t, t, t, t, t)
+            if self._stopping():
+                self._not_run(cmd)
+                slots[idx] = f"{cmd.as_written} (skipped: interrupted)"
+                break
+            self._turn_verbs.add(cmd.verb)
+            if self.refuses(cmd):
+                before = len(self.confirmed)
+                self._refuse(cmd, timing, None)
+                slots[idx] = self.confirmed.pop() if len(self.confirmed) > before else f"{cmd.as_written} (refused)"
+                continue
+            if self.refuses_draw(cmd, timing, None):
+                slots[idx] = self.confirmed.pop()
+                continue
+            self._showed = True
+            if cmd.verb in ("answer", "el_answer"):
+                self.print(f"answer: {len(cmd.args['text'])} chars")
+                self.said.append(cmd.args["text"])
+            s.serial += 1
+            cid = f"c_{s.serial:012d}"
+            s.cmd_id = cid
+            await s.emit("computer.safety.started", cmd_id=cid)
+            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            plan = self._plan(cmd)
+            verdict = await self._finalize(cmd, await self.gate.assess(cmd, frame, context, **plan))
+            timing.extra["verdict"] = verdict.action
+            if verdict.risk is not None:
+                timing.extra["risk"] = round(verdict.risk, 3)
+                timing.extra["risk_ms"] = round(verdict.decision_ms or 0, 1)
+                timing.extra["risk_backend"] = verdict.backend
+            if verdict.action == "deny":
+                self.draw_budget.release(cmd)
+                timing.dispatched_t = self.clock.now()
+                slots[idx] = f"{cmd.as_written} (denied: {verdict.reason})"
+                self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
+                self._finish_timing(timing)
+                self._not_run(cmd)
+                break
+            if self._stopping():
+                self._not_run(cmd)
+                slots[idx] = f"{cmd.as_written} (skipped: interrupted)"
+                break
+            approved.append((idx, cid, cmd, timing, verdict))
+        if approved:
+            results = await self.executor.execute_draw_batch([(cid, cmd) for _, cid, cmd, _, _ in approved], frame)
+            for idx, cid, cmd, timing, verdict in approved:
+                res = results[cid]
+                if res.error == STOPPED_BEFORE_SEND:
+                    self._not_run(cmd)
+                    timing.extra["skipped"] = True
+                    slots[idx] = f"{cmd.as_written} (skipped: interrupted)"
+                    self._finish_timing(timing)
+                    continue
+                timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
+                timing.extra["cmd_id"] = cid
+                status = "ok" if res.error is None else f"error: {res.error}"
+                if verdict.action == "confirm":
+                    status += ", would ask user" if self.cfg.dry_run else ""
+                slots[idx] = f"{cmd.as_written} ({status})"
+                self._report(cmd, res.events, verdict, timing)
+                if res.error:
+                    timing.extra["error"] = res.error
+                    self._not_run(cmd)
+                    self.draw_budget.release(cmd)
+                    self.feedback.append(f"{cmd.as_written} failed: {res.error}")
+                self._finish_timing(timing)
+                await self.report(timing)
+        del self.confirmed[base_len:]
+        for line in slots:
+            if line is not None:
+                self.confirmed.append(line)
 
     async def _release_after_stalled_move(self):
         """The move back stalled: send `release mouse` without waiting for
