@@ -152,7 +152,9 @@ def main() -> int:
     log({"start": args, "env": sorted(os.environ)})
     marker = LOG + ".hung" if LOG else ""
     ready = False
-    for raw in sys.stdin:
+    # Bytes, not text: glint-mcp takes UTF-8 whatever the locale says, and on
+    # Windows a text-mode stdin would read a request as cp1252.
+    for raw in sys.stdin.buffer:
         try:
             message = json.loads(raw)
         except ValueError:
