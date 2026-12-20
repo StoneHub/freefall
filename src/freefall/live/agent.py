@@ -19,9 +19,10 @@ import json
 import re
 import sys
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
-from typing import Any
+from typing import Any, Sequence
 
 from PIL import Image, ImageChops
 
@@ -30,7 +31,7 @@ from ..audio.utterance import is_stop
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
-from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
+from .base import PER_MINUTE, LiveBackend, LiveEvent, LiveExtra, Usage
 from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
@@ -264,6 +265,7 @@ class LiveAgent:
         busy_hold_s: float = 4.0,
         burst_s: float = 2.0,
         speak: bool = False,
+        extras: Sequence[LiveExtra] = (),
     ):
         self.s = session
         self.backend = backend
@@ -282,6 +284,11 @@ class LiveAgent:
         # Spoken replies are opt-in: the model's voice goes to the client only
         # when it asked for it (live.start speak: true); transcripts always do.
         self.speak = speak
+        # Optional tools beside the built-in ones (base.LiveExtra, e.g. Glint
+        # scenes). None by default: prompt and tools are then unchanged.
+        self.extras = tuple(extras)
+        builtin = {t.name for t in TOOLS}
+        self.extra_tools = {t.name: x for x in self.extras for t in x.tools if t.name not in builtin}
         self.last_voice_t = -1e9
         self.last_tool_t = -1e9
         self.trace: list[dict[str, Any]] = []
@@ -316,7 +323,10 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        prompt = LIVE_PROMPT + "".join(f"\n\n{x.prompt}" for x in self.extras if x.prompt)
+        named = {t.name: t for x in self.extras for t in x.tools if self.extra_tools.get(t.name) is x}
+        tools = [*TOOLS, *named.values()]
+        await self.backend.connect(prompt, tools)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -332,7 +342,12 @@ class LiveAgent:
         for t in others:
             t.cancel()
         await asyncio.gather(*others, return_exceptions=True)
-        await self.backend.close()
+        try:
+            await self.backend.close()
+        finally:
+            for extra in self.extras:
+                with suppress(Exception):  # one extra that fails to close never keeps the next open
+                    await extra.close()
 
     def cancel_tools(self) -> list[asyncio.Task]:
         """Cancel the running tool calls and return them, so a caller can wait
@@ -568,8 +583,16 @@ class LiveAgent:
             "task": self.tool_task,
             "draw": self.tool_draw,
         }.get(ev.name)
+        extra = self.extra_tools.get(ev.name) if handler is None else None
         try:
-            result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            if handler:
+                result = await handler(**ev.args)
+            elif extra:
+                result = await extra.call(ev.name, dict(ev.args))
+                if not isinstance(result, dict):
+                    result = {"ok": False, "error": f"{ev.name} gave no result"}
+            else:
+                result = {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)

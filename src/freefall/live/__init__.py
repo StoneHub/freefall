@@ -7,7 +7,7 @@ import importlib
 
 from ..config import split_spec
 from .agent import LIVE_PROMPT, TOOLS, LiveAgent
-from .base import PER_MINUTE, PRICES, LiveBackend, LiveEvent, Usage
+from .base import PER_MINUTE, PRICES, LiveBackend, LiveEvent, LiveExtra, Usage
 from .resolve import Found, ProviderGrounder, Resolver, match_ax
 
 __all__ = [
@@ -16,6 +16,7 @@ __all__ = [
     "LiveAgent",
     "LiveBackend",
     "LiveEvent",
+    "LiveExtra",
     "Usage",
     "PRICES",
     "PER_MINUTE",
