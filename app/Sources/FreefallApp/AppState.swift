@@ -413,6 +413,21 @@ final class AppState: ObservableObject {
     }
     /// Writes what the app found for `freefall-client doctor`; replaced in tests so no file is written.
     var recordReadiness: (InputReadiness.Status) -> Void = { InputReadiness.write($0) }
+    /// Persists task history; replaced in tests so unit tests never overwrite the user's history.json.
+    var saveHistory: ([TaskRecord], String?) -> Void = { HistoryStore.save($0, session: $1) }
+    /// Yields app focus back to the app underneath so Drive-mode HID input does
+    /// not land on Freefall itself (matching `insertAnswer()`). Replaced in
+    /// tests; optional-chained so headless `swift test` stays safe when `NSApp` is nil.
+    var deactivateApp: () -> Void = { (NSApp as NSApplication?)?.deactivate() }
+    /// Hides the command box (both menu-bar popover and floating panel) so it
+    /// does not cover Drive-mode clicks. Wired in AppDelegate; replaced in tests.
+    var hideCommandBox: () -> Void = {}
+    /// Brings the command box back into view when Freefall asks a question or
+    /// finishes with an answer/problem so the user can read it and reply.
+    var revealCommandBox: () -> Void = {}
+    /// Set when an answer/question arrives during an active task so the command
+    /// box pops back open once the task finishes (never mid-click).
+    var pendingRevealForAnswer = false
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
     /// no input tap, no Drop flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
@@ -1037,14 +1052,27 @@ final class AppState: ObservableObject {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
+        // Opening the command box activates Freefall; hide it and yield focus
+        // back before Drive-mode HID input runs so the floating panel does not
+        // cover clicks and keystrokes do not land on Freefall itself.
+        let shouldYield = !replay && effectiveMode == .drive && disclosureAccepted
         if let session, status == .connected, disclosureAccepted {
+            draft = ""
+            if shouldYield {
+                hideCommandBox()
+                deactivateApp()
+            }
             session.sendText(t, replay: replay)  // also resumes input after a stop
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             pendingText.append(PendingText(text: t, replay: replay))
+            draft = ""
             if status != .connecting { connect() }
+            if shouldYield, status == .connecting || status == .connected {
+                hideCommandBox()
+                deactivateApp()
+            }
         }
-        draft = ""
     }
 
     // MARK: - First-run dry run
@@ -1371,6 +1399,10 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        if effectiveMode == .drive && disclosureAccepted {
+            hideCommandBox()
+            deactivateApp()
+        }
         session?.endAudio()
         overlay.model.set(state: .thinking)
     }
@@ -1389,6 +1421,7 @@ final class AppState: ObservableObject {
         answer = t
         answerNote = nil
         answerIsProblem = false
+        revealOrDeferAnswer()
     }
 
     /// What went wrong, in full, in the answer card ("What happened").
@@ -1398,6 +1431,17 @@ final class AppState: ObservableObject {
         answer = t
         answerNote = nil
         answerIsProblem = true
+        revealOrDeferAnswer()
+    }
+
+    private func revealOrDeferAnswer() {
+        guard !quietSessions else { return }
+        if TaskBook.activeIndex(session: brainSession, in: tasks) != nil {
+            pendingRevealForAnswer = true
+        } else {
+            pendingRevealForAnswer = false
+            revealCommandBox()
+        }
     }
 
     /// The companion says it in a few words (40 characters at most), the
@@ -1493,14 +1537,23 @@ final class AppState: ObservableObject {
     // MARK: - Task bookkeeping
 
     func taskUpdated(_ t: TaskUpdated) {
+        if t.state == "active" && effectiveMode == .drive {
+            pendingRevealForAnswer = false
+            hideCommandBox()
+            deactivateApp()
+        }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: forcedMode != nil),
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory(tasks, brainSession)
         demoProgress(t)
+        if t.state != "active", pendingRevealForAnswer, TaskBook.activeIndex(session: brainSession, in: tasks) == nil {
+            pendingRevealForAnswer = false
+            if !quietSessions { revealCommandBox() }
+        }
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
