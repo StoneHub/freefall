@@ -19,7 +19,7 @@ import SwiftUI
 //                                     and dark); needs no visible screen
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    let state = AppState.shared
+    let state: AppState
     var statusItem: NSStatusItem?
     let popover = NSPopover()
     var windows: [String: NSWindow] = [:]
@@ -29,10 +29,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
     var commandPanel: NSPanel?
     private var indicatorObserver: AnyCancellable?
+    /// True while our own code is closing `popover`, so `keepPopoverOnScreen()`
+    /// will not promote a closing popover into a floating panel.
+    var closingPopoverProgrammatically = false
+    /// Set by `dismissCommandBox()` while a Drive task takes over so late resize/move
+    /// or `popoverDidShow` callbacks cannot pop the floating command panel back open.
+    /// Cleared whenever the command box is explicitly opened again.
+    var suppressPopoverPromotion = false
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
     var updates: UpdateController?
     let updateItem = NSMenuItem(title: "Check for Updates…", action: nil, keyEquivalent: "")
+
+    init(state: AppState = .shared) {
+        self.state = state
+        super.init()
+    }
 
     /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
     /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
@@ -103,6 +115,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
+        state.hideCommandBox = { [weak self] in
+            self?.dismissCommandBox()
+        }
+        state.revealCommandBox = { [weak self] in
+            self?.openCommandBox()
+        }
         registerShortcuts()
         state.recordStatus()  // what `freefall-client doctor` reports for this app, not for a terminal
         // Look for a signed-in Codex CLI up front, so a user on the Demo model
@@ -137,6 +155,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return false
     }
 
+    func closePopoverProgrammatically(animated: Bool = true) {
+        stopPopoverWatch()
+        guard popover.isShown else { return }
+        closingPopoverProgrammatically = true
+        popover.contentViewController?.view.window?.makeFirstResponder(nil)
+        let wasAnimating = popover.animates
+        if !animated { popover.animates = false }
+        popover.close()
+        if !animated { popover.animates = wasAnimating }
+        closingPopoverProgrammatically = false
+    }
+
+    /// Immediately dismisses both command-box presentations (popover and floating
+    /// panel) without animation so Drive-mode clicks never hit Freefall's own window.
+    func dismissCommandBox() {
+        suppressPopoverPromotion = true
+        closePopoverProgrammatically(animated: false)
+        stopPanelWatch()
+        if let p = commandPanel {
+            p.makeFirstResponder(nil)
+            p.orderOut(nil)
+            p.close()
+            commandPanel = nil
+        }
+    }
+
     /// The command box: the popover under the menu-bar icon when the icon is
     /// on screen and clear of the notch, else a floating window (CommandBox).
     func openCommandBox() {
@@ -150,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// (under the menu bar, behind the notch, past an edge), the floating
     /// window opens on that screen instead (public #1007, #854).
     func showCommandBox() {
+        suppressPopoverPromotion = false
         guard !popover.isShown else { return }
         if let p = commandPanel, p.isVisible {  // already open, maybe because the popover did not fit
             p.makeKeyAndOrderFront(nil)
@@ -172,10 +217,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     /// Watches the shown popover's window; AppKit can move or grow it after
     /// it opens (the opening animation, content that grows).
-    private var popoverWatch: [NSObjectProtocol] = []
+    var popoverWatch: [NSObjectProtocol] = []
+
+    func stopPopoverWatch() {
+        popoverWatch.forEach(NotificationCenter.default.removeObserver)
+        popoverWatch = []
+    }
 
     func popoverDidShow(_ notification: Notification) {
+        if closingPopoverProgrammatically || suppressPopoverPromotion {
+            closePopoverProgrammatically(animated: false)
+            return
+        }
         guard let w = popover.contentViewController?.view.window else { return }
+        stopPopoverWatch()
         let check: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { self?.keepPopoverOnScreen() }
         }
@@ -186,19 +241,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        popoverWatch.forEach(NotificationCenter.default.removeObserver)
-        popoverWatch = []
+        stopPopoverWatch()
     }
 
     /// The popover's content (the box under its arrow) must lie inside the
     /// visible frame of its screen; otherwise it gives way to the floating
     /// window there, which is always placed inside it.
     func keepPopoverOnScreen() {
-        guard popover.isShown, let v = popover.contentViewController?.view, let w = v.window,
+        guard !closingPopoverProgrammatically, !suppressPopoverPromotion,
+              popover.isShown, let v = popover.contentViewController?.view, let w = v.window,
               let screen = w.screen ?? statusItem?.button?.window?.screen else { return }
         let content = w.convertToScreen(v.convert(v.bounds, to: nil))
         if CommandBox.fits(content, in: screen.visibleFrame) { return }
-        popover.performClose(nil)
+        closePopoverProgrammatically(animated: false)
         showCommandPanel(on: screen)
     }
 
@@ -229,7 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// another app is in front.
     func showCommandPanel(on screen: NSScreen? = nil) {
         NSApp.activate(ignoringOtherApps: true)
-        popover.performClose(nil)
+        closePopoverProgrammatically(animated: false)
         if let p = commandPanel, p.isVisible, screen == nil || p.screen == screen {
             p.makeKeyAndOrderFront(nil)
             return
