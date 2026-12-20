@@ -266,9 +266,8 @@ class Config:
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
     # Plain Gemini vision pointing on its 0-1000 grid. The computer-use
-    # preview model takes ENVIRONMENT_BROWSER only, and gemini-3.5-flash-lite
-    # is not served to standard API keys. "" = AX only.
-    grounder: str = "gemini:gemini-2.5-flash"
+    # preview model takes ENVIRONMENT_BROWSER only. "" = AX only.
+    grounder: str = "gemini:gemini-3.5-flash"
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
