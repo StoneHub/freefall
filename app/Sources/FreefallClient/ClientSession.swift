@@ -28,6 +28,14 @@ public struct SessionConfig {
     /// the reported frontmost app stay limited to that app.
     public var isPrivate: Bool { captureMode.guardsFrames(targetApp: targetApp) }
     public var captureEnabled = true
+    /// Start ScreenCaptureKit only while Freefall is actively listening,
+    /// planning, acting, confirming or in Live mode, and tear it down after
+    /// `idleCaptureGraceSeconds` of inactivity so macOS does not hold an idle
+    /// `SCStream` (which trips Safari FairPlay/HDCP DRM and burns CPU/GPU).
+    public var onDemandCapture = true
+    /// How long an active capture stream stays warm after returning to idle
+    /// before tearing down `SCStream`.
+    public var idleCaptureGraceSeconds: Double = 3.0
     /// Without an overlay (freefall-client), confirmations are answered by this policy.
     public var autoConfirm: Bool? = nil
     public var staleMs: Double = 1500
@@ -141,6 +149,26 @@ public final class ClientSession {
             (planning || busy || !executor.held.isEmpty)
     }
     var capturer: ScreenCapturer?
+    var idleCaptureTimer: Timer?
+    var talking = false
+    var awaitingSpeechResult = false
+    var awaitingTaskStart = false
+    var liveStarting = false
+    var activeTaskIDs: Set<String> = []
+    var pendingConfirmIDs: Set<String> = []
+    /// Starts a `ScreenCapturer`. Tests replace this so unit tests never touch
+    /// `SCShareableContent` or Screen Recording permission.
+    var startCapturer: (ScreenCapturer) async throws -> Void = { try await $0.start() }
+    /// Restores `AXManualAccessibility` in apps capture touched. Tests replace
+    /// this to observe teardown without touching other processes.
+    var restoreAccessibility: () -> Void = { SecureFieldMask.restoreManualAccessibility() }
+    var hasActiveTask: Bool { !activeTaskIDs.isEmpty }
+    var hasPendingConfirm: Bool { !pendingConfirmIDs.isEmpty }
+    /// True while any user or brain activity needs live screen frames.
+    var captureNeeded: Bool {
+        busy || inputUnfinished || planning || talking || awaitingSpeechResult || awaitingTaskStart
+            || insertPending || live != nil || liveStarting || hasActiveTask || hasPendingConfirm
+    }
     var tap: UserInputTap?
     /// Replaced in tests, so no real input tap is needed.
     var makeTap: (SessionClock) -> UserInputTap = { UserInputTap(clock: $0) }
@@ -314,7 +342,7 @@ public final class ClientSession {
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
-            self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
+            self?.answerConfirm(id: id, approved: ok)
         }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
@@ -329,6 +357,14 @@ public final class ClientSession {
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
+        cancelIdleCaptureTimer()
+        talking = false
+        awaitingSpeechResult = false
+        awaitingTaskStart = false
+        liveStarting = false
+        live = nil
+        activeTaskIDs.removeAll()
+        pendingConfirmIDs.removeAll()
         halt(nack: nil)
         (appObservers + screenObservers).forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
@@ -337,10 +373,12 @@ public final class ClientSession {
         lockObservers.removeAll()
         capturing = true  // no more retries
         cancelCaptureRestart()
+        let hadCapturer = capturer != nil
         capturer?.stop()
+        capturer = nil
         // Electron apps and browsers asked for their accessibility tree go
-        // back as they were: here, not on a capture restart inside the session.
-        if capturer != nil { SecureFieldMask.restoreManualAccessibility() }
+        // back as they were: here and on idle teardown, not on an active retry.
+        if hadCapturer { restoreAccessibility() }
         tap?.stop()
         stateTimer?.invalidate()
         blankTimer?.invalidate()
@@ -394,7 +432,11 @@ public final class ClientSession {
         }
         brainVerified = true
         if config.captureEnabled {
-            startCapture()
+            if !config.onDemandCapture || captureNeeded {
+                startCapture()
+            } else {
+                events.log("capture idle: waiting for activity")
+            }
         } else if config.blankFrames {
             startBlankFrames()
         }
@@ -418,8 +460,66 @@ public final class ClientSession {
         return c
     }
 
+    func cancelIdleCaptureTimer() {
+        idleCaptureTimer?.invalidate()
+        idleCaptureTimer = nil
+    }
+
+    func ensureCaptureStarted() {
+        cancelIdleCaptureTimer()
+        guard config.captureEnabled, brainVerified, !closed, !sharingStoppedByUser else { return }
+        if let existing = capturer, capturing, !existing.stopped { return }
+        capturer?.stop()
+        startCapture()
+    }
+
+    func updateCaptureActivity() {
+        guard config.captureEnabled, brainVerified, !closed else { return }
+        if captureNeeded {
+            ensureCaptureStarted()
+        } else {
+            scheduleIdleCaptureStopIfNeeded()
+        }
+    }
+
+    func scheduleIdleCaptureStopIfNeeded() {
+        guard config.captureEnabled, config.onDemandCapture, !closed, !captureNeeded else { return }
+        guard capturer != nil else {
+            cancelIdleCaptureTimer()
+            return
+        }
+        guard idleCaptureTimer == nil else { return }
+        let delay = max(0, config.idleCaptureGraceSeconds)
+        if delay == 0 {
+            stopCaptureForIdle()
+            return
+        }
+        idleCaptureTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.stopCaptureForIdle()
+        }
+    }
+
+    func stopCaptureForIdle() {
+        cancelIdleCaptureTimer()
+        guard config.onDemandCapture, !closed, !captureNeeded else { return }
+        // Nothing needs the screen: a waiting restart must not share it again.
+        cancelCaptureRestart()
+        captureRestarts = 0
+        guard let c = capturer else {
+            capturing = false
+            return
+        }
+        capturer = nil
+        capturing = false
+        c.stop()
+        restoreAccessibility()
+        if framesHeld != nil { heldFrames(nil, since: 0) }
+        events.log("capture paused: idle")
+    }
+
     func startCapture() {
         guard !sharingStoppedByUser else { return }  // the user stopped sharing: only a new session shares again
+        cancelIdleCaptureTimer()
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         c.onHold = { [weak self] why, since in
@@ -427,11 +527,12 @@ public final class ClientSession {
         }
         c.onError = { [weak self] e in
             DispatchQueue.main.async {
-                self?.events.log(e)
-                if e.contains("target app exited") { self?.capturing = false }
+                guard let self else { return }
+                self.events.log(e)
+                if e.contains("target app exited") { self.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
-                    self?.overlay?.model.showError("Allow Accessibility to share the screen")
-                    self?.events.error(ErrorEvent(code: "accessibility", message: e))
+                    self.overlay?.model.showError("Allow Accessibility to share the screen")
+                    self.events.error(ErrorEvent(code: "accessibility", message: e))
                 }
             }
         }
@@ -445,7 +546,7 @@ public final class ClientSession {
         capturer = c
         capturing = true
         Task {
-            do { try await c.start() } catch {
+            do { try await self.startCapturer(c) } catch {
                 await MainActor.run {
                     self.captureStartFailed(c, error: error, permitted: ScreenCapturer.hasPermission)
                 }
@@ -543,6 +644,7 @@ public final class ClientSession {
             guard let source, self.connection.isOpen, self.restartsCapture(source) else { return }
             source.stop()
             self.startCapture()
+            self.updateCaptureActivity()  // starting cleared the idle stop: set it again when nothing needs the screen
         }
         captureRestart = work
         DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
@@ -635,7 +737,8 @@ public final class ClientSession {
         let ws = NSWorkspace.shared.notificationCenter
         let retry: (Notification) -> Void = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                guard let self, self.connection.isOpen, !self.capturing, !self.sharingStoppedByUser else { return }
+                guard let self, self.connection.isOpen, !self.capturing, !self.closed, !self.sharingStoppedByUser,
+                      !self.config.onDemandCapture || self.captureNeeded else { return }
                 self.capturer?.stop()
                 self.events.log("capture: retrying target app")
                 self.startCapture()
@@ -665,13 +768,17 @@ public final class ClientSession {
 
     public func resumeInput() {
         stopped = false
+        takeoverPending = false
         tap?.resetKillSwitch()
+        tap?.resetMotion(graceUntil: clock.now() + 0.5)
     }
 
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false) {
         resumeInput()
+        if mayTalk { awaitingTaskStart = true }
+        ensureCaptureStarted()
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
@@ -724,9 +831,11 @@ public final class ClientSession {
     }
 
     func finishOnDevice(_ text: String, after e: ErrorEvent) {
+        awaitingSpeechResult = false
         guard !text.isEmpty else {
             overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
             events.error(e)
+            updateCaptureActivity()
             return
         }
         events.log("push to talk: transcribed with Apple's on-device speech (\(e.message))")
@@ -737,12 +846,16 @@ public final class ClientSession {
             overlay?.model.say(SpeechFallback.notice)
         }
         resumeInput()
+        if mayTalk { awaitingTaskStart = true }
+        ensureCaptureStarted()
         send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
     }
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
         talk.begin(keeping: config.onDeviceSpeech != nil)
+        talking = true
+        ensureCaptureStarted()
     }
 
     /// Push to talk released. Carries the pointer at that moment, so a spoken
@@ -751,11 +864,24 @@ public final class ClientSession {
     public func endAudio(ignoringModifierRelease modifiers: UInt64 = 0) {
         if modifiers != 0 { tap?.ignoreModifierRelease(of: modifiers) }
         talk.end()
+        talking = false
+        if mayTalk {
+            awaitingSpeechResult = true
+            ensureCaptureStarted()
+        } else {
+            updateCaptureActivity()
+        }
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
 
-    public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
+    public func taskAction(_ type: String, id: String) {
+        if type == EventType.taskActivate, mayTalk {
+            awaitingTaskStart = true
+            ensureCaptureStarted()
+        }
+        send(type, ["task_id": id])
+    }
 
     /// Planner context from the local memory ("" clears it on the brain).
     public func setMemory(_ text: String) {
@@ -770,6 +896,7 @@ public final class ClientSession {
         guard let t = AnswerText.forInsert(text) else { return false }
         resumeInput()
         insertPending = true
+        ensureCaptureStarted()
         send(EventType.answerInsert, ["text": t])
         return true
     }
@@ -800,12 +927,16 @@ public final class ClientSession {
     public func startLive(provider: String? = nil) {
         stopped = false
         tap?.resetKillSwitch()
+        if mayTalk { liveStarting = true }
+        ensureCaptureStarted()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
     }
 
     public func stopLive() {
+        liveStarting = false
         send(EventType.liveStop, [String: String]())
         voice.flush()
+        updateCaptureActivity()
     }
 
     func answerAX(_ q: AXQuery) {
@@ -998,6 +1129,10 @@ public final class ClientSession {
 
     func publishState(force: Bool = false) {
         guard mayTalk else { return }
+        if talking, let micOpen = microphoneOpen, !micOpen() {
+            talking = false
+            updateCaptureActivity()
+        }
         let front = Apps.frontmost
         let p = Displays.pointer
         guard !busy || force else { return }
@@ -1066,6 +1201,8 @@ public final class ClientSession {
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
+                awaitingTaskStart = false
+                awaitingSpeechResult = false
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
@@ -1075,10 +1212,13 @@ public final class ClientSession {
                 }
                 overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
                 events.label(l)
+                updateCaptureActivity()
             }
         case EventType.commands:
             guard !takeoverPending else { return }  // old commands may still be in flight
             if let c = try? env.payload(CommandsEvent.self) {
+                awaitingTaskStart = false
+                awaitingSpeechResult = false
                 // A command delivered again never runs twice; the brain
                 // already has (or will get) the first run's result.
                 let fresh = c.cmds.filter { cmd in
@@ -1086,8 +1226,10 @@ public final class ClientSession {
                     events.log("cmd \(cmd.cmd_id): delivered again, not run")
                     return false
                 }
+                if !fresh.isEmpty { ensureCaptureStarted() }
                 queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
                 pump()
+                if inFlight == nil && queue.isEmpty { updateCaptureActivity() }
             }
         case EventType.safetyStarted, EventType.safetyFinished:
             if let s = try? env.payload(SafetyEvent.self) {
@@ -1107,18 +1249,29 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
+                awaitingTaskStart = false
+                awaitingSpeechResult = false
+                if t.state == "active" || t.state == "queued" {
+                    activeTaskIDs.insert(t.task_id)
+                } else {
+                    activeTaskIDs.remove(t.task_id)
+                }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if t.state == "stopped" { overlay?.model.finishTask(stopped: true, listening: microphoneCapturing) }
                 events.task(t)
+                updateCaptureActivity()
             }
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
+                liveStarting = false
                 live = l.on ? l : nil
                 if !l.on { voice.flush() }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
+                updateCaptureActivity()
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
@@ -1143,10 +1296,14 @@ public final class ClientSession {
                         return
                     }
                 }
+                awaitingTaskStart = false
+                awaitingSpeechResult = false
+                liveStarting = false
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
                 events.error(e)
+                updateCaptureActivity()
             }
         default:
             events.log("unhandled event \(env.type)")
@@ -1180,8 +1337,16 @@ public final class ClientSession {
         return min(asked, cap)
     }
 
+    func answerConfirm(id: String, approved: Bool) {
+        pendingConfirmIDs.remove(id)
+        send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: approved))
+        updateCaptureActivity()
+    }
+
     func confirm(_ r: ConfirmRequest) {
         if let o = overlay {
+            pendingConfirmIDs.insert(r.confirm_id)
+            ensureCaptureStarted()
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
         } else {
@@ -1504,6 +1669,8 @@ public final class ClientSession {
         events.commandDone(cmd, out)
         if !queue.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.pump() }
+        } else {
+            updateCaptureActivity()
         }
     }
 
@@ -1546,7 +1713,13 @@ public final class ClientSession {
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
         insertPending = false
+        awaitingTaskStart = false
+        awaitingSpeechResult = false
+        pendingConfirmIDs.removeAll()
         if scope == .escape {
+            liveStarting = false
+            talking = false
+            activeTaskIDs.removeAll()
             voice.flush()
             escapePressed()
         }
@@ -1557,6 +1730,7 @@ public final class ClientSession {
             simulation.releaseAll()
             return executor.releaseAll()
         }
+        updateCaptureActivity()
         guard let scope else { return }
         if interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
             if scope == .userInput { takeoverPending = true }

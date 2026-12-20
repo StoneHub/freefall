@@ -150,6 +150,77 @@ import Testing
         #expect(d == [.ignore, .ignore, .ignore, .interrupt])
     }
 
+    @Test func standardIgnoresMicroMovesUnder28PointsAndInterruptsAt28() {
+        #expect(PointerTolerance.sensitive.minTravel == 0)
+        #expect(PointerTolerance.standard.minTravel == 28)
+        #expect(PointerTolerance.assistive.minTravel == 48)
+        #expect(InputArbiter().minTravel == 28)
+
+        var micro = InputArbiter(tolerance: .standard)
+        let small = run(&micro, [
+            (ObservedInput(kind: .mouseMove, time: 1.0, x: 100, y: 100), true),
+            (ObservedInput(kind: .mouseMove, time: 1.05, x: 112, y: 100), true),
+            (ObservedInput(kind: .mouseMove, time: 1.10, x: 127.9, y: 100), true),
+        ])
+        #expect(small == [.ignore, .ignore, .ignore])
+
+        var real = InputArbiter(tolerance: .standard)
+        let big = run(&real, [
+            (ObservedInput(kind: .mouseMove, time: 1.0, x: 100, y: 100), true),
+            (ObservedInput(kind: .mouseMove, time: 1.05, x: 114, y: 100), true),
+            (ObservedInput(kind: .mouseMove, time: 1.10, x: 128, y: 100), true),
+        ])
+        #expect(big == [.ignore, .ignore, .interrupt])
+
+        var diag = InputArbiter(tolerance: .standard)
+        let diagonal = run(&diag, [
+            (ObservedInput(kind: .mouseMove, time: 1.0, x: 0, y: 0), true),
+            (ObservedInput(kind: .mouseMove, time: 1.05, x: 10, y: 10), true),
+            (ObservedInput(kind: .mouseMove, time: 1.10, x: 20, y: 21), true),  // hypot(20, 21) = 29 >= 28
+        ])
+        #expect(diagonal == [.ignore, .ignore, .interrupt])
+    }
+
+    @Test func resetMotionClearsMovesAndSuppressesOnlyMouseMovesDuringGrace() {
+        var a = InputArbiter(tolerance: .standard)
+        _ = a.observe(ObservedInput(kind: .mouseMove, time: 1.0, x: 0, y: 0), agentBusy: true)
+        _ = a.observe(ObservedInput(kind: .mouseMove, time: 1.05, x: 20, y: 0), agentBusy: true)
+        a.resetMotion(graceUntil: 2.0)
+
+        // Even large pointer travel is ignored during the grace window.
+        let suppressed = run(&a, [
+            (ObservedInput(kind: .mouseMove, time: 1.1, x: 0, y: 0), true),
+            (ObservedInput(kind: .mouseMove, time: 1.2, x: 100, y: 0), true),
+            (ObservedInput(kind: .mouseMove, time: 1.3, x: 250, y: 0), true),
+        ])
+        #expect(suppressed == [.ignore, .ignore, .ignore])
+        #expect(a.lastUserInput == 1.05)  // suppressed moves during grace did not advance lastUserInput
+
+        // Clicks, keys, scrolls, drags, and Esc/Esc-Esc still act immediately.
+        #expect(a.observe(ObservedInput(kind: .mouseDown, time: 1.4, x: 10, y: 10), agentBusy: true) == .interrupt)
+        #expect(a.observe(ObservedInput(kind: .keyDown, keyCode: 0, time: 1.45), agentBusy: true) == .interrupt)
+        #expect(a.observe(ObservedInput(kind: .scroll, time: 1.5), agentBusy: true) == .interrupt)
+        #expect(a.observe(ObservedInput(kind: .mouseDrag, time: 1.55, x: 10, y: 10), agentBusy: true) == .interrupt)
+        let esc = Keys.escapeKeyCode
+        #expect(a.observe(ObservedInput(kind: .keyDown, keyCode: esc, time: 1.6), agentBusy: true) == .interrupt)
+        #expect(a.observe(ObservedInput(kind: .keyDown, keyCode: esc, time: 1.8), agentBusy: true) == .killAll)
+
+        // After graceUntil expires, real travel interrupts again.
+        let after = run(&a, [
+            (ObservedInput(kind: .mouseMove, time: 2.0, x: 0, y: 0), true),
+            (ObservedInput(kind: .mouseMove, time: 2.05, x: 15, y: 0), true),
+            (ObservedInput(kind: .mouseMove, time: 2.1, x: 35, y: 0), true),
+        ])
+        #expect(after == [.ignore, .ignore, .interrupt])
+
+        // Default resetMotion() clears buffered moves without suppressing future moves.
+        var b = InputArbiter(tolerance: .standard)
+        _ = b.observe(ObservedInput(kind: .mouseMove, time: 1.0, x: 0, y: 0), agentBusy: true)
+        _ = b.observe(ObservedInput(kind: .mouseMove, time: 1.05, x: 20, y: 0), agentBusy: true)
+        b.resetMotion()
+        #expect(b.observe(ObservedInput(kind: .mouseMove, time: 1.1, x: 60, y: 0), agentBusy: true) == .ignore)
+    }
+
     @Test func escapeTwiceKillsEvenWhenIdle() {
         var a = InputArbiter()
         let esc = Keys.escapeKeyCode

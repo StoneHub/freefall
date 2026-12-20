@@ -33,6 +33,7 @@ import httpx
 from ..config import Config, split_spec
 from ..platforms import THIS_COMPUTER
 from ..providers._http import _safe_error_text, client
+from ..providers.gemini import default_thinking
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
@@ -186,6 +187,9 @@ class GeminiTranscription:
         if self.key_missing:
             raise MissingSTTKey(self.name)
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
+        gen_cfg: dict[str, object] = {"temperature": 0.0, "maxOutputTokens": 256}
+        if thinking := default_thinking(self.model):
+            gen_cfg["thinkingConfig"] = dict(thinking)
         payload = {
             "contents": [
                 {
@@ -196,7 +200,7 @@ class GeminiTranscription:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+            "generationConfig": gen_cfg,
         }
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(

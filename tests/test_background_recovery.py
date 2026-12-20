@@ -113,6 +113,33 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
     assert RECOVERY_HINTS["background_focus"] in feedback and "Drive mode" in feedback
 
 
+def test_drive_open_not_frontmost_reaches_the_planner(monkeypatch):
+    # The Mac client refuses `open` in Drive when the app launched but never
+    # came to the front; nothing was posted, so the planner gets the hint.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [['open "Notes"'], ['done "opened Notes"']], seen)
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.app_response_timeout_s = 0.01
+            await send(ws, "input.text.append", text="open Notes and start a shopping list")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == 'open "Notes"'
+            await refuse(ws, first, "open_not_frontmost: Notes did not come to front")
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "opened Notes"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    feedback = seen[1][1]
+    assert 'open "Notes" did not run (open_not_frontmost)' in feedback
+    assert "Dock icon" in feedback and "press cmd+tab" in feedback
+
+
 @pytest.mark.parametrize(
     ("first", "sent"),
     [
@@ -196,6 +223,13 @@ def test_everything_else_still_stops_the_task(monkeypatch, mode, error):
 def test_recoverable_table_and_prompts():
     assert recoverable("no_target_app", "background") == RECOVERY_HINTS["no_target_app"]
     assert recoverable("off_target_app", "background") and recoverable("open_not_found", "dry-run")
+    assert recoverable("open_not_frontmost", "background") == RECOVERY_HINTS["open_not_frontmost"]
+    assert "Dock icon" in RECOVERY_HINTS["open_not_frontmost"]
+    assert "press cmd+tab" in RECOVERY_HINTS["open_not_frontmost"]
+    # The client only sends it in Drive, before posting any input: recoverable there.
+    hint = recoverable("open_not_frontmost: Notes did not come to front", "drive")
+    assert hint == RECOVERY_HINTS["open_not_frontmost"]
+    assert recoverable("open_not_frontmost", "guide") is None
     assert recoverable("element_disabled: Save", "background") == RECOVERY_HINTS["element_disabled"]
     assert (
         recoverable("background_focus: focusing would steal the foreground", "background")

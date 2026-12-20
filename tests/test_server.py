@@ -270,13 +270,24 @@ def test_wire_gate_still_asks_in_live_modes_with_risk_check_off(mode):
 
 def test_region_freshness():
     s = Session(Config())
-    s.media(frame())
+    s.media(frame(17, (240, 240, 240)))
     old = s.ring.newest()
-    cmd = parse_line("click 5 5")
-    s.media(frame(18))
+    cmd = parse_line("click 20 20")
+    # Minor RGB / JPEG jitter below the perceptual threshold passes.
+    s.media(frame(18, (244, 242, 239)))
     assert not stale(cmd, old, s.ring.newest(), old.t + 2)
+    # Real color/button change still triggers stale_target.
     s.media(frame(19, "red"))
     assert not stale(cmd, old, s.ring.newest(), old.t + 1)
+    assert stale(cmd, old, s.ring.newest(), old.t + 2)
+    # >20% of pixels shifting by >=20 triggers stale even when mean diff < 10.
+    img = Image.new("RGB", (128, 96), (240, 240, 240))
+    for px in range(12, 18):  # 6 of 17 columns (~35%) in the 17x17 box centered at (20, 20)
+        for py in range(12, 29):
+            img.putpixel((px, py), (215, 215, 215))  # delta = 25 per channel; mean ~8.8 < 10
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=98)
+    s.media(HEADER.pack(1, 0.5, 20) + buf.getvalue())
     assert stale(cmd, old, s.ring.newest(), old.t + 2)
     s.tasks.close()
 

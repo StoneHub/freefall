@@ -319,6 +319,35 @@ def test_gemini_stt_mocked(monkeypatch, leading_parts):
     assert seen["mime"] == "audio/wav"
 
 
+def test_gemini_stt_25_flash_disables_thinking(monkeypatch):
+    from unittest.mock import patch
+
+    import httpx
+
+    from freefall.audio import stt as stt_mod
+    from freefall.config import Config
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    seen = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen["url"] = str(req.url)
+        seen["gen"] = json.loads(req.content)["generationConfig"]
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "hello world"}]}}]})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with patch.object(stt_mod, "client", return_value=mock_client):
+            rec = stt_mod.make_stt("gemini:gemini-2.5-flash", Config())
+            text = asyncio.run(rec.transcribe(tone(0.1), RATE))
+    finally:
+        asyncio.run(mock_client.aclose())
+
+    assert text == "hello world"
+    assert seen["url"].endswith("/models/gemini-2.5-flash:generateContent")
+    assert seen["gen"]["thinkingConfig"] == {"thinkingBudget": 0}
+
+
 def _stt_capture(monkeypatch, spec, env=None):
     """Transcribe through a mocked endpoint and return (text, headers seen)."""
     from unittest.mock import patch

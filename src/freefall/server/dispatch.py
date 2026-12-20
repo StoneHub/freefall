@@ -7,7 +7,7 @@ import uuid
 from contextlib import suppress
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.events import sync_held
@@ -82,6 +82,30 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+STALE_MEAN_DIFF = 10.0
+STALE_PIXEL_DIFF = 20
+STALE_CHANGED_FRACTION = 0.20
+
+
+def _region_changed(old_jpeg: bytes, new_jpeg: bytes, box: tuple[int, int, int, int]) -> bool:
+    """True when the RGB crop changed beyond minor JPEG/subpixel jitter."""
+    with Image.open(BytesIO(old_jpeg)) as old_im, Image.open(BytesIO(new_jpeg)) as new_im:
+        old_crop = old_im.crop(box).convert("RGB")
+        new_crop = new_im.crop(box).convert("RGB")
+        diff = ImageChops.difference(old_crop, new_crop)
+        r, g, b = diff.split()
+        max_hist = ImageChops.lighter(ImageChops.lighter(r, g), b).histogram()
+        total_px = sum(max_hist)
+        if total_px == 0:
+            return False
+        changed_px = sum(max_hist[STALE_PIXEL_DIFF:])
+        if changed_px / total_px > STALE_CHANGED_FRACTION:
+            return True
+        rgb_hist = diff.histogram()
+        mean_diff = sum((i % 256) * c for i, c in enumerate(rgb_hist)) / (total_px * 3)
+        return mean_diff >= STALE_MEAN_DIFF
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
@@ -101,12 +125,7 @@ def stale(cmd, frame, latest, now):
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
     box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
-
-    def pixels(f):
-        with Image.open(BytesIO(f.jpeg)) as im:
-            return im.crop(box).tobytes()
-
-    return pixels(frame) != pixels(latest)
+    return _region_changed(frame.jpeg, latest.jpeg, box)
 
 
 def _reported_name(name: str) -> str:
@@ -384,6 +403,8 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Use the exact app name, or do the job "
     "in an app that is already open.",
+    "open_not_frontmost": "the app did not come to the front. Try clicking its Dock icon or run press cmd+tab "
+    "to switch to it.",
     "off_target_app": "this session is limited to one app, so another app or a folder cannot be opened. Do the "
     "task inside the shared app, or tell the user with say what you need them to share.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
@@ -393,6 +414,10 @@ RECOVERY_HINTS = {
     '(type "text", not type #N); if it really needs focus, say so with say and ask the user to switch to Drive '
     "mode.",
 }
+# The one Drive refusal the planner may work around: the client emits it only
+# in Drive, after `open` launched or activated the app but before any input
+# was posted, so the next turn starts from a fresh screen.
+DRIVE_RECOVERABLE = frozenset({"open_not_frontmost"})
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -406,9 +431,14 @@ def _cmd_serial(cmd_id) -> int:
 
 def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
-    if not isinstance(error, str) or mode not in ("background", "dry-run"):
+    if not isinstance(error, str):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if mode == "drive" and code in DRIVE_RECOVERABLE:
+        return RECOVERY_HINTS[code]
+    if mode not in ("background", "dry-run"):
+        return None
+    return RECOVERY_HINTS.get(code)
 
 
 def client_to_session(at, frame):

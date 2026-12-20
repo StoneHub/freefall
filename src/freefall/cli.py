@@ -1734,6 +1734,14 @@ def serve_notes(cfg: Config) -> list[str]:
         # voice never goes to a company the app did not name.
         notes.append(f"speech-to-text {cfg.stt} has no key, using deepseek:asr")
         cfg.stt = "deepseek:asr"
+    elif (
+        not _vendor_has_key(cfg, cfg.stt)
+        and cfg.stt == Config().stt
+        and "stt" not in cfg.named
+        and cfg.api_key("gemini")
+    ):
+        notes.append(f"speech-to-text {cfg.stt} has no key, using gemini:gemini-2.5-flash")
+        cfg.stt = "gemini:gemini-2.5-flash"
     if not _vendor_has_key(cfg, cfg.stt):
         # As the checker above: a speech-to-text without its key is never
         # reported in session.created as a company the app must name (public

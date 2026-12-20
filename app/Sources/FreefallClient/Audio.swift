@@ -148,6 +148,9 @@ public protocol MicrophoneStreaming: AnyObject {
 /// prompt for permission); nothing starts it until the user holds the talk key.
 public final class MicStreamer: MicrophoneStreaming {
     let engine = AVAudioEngine()
+    private let lock = NSLock()
+    private var tapInstalled = false
+    private var configObserver: NSObjectProtocol?
     var converter: PCMConverter?
     var chunker = PCMChunker()
     public var onChunk: ((Data) -> Void)?
@@ -156,13 +159,48 @@ public final class MicStreamer: MicrophoneStreaming {
     /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
 
-    public init() {}
+    public init() {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+    }
+
+    func handleConfigurationChange() {
+        lock.lock()
+        let wasRunning = running
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning { engine.stop() }
+        converter = nil
+        running = false
+        let tail = wasRunning ? chunker.flush() : nil
+        lock.unlock()
+        if let tail { onChunk?(tail) }
+    }
 
     public static var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
 
     public func start() throws {
+        lock.lock()
+        defer { lock.unlock() }
         guard !running else { return }
         let input = engine.inputNode
+        if tapInstalled {
+            input.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         if var id = deviceID, let unit = input.audioUnit {
             // A device that vanished since Settings listed it: keep the default.
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
@@ -171,12 +209,14 @@ public final class MicStreamer: MicrophoneStreaming {
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
         converter = PCMConverter(from: fmt)
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
+        tapInstalled = true
         do {
             try engine.start()
         } catch {
             // Left in place, this tap makes the next start install a second
             // one on bus 0, and AVAudioEngine raises an uncaught exception.
             input.removeTap(onBus: 0)
+            tapInstalled = false
             throw error
         }
         running = true
@@ -193,19 +233,34 @@ public final class MicStreamer: MicrophoneStreaming {
     }
 
     public func stop() {
-        guard running else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        lock.lock()
+        guard running || tapInstalled else {
+            lock.unlock()
+            return
+        }
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning { engine.stop() }
         running = false
-        if let tail = chunker.flush() { onChunk?(tail) }
+        let tail = chunker.flush()
+        lock.unlock()
+        if let tail { onChunk?(tail) }
     }
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
+        lock.lock()
         if converter == nil { converter = PCMConverter(from: buf.format) }
-        guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
+        guard let samples = converter?.convert(buf), !samples.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let chunks = chunker.push(samples)
+        lock.unlock()
         onLevel?(AudioLevel.level(samples))
-        for c in chunker.push(samples) { onChunk?(c) }
+        for c in chunks { onChunk?(c) }
     }
 }
 

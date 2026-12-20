@@ -77,6 +77,7 @@ public final class UserInputTap {
     }
 
     public func resetKillSwitch() { arbiter.killSwitch.reset() }
+    public func resetMotion(graceUntil: Double = 0) { arbiter.resetMotion(graceUntil: graceUntil) }
 
     public func ignoreModifierRelease(of modifiers: UInt64) {
         arbiter.ignoreRelease(of: modifiers)

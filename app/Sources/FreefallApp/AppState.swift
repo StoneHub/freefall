@@ -144,6 +144,8 @@ final class AppState: ObservableObject {
                 active.close()
                 session = nil
                 status = .off
+                label = (listening || live) ? .listening : .idle
+                overlay.model.finishTask(stopped: true, listening: listening || live)
                 cancelFirstLook("Stopped: the mode changed.")
                 // The mode is fixed per session, so open a new one now. Waiting
                 // for the next request left the app "Not connected", and
@@ -432,6 +434,8 @@ final class AppState: ObservableObject {
     }
     /// Writes what the app found for `freefall-client doctor`; replaced in tests so no file is written.
     var recordReadiness: (InputReadiness.Status) -> Void = { InputReadiness.write($0) }
+    /// Persists task history; replaced in tests so unit tests never overwrite the user's history.json.
+    var saveHistory: ([TaskRecord], String?) -> Void = { HistoryStore.save($0, session: $1) }
     /// Yields app focus back to the app underneath so Drive-mode HID input does
     /// not land on Freefall itself (matching `insertAnswer()`). Replaced in
     /// tests; optional-chained so headless `swift test` stays safe when `NSApp` is nil.
@@ -572,6 +576,12 @@ final class AppState: ObservableObject {
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        overlay.model.onStateReset = { [weak self] in
+            guard let self else { return }
+            if self.label == .paused || self.label == .done || self.label == .error {
+                self.label = (self.listening || self.live) ? .listening : .idle
+            }
+        }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -780,8 +790,16 @@ final class AppState: ObservableObject {
         return "\(p.name) needs a key. Paste it in Settings > Models."
     }
 
-    var current: TaskRecord? { tasks.first { $0.state == "active" } }
-    var recent: [TaskRecord] { Array(tasks.filter { $0.state != "active" }.prefix(3)) }
+    var current: TaskRecord? {
+        if let idx = TaskBook.activeIndex(session: brainSession, in: tasks) { return tasks[idx] }
+        // Sample shots and layout tests synthesize active tasks with run == nil while brainSession == nil.
+        guard brainSession == nil else { return nil }
+        return tasks.first { $0.state == "active" && $0.run == nil }
+    }
+    var recent: [TaskRecord] {
+        let activeID = current?.id
+        return Array(tasks.filter { $0.id != activeID && $0.state != "active" }.prefix(3))
+    }
 
     // MARK: - Session
 
@@ -793,8 +811,14 @@ final class AppState: ObservableObject {
         reconnectWork = nil
         let attempt = UUID()
         connectionAttempt = attempt
-        session?.close()
-        session = nil
+        if let old = session {
+            old.close()
+            session = nil
+            overlay.model.finishTask(stopped: true, listening: listening || live)
+            if label == .thinking || label == .working || label == .waiting {
+                label = (listening || live) ? .listening : .idle
+            }
+        }
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
         brainReportsSpeech = nil
@@ -1085,6 +1109,8 @@ final class AppState: ObservableObject {
             // Monitoring) would only fail again.
             let lost = self.status == .connected || self.reconnectAttempt > 0
             self.status = .unreachable(why)
+            self.label = .idle
+            self.overlay.model.finishTask(stopped: true, listening: false)
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
             if lost { self.recover(after: why) }
@@ -1289,6 +1315,11 @@ final class AppState: ObservableObject {
         pendingFocusYield = false
         session?.userStop()
         cancelFirstLook("Stopped before it finished.")
+        overlay.model.finishTask(stopped: true, listening: listening || live)
+        overlay.model.dismissFinishedPill()
+        if label == .thinking || label == .working || label == .waiting || label == .paused {
+            label = (listening || live) ? .listening : .idle
+        }
     }
 
     /// Ends a first look that did not finish (Stop, a mode change).
@@ -1487,8 +1518,12 @@ final class AppState: ObservableObject {
             hideCommandBox()
             deactivateApp()
         }
-        session?.endAudio(ignoringModifierRelease: companion.talk.eventFlagsMask)
-        overlay.model.set(state: .thinking)
+        if let session, status == .connected {
+            session.endAudio(ignoringModifierRelease: companion.talk.eventFlagsMask)
+            overlay.model.set(state: .thinking)
+        } else {
+            overlay.model.set(state: .idle, text: "")
+        }
     }
 
     // MARK: - Companion: microphone, answer, memory
@@ -1497,6 +1532,13 @@ final class AppState: ObservableObject {
     var chosenMicrophone: UInt32? {
         guard companion.microphoneUID != nil else { return nil }
         return MicrophoneChoice.resolve(uid: companion.microphoneUID, in: microphones.inputDevices())?.id
+    }
+
+    func dismissAnswer() {
+        answer = nil
+        answerNote = nil
+        answerIsProblem = false
+        pendingRevealForAnswer = false
     }
 
     func showAnswer(_ text: String) {
@@ -1631,9 +1673,17 @@ final class AppState: ObservableObject {
            rememberedTaskIDs.insert(t.task_id).inserted {
             remember(task: t.title)
         }
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory(tasks, brainSession)
         demoProgress(t)
-        if t.state != "active", pendingRevealForAnswer, TaskBook.activeIndex(session: brainSession, in: tasks) == nil {
+        let hasActiveTask = TaskBook.activeIndex(session: brainSession, in: tasks) != nil
+        if (t.state == "done" || t.state == "stopped") && !hasActiveTask {
+            confirmStarted.removeAll()
+            overlay.model.finishTask(stopped: t.state == "stopped", listening: listening || live)
+            if label == .thinking || label == .working || label == .waiting || (t.state == "done" && label == .paused) {
+                label = (listening || live) ? .listening : .idle
+            }
+        }
+        if t.state != "active", pendingRevealForAnswer, !hasActiveTask {
             pendingRevealForAnswer = false
             if !quietSessions { revealCommandBox() }
         }
@@ -1653,7 +1703,7 @@ final class AppState: ObservableObject {
         tasks[i].steps[j].act = c.disp
         tasks[i].steps[j].app = c.app
         tasks[i].steps[j].check = c.fb
-        HistoryStore.save(tasks, session: brainSession)
+        saveHistory(tasks, brainSession)
     }
 }
 

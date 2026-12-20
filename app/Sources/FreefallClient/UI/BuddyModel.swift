@@ -51,7 +51,7 @@ public final class BuddyModel: ObservableObject {
 
         private var fadeStart: Double {
             let anchor = updated ?? start
-            let typed = instant ? 0 : min(0.9, 0.022 * Double(text.count))
+            let typed = (style == .say && !instant) ? min(0.9, 0.022 * Double(text.count)) : 0
             let words = Double(text.split(separator: " ").count)
             return anchor + typed + 3 + 0.04 * words
         }
@@ -64,12 +64,10 @@ public final class BuddyModel: ObservableObject {
             return min(text.count, max(0, Int((time - start) / per)))
         }
         public func expired(at time: Double) -> Bool {
-            guard style == .say else { return false }
-            return time > fadeStart + Theme.Duration.slow
+            time > fadeStart + Theme.Duration.slow
         }
         public func opacity(at time: Double) -> Double {
-            guard style == .say else { return 1 }
-            return time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
+            time < fadeStart ? 1 : max(0, 1 - (time - fadeStart) / Theme.Duration.slow)
         }
     }
 
@@ -126,10 +124,39 @@ public final class BuddyModel: ObservableObject {
     }
 
     public var followPointer = true
+    /// Per-display global frames of the visible pill, keyed by display ID,
+    /// so an inactive display never wipes the active display's pill frame.
+    var pillRects: [CGDirectDisplayID: CGRect] = [:]
+    private var manualPillRect: CGRect?
     /// Global frame of the visible pill (for click routing), set by the view.
-    public var pillRect: CGRect?
+    public var pillRect: CGRect? {
+        get {
+            for id in pillRects.keys.sorted() {
+                if let r = pillRects[id], !r.isEmpty { return r }
+            }
+            return manualPillRect
+        }
+        set {
+            pillRects.removeAll()
+            manualPillRect = newValue
+        }
+    }
+
+    public func setPillRect(_ rect: CGRect?, on displayID: CGDirectDisplayID) {
+        if let rect, !rect.isNull, !rect.isEmpty {
+            pillRects[displayID] = rect
+        } else {
+            pillRects[displayID] = nil
+        }
+    }
+
+    public func clearPillRects() {
+        pillRects.removeAll()
+    }
     public var onStop: (() -> Void)?
     public var onConfirm: ((String, Bool) -> Void)?
+    /// Called when a transient state (done, error, paused) auto-resets or is dismissed to idle.
+    public var onStateReset: (() -> Void)?
 
     var flight: Flight?
     var landing: [(Double, () -> Void)] = []
@@ -155,16 +182,17 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func set(state s: BuddyState, text: String? = nil) {
+        let now = clock()
         let changed = s != state
         state = s
         labelText = text ?? s.word
         if changed {
-            lastStateChange = Self.now
+            lastStateChange = now
             Announcer.shared.announce("Freefall is \(labelText.isEmpty ? "idle" : labelText)")
         }
-        errorStart = s == .error ? Self.now : nil
-        if s == .done { burstStart = Self.now }
-        stateReset = (s == .error || s == .done) ? Self.now + 4 : nil
+        errorStart = s == .error ? now : nil
+        if s == .done { burstStart = now }
+        stateReset = (s == .error || s == .done || s == .paused) ? now + 4 : nil
         if s != .waiting, let c = confirm {
             // Never drop a pending confirmation silently: the brain is blocked
             // on the reply. Leaving the waiting state answers no.
@@ -172,6 +200,40 @@ public final class BuddyModel: ObservableObject {
             cancelPreview()  // the previewed line will not run
             onConfirm?(c.id, false)
         }
+    }
+
+    /// A task finished or stopped: release any stuck active state, pending
+    /// confirmation, parked preview/trace, or open streaming bubble.
+    public func finishTask(stopped: Bool, listening: Bool = false) {
+        let now = clock()
+        if stopped {
+            cancelPreview()
+            holdUntil = nil
+            tracePath = nil
+        }
+        if var b = bubble, b.streaming {
+            b.streaming = false
+            b.updated = max(b.updated ?? b.start, now)
+            bubble = b
+        }
+        switch state {
+        case .thinking, .working, .waiting:
+            if listening {
+                set(state: .listening)
+            } else {
+                set(state: .idle, text: "")
+            }
+        default:
+            break
+        }
+    }
+
+    /// Dismiss a paused, done, or error pill immediately.
+    public func dismissFinishedPill() {
+        guard state == .paused || state == .done || state == .error else { return }
+        stateReset = nil
+        set(state: .idle, text: "")
+        onStateReset?()
     }
 
     /// A few plain words on the pill: 40 characters at most, never cut mid-word.
@@ -363,9 +425,39 @@ public final class BuddyModel: ObservableObject {
 
     public func clickRipple(at p: CGPoint) { ripple = (p, Self.now) }
 
+    /// True when the buddy, a pill, a bubble, ink, a flight, a trace, or a
+    /// pending reset needs a 60 Hz frame step.
+    public var needsAnimationFrame: Bool {
+        if state != .idle || flight != nil || tracePath != nil || bubble != nil
+            || confirm != nil || previewing || !ink.isEmpty || burstStart != nil
+            || ripple != nil || stateReset != nil || errorStart != nil
+            || holdUntil != nil || !landing.isEmpty || rawLevel > 0.002 || micLevel > 0.002 {
+            return true
+        }
+        return visible && followPointer
+    }
+
+    var needsPoseSettle: Bool {
+        pose.breath != 0 || pose.shake != 0 || !pose.trail.isEmpty || pose.tilt != 0 || pose.scale != 1
+    }
+
     // MARK: - Frame step
 
     public func advance(pointer: CGPoint, now t: Double = BuddyModel.now) {
+        if !needsAnimationFrame {
+            lastAdvance = t
+            if needsPoseSettle {
+                var p = pose
+                p.breath = 0
+                p.shake = 0
+                p.trail = []
+                p.tilt = 0
+                p.scale = 1
+                p.time = t
+                pose = p
+            }
+            return
+        }
         let dt = lastAdvance == 0 ? 1.0 / 60 : min(0.05, t - lastAdvance)
         lastAdvance = t
         var p = pose
@@ -413,7 +505,7 @@ public final class BuddyModel: ObservableObject {
             due.forEach { $0.1() }
         }
         // idle breathing 2 s after the last state change
-        if !Theme.Motion.reduce, flight == nil, t - lastStateChange > 2 {
+        if !Theme.Motion.reduce, flight == nil, visible, followPointer, t - lastStateChange > 2 {
             p.breath = (1 - cos(2 * .pi * (t - lastStateChange - 2) / Theme.Buddy.breathPeriod)) / 2
         } else {
             p.breath = 0
@@ -424,7 +516,11 @@ public final class BuddyModel: ObservableObject {
         } else {
             p.shake = 0
         }
-        if let r = stateReset, t > r { stateReset = nil; set(state: .idle, text: "") }
+        if let r = stateReset, t > r {
+            stateReset = nil
+            set(state: .idle, text: "")
+            onStateReset?()
+        }
         if let b = bubble, b.expired(at: t) { bubble = nil }
         if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }

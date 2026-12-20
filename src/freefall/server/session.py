@@ -9,7 +9,7 @@ import time
 import unicodedata
 import uuid
 from collections import deque
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, replace
 from io import BytesIO
 
@@ -272,6 +272,11 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
+
+# Active capture emits a heartbeat every ~1 s (CaptureOptions.heartbeat). A
+# remote session whose newest frame is older than this paused capture while
+# idle and needs a fresh frame before planning, observing, judging or acting.
+IDLE_FRAME_STALE_S = 2.5
 
 
 class Session:
@@ -846,10 +851,8 @@ class Session:
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
-                self.state.pop("ax_focus", None)
-                # The same for the front app's bundle id: a report without
-                # it (another app in front in Private mode) is unknown.
-                self.state.pop("frontmost_bundle", None)
+                for key in ("ax_focus", "frontmost_bundle", "frontmost_app", "frames_held", "frames_held_since"):
+                    self.state.pop(key, None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 if "drive_consent" in d:
@@ -1218,6 +1221,40 @@ class Session:
             return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
         return "held: waiting for a fresh frame after the app resumed sending the screen"
 
+    def mark_stale_frame(self) -> None:
+        """If a remote session's newest frame is older than IDLE_FRAME_STALE_S,
+        require a newer frame before planning, observing, judging or acting."""
+        if self.local:
+            return
+        newest = self.ring.newest()
+        if newest is not None and (self.clock.now() - newest.t) > IDLE_FRAME_STALE_S:
+            if self.fresh_after is None or newest.t > self.fresh_after:
+                self.fresh_after = newest.t
+
+    def _needs_frame_wake(self) -> bool:
+        if self.local:
+            return False
+        newest = self.ring.newest()
+        if newest is None:
+            return True
+        if (self.clock.now() - newest.t) > IDLE_FRAME_STALE_S:
+            return True
+        return self.fresh_after is not None and newest.t <= self.fresh_after
+
+    @asynccontextmanager
+    async def wake_for_frame(self, *, restore: bool = True):
+        """Wake an idle remote client (on-demand capture) by setting the label
+        to Thinking while waiting for a fresh frame."""
+        before = self.status
+        woke = self._needs_frame_wake() and before in ("Listening", "Paused")
+        if woke:
+            await self.label("Thinking")
+        try:
+            yield
+        finally:
+            if restore and woke and self.status == "Thinking":
+                await self.label(before)
+
     async def fresh(self, *, allow_held=False):
         while True:
             if self.frames_held is not None:
@@ -1267,6 +1304,7 @@ class Session:
             await self.publish_tasks()
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
+                self.mark_stale_frame()
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -1394,6 +1432,8 @@ class Session:
         status = "stopped"
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
+                await self.publish_tasks()
+                self.mark_stale_frame()
                 await self.fresh(allow_held=True)
                 b = self.brain(decider=decider, model=NoModel())
                 # Frames held by the app: the newest is from before the hold.
@@ -1403,7 +1443,6 @@ class Session:
                 if frame is None:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
-                await self.publish_tasks()
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
@@ -1536,7 +1575,9 @@ class Session:
                 if cfg.grounder:
                     try:
                         grounder = ProviderGrounder(cfg.grounder, cfg)
-                    except Exception:
+                    except Exception as gexc:
+                        greason = " ".join(redact(f"{type(gexc).__name__}: {gexc}").split())[:200]
+                        print(f"Live grounder unavailable ({redact(cfg.grounder)}): {greason}", file=sys.stderr, flush=True)
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
@@ -1683,6 +1724,9 @@ class Session:
         async def run():
             result = []
             try:
+                self.mark_stale_frame()
+                if not self.local and not await self.ring.wait_first():
+                    raise ValueError("no screen frame")
                 await self.fresh()
                 result = await self.brain().raw(["type " + quote(text)])
                 return result
@@ -1781,9 +1825,11 @@ class Session:
             raise ValueError(self.held_message())
         match op:
             case "observe":
-                if not await self.ring.wait_first():
-                    raise ValueError("no screen frame")
-                await self.fresh()
+                async with self.wake_for_frame():
+                    self.mark_stale_frame()
+                    if not await self.ring.wait_first():
+                        raise ValueError("no screen frame")
+                    await self.fresh()
                 f = self.ring.newest()
                 return dict(
                     jpeg=f.b64(),
@@ -1828,7 +1874,11 @@ class Session:
                 self.validate_mode(self.mode)
 
                 async def act():
-                    await self.fresh()
+                    async with self.wake_for_frame(restore=False):
+                        self.mark_stale_frame()
+                        if not self.local and not await self.ring.wait_first():
+                            raise ValueError("no screen frame")
+                        await self.fresh()
                     return await self.brain().raw(args["lines"])
 
                 self.job = asyncio.create_task(act())
@@ -1845,10 +1895,17 @@ class Session:
                 # shows Thinking meanwhile, not idle (#108). A running task
                 # keeps its own label.
                 before = self.status
-                thinking = before == "Listening"
+                thinking = (
+                    before in ("Listening", "Paused")
+                    if not self.local and self._needs_frame_wake()
+                    else before == "Listening"
+                )
                 if thinking:
                     await self.label("Thinking")
                 try:
+                    self.mark_stale_frame()
+                    if not self.local and not await self.ring.wait_first():
+                        raise ValueError("no screen frame")
                     await self.fresh()
                     answers = await get_decider(self.cfg.decider, self.cfg).decide(
                         [Question(**q) for q in args["questions"]],

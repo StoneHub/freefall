@@ -11,6 +11,55 @@ import Foundation
 public enum CommandBox {
     public enum Presentation: Equatable, Sendable { case popover, floating }
 
+    /// What a left-click on the menu-bar icon should do.
+    public enum ToggleAction: Equatable, Sendable {
+        /// Open the command box, or bring an off-space / unfocused floating panel to front.
+        case open
+        /// Dismiss the popover that is currently visible on the active Space.
+        case closePopover
+        /// Dismiss the floating panel that is currently key and visible on the active Space.
+        case closePanel
+        /// Ignore the click because it immediately followed an AppKit `.transient`
+        /// popover dismissal from the same press (prevents a close-then-reopen bounce).
+        case ignore
+    }
+
+    /// Grace period after a `.transient` popover close during which a button
+    /// action from the same click is ignored instead of reopening the box.
+    public static let transientCloseBounceWindow: TimeInterval = 0.25
+
+    /// Decides what a left-click on the menu-bar icon should do.
+    ///
+    /// - A popover that is shown and visible on the active Space closes; one
+    ///   stranded off-space or occluded reopens here.
+    /// - A click arriving within `bounceWindow` of a `.transient` popover close
+    ///   is ignored so mouseDown-closes-then-action-reopens cannot double-toggle.
+    /// - A floating panel closes only when it is visible, key, on the active
+    ///   Space, and not occluded; otherwise clicking opens / brings it to front
+    ///   instead of silently dismissing an unseen or unfocused panel.
+    public static func toggleAction(
+        popoverShown: Bool,
+        popoverOnActiveSpace: Bool = true,
+        popoverVisibleOnScreen: Bool = true,
+        panelVisible: Bool,
+        panelIsKey: Bool,
+        panelOnActiveSpace: Bool,
+        panelVisibleOnScreen: Bool = true,
+        transientCloseAge: TimeInterval? = nil,
+        bounceWindow: TimeInterval = transientCloseBounceWindow
+    ) -> ToggleAction {
+        if popoverShown {
+            return (popoverOnActiveSpace && popoverVisibleOnScreen) ? .closePopover : .open
+        }
+        if let age = transientCloseAge, age >= 0, age < bounceWindow {
+            return .ignore
+        }
+        if panelVisible && panelIsKey && panelOnActiveSpace && panelVisibleOnScreen {
+            return .closePanel
+        }
+        return .open
+    }
+
     /// The popover only when the icon's button is drawn, visible, on its
     /// screen and clear of the notch; the floating window otherwise.
     /// All rects in screen coordinates.
