@@ -452,3 +452,73 @@ def test_bad_draw_events_are_refused(bad):
                 s.draw_event(bad)
 
     asyncio.run(run())
+
+
+def test_group_pace_undo_and_reposition_grammar():
+    cases = {
+        'box 10 10 50 20 "Save" @s group=sketch_1 pace=instant': (
+            "box",
+            {"x": 10, "y": 10, "w": 50, "h": 20, "label": "Save", "id": "s", "group": "sketch_1", "pace": "instant"},
+        ),
+        "circle 40 40 12 group=bird pace=presentation": (
+            "circle",
+            {"x": 40, "y": 40, "r": 12, "group": "bird", "pace": "presentation"},
+        ),
+        "pen 10 10 20 0 0 20 group=bird pace=animated": (
+            "pen",
+            {"x": 10, "y": 10, "moves": [[20, 0], [0, 20]], "group": "bird", "pace": "animated"},
+        ),
+        "erase group=bird": ("erase", {"group": "bird"}),
+        "undo": ("undo", {"steps": 1}),
+        "undo 3": ("undo", {"steps": 3}),
+        "reposition @s 12 -8": ("reposition", {"id": "s", "dx": 12, "dy": -8}),
+        "reposition group=bird -20 15": ("reposition", {"group": "bird", "dx": -20, "dy": 15}),
+    }
+    for line, (verb, args) in cases.items():
+        p = cmd(line)
+        assert isinstance(p, Command), (line, p)
+        assert (p.verb, p.args) == (verb, args), line
+        again = cmd(p.raw)
+        assert (again.verb, again.args, again.raw) == (p.verb, p.args, p.raw), line
+        assert p.verb in GUIDE_VERBS and p.verb not in MUTATING
+
+    for line, why in [
+        ("box 1 1 5 5 group=bad!", "bad group"),
+        ("box 1 1 5 5 pace=turbo", "pace must be"),
+        ("erase 1 1 5 5 group=g", "erase needs"),
+        ("erase @a group=g", "erase needs"),
+        ("undo 0", "1-20"),
+        ("undo 21", "1-20"),
+        ("undo 1 2", "undo takes"),
+        ("reposition @s 0 0", "non-zero"),
+        ("reposition group=bird 500 0", "larger than screenshot"),
+        ("reposition group=bad! 10 0", "bad group"),
+        ("reposition @s 10", "reposition needs"),
+    ]:
+        r = cmd(line)
+        assert isinstance(r, Rejected) and why in r.reason, (line, r)
+
+    for prose in ["Undo the last change", "undo the change", "Reposition the window", "reposition it slightly"]:
+        assert cmd(prose) is None, prose
+
+    # Signed grid scaling for reposition (1000x500 frame).
+    lp = LineParser(width=1000, height=500, space=NORM1000)
+    (rep,) = lp.feed("reposition group=bird -100 200\n")
+    assert rep.args == {"group": "bird", "dx": -100, "dy": 100}
+    assert rep.raw == "reposition group=bird -100 100"
+
+
+def test_budget_group_erase_and_preflight():
+    b = draw.DrawBudget(per_turn=10, per_window=10, window_s=10, max_kept=3)
+    g1 = [cmd(f"box 1 1 5 5 @k{i} group=g1 keep") for i in range(2)]
+    g1.append(cmd("circle 10 10 4 group=g1 keep"))
+    assert b.preflight(g1, 0.0) is None
+    assert b.kept == set() and b.kept_anonymous == 0 and b.times == []  # read-only preflight
+    for c in g1:
+        assert b.check(c, 0.0) is None
+    assert "kept" in b.preflight([cmd("box 1 1 5 5 keep")], 0.0)
+    assert b.check(cmd("erase group=g1"), 0.0) is None
+    assert b.kept == set() and b.kept_anonymous == 0
+    assert b.check(cmd("box 1 1 5 5 keep"), 0.0) is None
+    assert b.check(cmd("undo"), 0.0) is None
+    assert b.check(cmd("reposition group=g1 5 5"), 0.0) is None

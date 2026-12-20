@@ -71,6 +71,8 @@ public enum DrawGeometry {
             guard n.count == 2 else { return nil }
             let p = g(n[0], n[1])
             return DrawPlacement(rect: CGRect(x: p.x - 13, y: p.y - 13, width: 26, height: 26), anchor: p)
+        case .undo, .reposition:
+            return nil
         }
     }
 
@@ -250,6 +252,8 @@ public enum DrawWords {
         case .card: what = "Showed a note"
         case .erase: return "Erased a drawing"
         case .answer: return "Answered"
+        case .undo: return "Undid drawing"
+        case .reposition: return "Moved drawing"
         }
         guard let t = d.text, !t.isEmpty, d.shape != .card else { return what }
         return "\(what) \"\(t.prefix(40))\""
@@ -288,9 +292,11 @@ public struct DrawItem: Identifiable, Equatable, Sendable {
 
     public static let fadeIn = 0.15, fadeOut = 0.8
 
-    /// 0...1: fades in, holds, fades out over its last 0.8 s.
+    /// 0...1: invisible before `start`, instant at `drawTime <= 0` else fades in,
+    /// holds, then fades out over its last 0.8 s.
     public func opacity(at t: Double) -> Double {
-        let inK = min(1, max(0, (t - start) / Self.fadeIn))
+        if t < start { return 0 }
+        let inK = drawTime <= 0 ? 1.0 : min(1, max(0, (t - start) / Self.fadeIn))
         let outK = until == .infinity ? 1 : min(1, max(0, (until + Self.fadeOut - t) / Self.fadeOut))
         return inK * outK
     }
@@ -311,24 +317,58 @@ public enum DrawError: Error, Equatable {
 
 public struct DrawBoard: Equatable, Sendable {
     public private(set) var items: [DrawItem] = []
+    private var undoStack: [[DrawItem]] = []
     public var maxOnScreen = DrawLimits.maxOnScreen
     public var maxKept = DrawLimits.maxKept
 
     public init() {}
 
     public var kept: Int { items.filter(\.keep).count }
+    public var canUndo: Bool { !undoStack.isEmpty }
+    public var undoDepth: Int { undoStack.count }
+
+    public mutating func pushUndoSnapshot() {
+        undoStack.append(items)
+        if undoStack.count > DrawLimits.maxUndoHistory {
+            undoStack.removeFirst(undoStack.count - DrawLimits.maxUndoHistory)
+        }
+    }
+
+    public mutating func popUnusedUndoSnapshot() {
+        if !undoStack.isEmpty { undoStack.removeLast() }
+    }
+
+    public mutating func clearUndoHistory() {
+        undoStack.removeAll()
+    }
+
+    public func item(named name: String) -> DrawItem? {
+        items.first { $0.name == name }
+    }
+
+    public func items(inGroup group: String) -> [DrawItem] {
+        items.filter { $0.spec.group == group }
+    }
 
     /// Add (or replace the drawing with the same @id). Returns the ids of
     /// drawings it pushed out (the oldest ones not kept).
     @discardableResult
-    public mutating func add(_ item: DrawItem) throws -> [String] {
+    public mutating func add(_ item: DrawItem, recordUndo: Bool = true) throws -> [String] {
         if let name = item.name, let i = items.firstIndex(where: { $0.name == name }) {
             let wasKept = items[i].keep
             if item.keep && !wasKept && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings") }
-            items[i] = item
+            var replacement = item
+            if replacement.spec.group == nil { replacement.spec.group = items[i].spec.group }
+            if recordUndo { pushUndoSnapshot() }
+            items[i] = replacement
             return []
         }
         if item.keep && kept >= maxKept { throw DrawError.limit("draw_limit: at most \(maxKept) kept drawings; erase some first") }
+        let nonKeptCount = items.filter { !$0.keep }.count
+        if items.count >= maxOnScreen && nonKeptCount == 0 {
+            throw DrawError.limit("draw_limit: \(maxOnScreen) drawings on screen; clear first")
+        }
+        if recordUndo { pushUndoSnapshot() }
         var evicted: [String] = []
         while items.count >= maxOnScreen {
             guard let i = items.firstIndex(where: { !$0.keep }) else {
@@ -341,17 +381,70 @@ public struct DrawBoard: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func erase(name: String) -> DrawItem? {
+    public mutating func erase(name: String, recordUndo: Bool = true) -> DrawItem? {
         guard let i = items.firstIndex(where: { $0.name == name }) else { return nil }
+        if recordUndo { pushUndoSnapshot() }
         return items.remove(at: i)
+    }
+
+    @discardableResult
+    public mutating func erase(group: String, recordUndo: Bool = true) -> [DrawItem] {
+        let hit = items.filter { $0.spec.group == group }
+        guard !hit.isEmpty else { return [] }
+        if recordUndo { pushUndoSnapshot() }
+        items.removeAll { $0.spec.group == group }
+        return hit
     }
 
     /// The eraser: every drawing whose bounds touch `rect` goes.
     @discardableResult
-    public mutating func erase(touching rect: CGRect) -> [DrawItem] {
+    public mutating func erase(touching rect: CGRect, recordUndo: Bool = true) -> [DrawItem] {
         let hit = items.filter { $0.place.rect.insetBy(dx: -2, dy: -2).intersects(rect) || rect.contains($0.place.anchor) }
+        guard !hit.isEmpty else { return [] }
+        if recordUndo { pushUndoSnapshot() }
         items.removeAll { i in hit.contains { $0.id == i.id } }
         return hit
+    }
+
+    @discardableResult
+    public mutating func reposition(name: String, dx: Double, dy: Double, recordUndo: Bool = true) -> [DrawItem] {
+        guard let i = items.firstIndex(where: { $0.name == name }) else { return [] }
+        if recordUndo { pushUndoSnapshot() }
+        items[i].place = items[i].place.offsetBy(dx: dx, dy: dy)
+        items[i].onElement = false
+        return [items[i]]
+    }
+
+    @discardableResult
+    public mutating func reposition(group: String, dx: Double, dy: Double, recordUndo: Bool = true) -> [DrawItem] {
+        let indices = items.indices.filter { items[$0].spec.group == group }
+        guard !indices.isEmpty else { return [] }
+        if recordUndo { pushUndoSnapshot() }
+        var moved: [DrawItem] = []
+        for i in indices {
+            items[i].place = items[i].place.offsetBy(dx: dx, dy: dy)
+            items[i].onElement = false
+            moved.append(items[i])
+        }
+        return moved
+    }
+
+    /// Peek at the board items that `undo(steps:)` would restore without mutating.
+    public func previewUndo(steps: Int = 1) -> [DrawItem]? {
+        guard steps >= 1, !undoStack.isEmpty else { return nil }
+        let idx = max(0, undoStack.count - steps)
+        return undoStack[idx]
+    }
+
+    /// Restore the board state from `steps` operations ago (clamped to stack depth).
+    @discardableResult
+    public mutating func undo(steps: Int = 1) -> [DrawItem]? {
+        guard steps >= 1, !undoStack.isEmpty else { return nil }
+        let count = min(steps, undoStack.count)
+        var restored: [DrawItem] = items
+        for _ in 0..<count { restored = undoStack.removeLast() }
+        items = restored
+        return restored
     }
 
     @discardableResult
@@ -368,10 +461,19 @@ public struct DrawBoard: Equatable, Sendable {
         return hit
     }
 
-    @discardableResult
-    public mutating func clear() -> Int {
-        let n = items.count
+    /// The caller already saved one undo snapshot for the entire batch.
+    public mutating func clearInBatch() -> Int {
+        let count = items.count
         items.removeAll()
+        return count
+    }
+
+    @discardableResult
+    public mutating func clear(recordUndo: Bool = false) -> Int {
+        let n = items.count
+        if n > 0 && recordUndo { pushUndoSnapshot() }
+        items.removeAll()
+        if !recordUndo { undoStack.removeAll() }
         return n
     }
 

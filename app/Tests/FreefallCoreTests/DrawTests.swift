@@ -106,10 +106,39 @@ import Testing
     @Test func drawLinesAreGuideSafeAndPlanNothing() throws {
         var held = HeldState()
         let m = Mapping(shotW: 128, shotH: 96, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 128, heightPt: 96, scale: 1))
-        for line in ["box 1 1 5 5", "pen 1 1 2 2", #"answer "x""#, "erase @a", #"step 1 5 5 "a""#, "clear"] {
+        for line in ["box 1 1 5 5", "pen 1 1 2 2", #"answer "x""#, "erase @a", "erase group=g1",
+                     #"step 1 5 5 "a""#, "clear", "undo", "undo 2", "reposition @a 4 -2", "reposition group=g1 5 0"] {
             let c = try #require(CommandParser.parse(line, width: 128, height: 96)?.command, "\(line)")
             #expect(c.isGuideSafe && c.isShow && !c.isMutating, "\(line)")
             #expect(try EventPlanner.plan(c, mapping: m, held: &held).isEmpty)
+        }
+    }
+
+    @Test func groupPaceUndoAndRepositionParseAndValidate() {
+        #expect(spec(#"box 10 10 50 20 "Save" @s group=sketch_1 pace=instant"#)
+            == DrawSpec(shape: .box, nums: [10, 10, 50, 20], text: "Save", id: "s", group: "sketch_1", pace: .instant))
+        #expect(spec("circle 40 40 12 group=bird pace=presentation")
+            == DrawSpec(shape: .circle, nums: [40, 40, 12], group: "bird", pace: .presentation))
+        #expect(spec("erase group=bird") == DrawSpec(shape: .erase, group: "bird"))
+        #expect(spec("undo") == DrawSpec(shape: .undo, nums: [1]))
+        #expect(spec("undo 4") == DrawSpec(shape: .undo, nums: [4]))
+        #expect(spec("reposition @s 12 -8") == DrawSpec(shape: .reposition, nums: [12, -8], id: "s"))
+        #expect(spec("reposition group=bird -20 15") == DrawSpec(shape: .reposition, nums: [-20, 15], group: "bird"))
+
+        #expect(rejected("box 1 1 5 5 group=bad!")?.contains("bad group") == true)
+        #expect(rejected("box 1 1 5 5 pace=turbo")?.contains("pace must be") == true)
+        #expect(rejected("erase 1 1 5 5 group=g")?.contains("erase needs") == true)
+        #expect(rejected("erase @a group=g")?.contains("erase needs") == true)
+        #expect(rejected("undo 0")?.contains("1-\(DrawLimits.maxUndoSteps)") == true)
+        #expect(rejected("undo 25")?.contains("1-\(DrawLimits.maxUndoSteps)") == true)
+        #expect(rejected("undo 1 2") != nil)
+        #expect(rejected("reposition @s 0 0")?.contains("non-zero") == true)
+        #expect(rejected("reposition group=bird 500 0")?.contains("larger than screenshot") == true)
+        #expect(rejected("reposition group=bad! 5 5")?.contains("bad group") == true)
+        #expect(rejected("reposition @s 10") != nil)
+
+        for prose in ["Undo the last change", "undo the change", "Reposition the window", "reposition it slightly"] {
+            #expect(CommandParser.parse(prose, width: 128, height: 96) == nil, "\(prose)")
         }
     }
 }
@@ -178,6 +207,53 @@ import Testing
         let kept = item(keep: true)
         #expect(kept.keep && kept.opacity(at: 1e6) == 1)
         #expect(item(.answer).keep)  // the answer stays until dismissed
+        // Instant drawTime=0 is invisible before start and full opacity/progress at start.
+        let instant = DrawItem(spec: DrawSpec(shape: .box, pace: .instant),
+                               place: DrawPlacement(rect: CGRect(x: 0, y: 0, width: 10, height: 10)),
+                               start: 10, drawTime: 0)
+        #expect(instant.opacity(at: 9.9) == 0 && instant.opacity(at: 10.0) == 1 && instant.progress(at: 10.0) == 1)
+    }
+
+    @Test func groupEraseRepositionNamedReplaceAndUndo() throws {
+        var b = DrawBoard()
+        let a = DrawItem(spec: DrawSpec(shape: .box, id: "a", group: "sketch"),
+                         place: DrawPlacement(rect: CGRect(x: 10, y: 20, width: 30, height: 40)), start: 0, onElement: true)
+        let c = DrawItem(spec: DrawSpec(shape: .circle, id: "c", group: "sketch"),
+                         place: DrawPlacement(rect: CGRect(x: 50, y: 60, width: 20, height: 20)), start: 0)
+        let other = DrawItem(spec: DrawSpec(shape: .box, id: "other", group: "keepme"),
+                             place: DrawPlacement(rect: CGRect(x: 200, y: 200, width: 20, height: 20)), start: 0)
+        try b.add(a)
+        try b.add(c)
+        try b.add(other)
+        // Named replace without group preserves original group.
+        let replacement = DrawItem(spec: DrawSpec(shape: .box, text: "New", id: "a"),
+                                   place: DrawPlacement(rect: CGRect(x: 15, y: 25, width: 30, height: 40)), start: 1)
+        try b.add(replacement)
+        #expect(b.item(named: "a")?.spec.group == "sketch")
+        #expect(b.item(named: "a")?.spec.text == "New")
+
+        // Reposition whole group moves both items and clears onElement.
+        let moved = b.reposition(group: "sketch", dx: 40, dy: -10)
+        #expect(moved.count == 2)
+        #expect(b.item(named: "a")?.place.rect.origin == CGPoint(x: 55, y: 15))
+        #expect(b.item(named: "a")?.onElement == false)
+        #expect(b.item(named: "c")?.place.rect.origin == CGPoint(x: 90, y: 50))
+        #expect(b.item(named: "other")?.place.rect.origin == CGPoint(x: 200, y: 200))
+
+        // Undo restores pre-reposition coordinates.
+        #expect(b.undo() != nil)
+        #expect(b.item(named: "a")?.place.rect.origin == CGPoint(x: 15, y: 25))
+
+        // Group erase removes only `sketch`, and undo restores it.
+        #expect(b.erase(group: "sketch").count == 2)
+        #expect(b.items.map(\.name) == ["other"])
+        #expect(b.undo() != nil)
+        #expect(b.items.count == 3)
+
+        // Model clear is undoable; user clear (recordUndo: false) clears undo stack.
+        #expect(b.clear(recordUndo: true) == 3 && b.items.isEmpty && b.canUndo)
+        #expect(b.undo() != nil && b.items.count == 3)
+        #expect(b.clear(recordUndo: false) == 3 && !b.canUndo && b.undo() == nil)
     }
 }
 
