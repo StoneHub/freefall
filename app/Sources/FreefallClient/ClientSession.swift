@@ -1509,7 +1509,7 @@ public final class ClientSession {
                     drawTime = Polyline.duration(place.points, speed: speed)
                     if spec.shape.isInk { start += o.model.trace(place.points, duration: drawTime) }
                 }
-                let item = DrawItem(spec: spec, place: place, start: start, drawTime: drawTime, window: win?.id,
+                let item = DrawItem(spec: spec, place: place, start: start, life: store.defaultLife, drawTime: drawTime, window: win?.id,
                                     onElement: element != nil)
                 do {
                     try store.add(item, element: element?.node)

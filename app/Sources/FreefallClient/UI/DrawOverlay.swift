@@ -8,6 +8,10 @@ public final class DrawingStore: ObservableObject {
     @Published public private(set) var now: Double = 0
     /// The drawing under the pointer (shows its close button).
     @Published public var hover: String?
+    /// True while the pointer is over the clear-all `×` button.
+    @Published public var hoverClearAll = false
+    /// Default lifetime in seconds for new drawings (`.infinity` = until cleared).
+    public var defaultLife: Double = 180
     /// The user turned drawing off: new lines are refused with draw_paused.
     @Published public private(set) var paused = false
     /// Card and answer frames as laid out (global points), for clicks.
@@ -61,6 +65,7 @@ public final class DrawingStore: ObservableObject {
         cardFrames.removeAll()
         lastMoved.removeAll()
         hover = nil
+        hoverClearAll = false
         if byUser { onEvent?(DrawEvent(kind: .cleared, ids: names, byUser: true)) }
     }
 
@@ -119,18 +124,29 @@ public final class DrawingStore: ObservableObject {
         if items.contains(where: { $0.name == nil }) { onEvent?(DrawEvent(kind: .moved, byUser: false)) }
     }
 
-    /// One frame: advance the clock, drop faded drawings.
-    func tick(_ t: Double) {
+    /// One frame: advance the clock, drop faded drawings. Skips publishing
+    /// `now` while every item on screen is static (finished drawing in and not
+    /// yet fading out) so long-lived sketches stay idle at ~0% CPU.
+    public func tick(_ t: Double) {
         settleMoves(at: t)
         guard !board.items.isEmpty else { return }
         let before = board.items.count
         board.expire(at: t)
-        if board.items.count != before {
+        let expired = board.items.count != before
+        if expired {
             let ids = Set(board.items.map(\.id))
             for k in Array(elements.keys) where !ids.contains(k) { elements[k] = nil }
             for k in Array(cardFrames.keys) where !ids.contains(k) { cardFrames[k] = nil }
+            if let h = hover, !ids.contains(h) { hover = nil }
+            if !board.items.contains(where: { !$0.isCard }) { hoverClearAll = false }
         }
-        now = t
+        let animating = board.items.contains { item in
+            let introEnd = item.start + max(DrawItem.fadeIn, item.drawTime) + 0.05
+            if t <= introEnd || now < introEnd { return true }
+            if item.until.isFinite && t >= item.until - 0.05 { return true }
+            return false
+        }
+        if expired || animating { now = t }
     }
 }
 
@@ -139,10 +155,12 @@ enum DrawHit: Equatable {
     case shape(String)
     case close(String)
     case card(String)
+    case clearAll
 
     var id: String {
         switch self {
         case .shape(let i), .close(let i), .card(let i): return i
+        case .clearAll: return ""
         }
     }
 }
@@ -153,6 +171,14 @@ enum DrawHitTest {
     /// stays click-through for the app under it.
     static func hit(_ p: CGPoint, items: [DrawItem], cards: [String: CGRect], hover: String?, time: Double,
                     bounds: (CGPoint) -> CGRect?) -> DrawHit? {
+        if let display = bounds(p) {
+            let onDisplay = items.filter { !$0.isCard && $0.opacity(at: time) > 0.05 &&
+                (display.intersects($0.place.rect.insetBy(dx: -40, dy: -40)) || display.contains($0.place.anchor)) }
+            if let clearRect = DrawMetrics.clearAllRect(for: onDisplay, in: display),
+               clearRect.insetBy(dx: -4, dy: -4).contains(p) {
+                return .clearAll
+            }
+        }
         if let h = hover, let it = items.first(where: { $0.id == h }), !it.isCard,
            DrawMetrics.closeRect(for: it).insetBy(dx: -3, dy: -3).contains(p) {
             return .close(h)
@@ -310,6 +336,8 @@ public final class DrawOverlayController {
                                                         time: t, bounds: bounds(for:))
         let hover: String? = { if case .shape(let i)? = hit { return i }; if case .close(let i)? = hit { return i }; return nil }()
         if hover != store.hover { store.hover = hover }
+        let overClear = (hit == .clearAll)
+        if overClear != store.hoverClearAll { store.hoverClearAll = overClear }
         let interactive = hit != nil
         for p in panels {
             let on = interactive && OverlayGeometry.frame(of: p.display).contains(pointer)
@@ -317,6 +345,14 @@ public final class DrawOverlayController {
         }
         // Drive mode treats these as windows on top (OwnWindows).
         var rects = Array(store.cardFrames.values)
+        for p in panels {
+            let display = OverlayGeometry.frame(of: p.display)
+            let onDisplay = items.filter { !$0.isCard && $0.opacity(at: t) > 0.05 &&
+                (display.intersects($0.place.rect.insetBy(dx: -40, dy: -40)) || display.contains($0.place.anchor)) }
+            if let clearRect = DrawMetrics.clearAllRect(for: onDisplay, in: display) {
+                rects.append(clearRect)
+            }
+        }
         if let h = store.hover, let it = items.first(where: { $0.id == h }) {
             rects.append(DrawMetrics.closeRect(for: it))
             rects += DrawHitTest.solids(it, bounds: bounds(for: it.place.anchor))
@@ -343,6 +379,9 @@ public final class DrawOverlayController {
         case .card:
             if right { menu(for: hit.id, event: e, in: panel); return true }
             return false
+        case .clearAll:
+            store.clear(byUser: true)
+            return true
         case .close(let id):
             store.dismiss(id: id)
             return true
@@ -452,8 +491,9 @@ struct DrawLayerView: View {
 
     var body: some View {
         DrawLayerContent(items: store.items.filter { touches($0) }, time: store.now, bounds: bounds, hover: store.hover,
-                         pointer: Displays.pointer,
+                         hoverClearAll: store.hoverClearAll, pointer: Displays.pointer,
                          onDismiss: { [weak store] id in store?.dismiss(id: id) },
+                         onClearAll: { [weak store] in store?.clear(byUser: true) },
                          onCardFrame: { [weak store] id, r in store?.cardFrames[id] = r })
     }
 
