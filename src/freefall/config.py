@@ -77,7 +77,8 @@ CONFIG_PATHS = [
 # A config file in the working directory can ride along with a cloned repo.
 # It may not reroute API traffic, screen frames or voice (provider, stt,
 # live_provider, grounder, decider), pick which env vars are
-# read as keys, weaken the safety check, or choose a program to run (codex_bin).
+# read as keys, weaken the safety check, or choose a program to run (codex_bin,
+# glint_mcp_bin).
 # The user config and an explicit --config path keep full trust; environment
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset(
@@ -100,6 +101,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "dexter_url",
         "dexter_allow_cleartext",
         "codex_bin",
+        # Glint (live/glint.py): the program Live runs, the app it attaches
+        # to, and the folder it may read prepared scenes from.
+        "glint_mcp_bin",
+        "glint_control_dir",
+        "glint_scenes_dir",
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
@@ -267,6 +273,19 @@ class Config:
     live_provider: str = "gemini-live:gemini-live-1"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+
+    # Glint scenes in Live mode (live/glint.py): a floating diagram, 3D model
+    # or 3D-print toolpath the Live model can show and inspect. Off unless
+    # glint_mcp_bin is the absolute path of the user's own `glint-mcp`
+    # (never installed, downloaded or started at launch by Freefall, and
+    # never set by ./freefall.toml). It never clicks or types, so it works in
+    # every mode. glint_control_dir: the private control folder of a Glint
+    # app started with --enable-control ("" = headless: scenes are checked,
+    # nothing is drawn). glint_scenes_dir: a folder of prepared scene .json
+    # files (e.g. toolpaths) the model may open by name ("" = none).
+    glint_mcp_bin: str = ""
+    glint_control_dir: str = ""
+    glint_scenes_dir: str = ""
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

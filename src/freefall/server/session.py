@@ -1445,6 +1445,7 @@ class Session:
 
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
+        from ..live import glint
 
         if self.live is not None or self.guard_tripped():
             return
@@ -1486,6 +1487,10 @@ class Session:
                 except ValueError:
                     continue
             candidates.append(alt)
+        # Optional Glint scene tools (live/glint.py): none unless glint_mcp_bin
+        # is set, and its program starts only when the model first uses one.
+        extra = glint.from_config(cfg)
+        extras = [extra] if extra is not None else []
         first_reason = ""
         for n, candidate in enumerate(candidates):
             backend = None
@@ -1501,7 +1506,7 @@ class Session:
                 decider = get_decider(cfg.decider, cfg)
                 elements = self.elements if self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                agent = LiveAgent(self, backend, resolver, decider, speak=speak, extras=extras)
                 await agent.start()
                 break
             except Exception as exc:
