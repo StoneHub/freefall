@@ -185,7 +185,7 @@ extension DrawItem {
             path.move(to: first)
             for s in Smooth.segments(p.points) { path.addCurve(to: s.end, control1: s.c1, control2: s.c2) }
             return path
-        case .erase, .step, .label, .card, .text, .answer:
+        case .erase, .step, .label, .card, .text, .answer, .undo, .reposition:
             return nil
         }
     }

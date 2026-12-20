@@ -61,21 +61,27 @@ Tools:
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
-- draw(lines): draw on the user's screen, never acting, one line per item (up to 12 lines; up to 8 with keep):
-    pen X Y DX DY [DX DY ...] [speed=normal]      marker X Y DX DY [DX DY ...]  (animated live ink: start X Y, then relative DX DY moves, up to 64 moves)
+- draw(lines, action, group, id, speed, dx, dy, steps): draw or edit marks on the user's screen overlay, never acting (up to 48 lines per call; up to 24 with keep):
+    pen X Y DX DY [DX DY ...] [speed=normal]      marker X Y DX DY [DX DY ...]  (live ink: start X Y, then relative DX DY moves, up to 64 moves)
     stroke X1 Y1 X2 Y2 ...                        line X1 Y1 X2 Y2              arrow X1 Y1 X2 Y2 ["label"]
     circle X Y R [color=yellow] [width=4]         circle @"target" 30           ellipse X Y W H
     box X Y W H ["label"]                         text X Y "label"              card X Y "text"
-    step 1 @"target" "Type here"                  label @"target" "This one"    answer "written answer"    clear
-  Options: color=orange|yellow|cyan|green|red|white|gray|#RRGGBB, width=1-24, speed=slow|normal|fast (for pen/marker), keep (stays until clear/Esc).
-  Unlike act, draw accepts raw pixel coordinates inside the screen size (call stats() if you want exact screen width/height). @"target" becomes the target's centre. For freehand pictures or sketches (e.g. a bird, smiley face, diagram), prefer smooth animated pen/stroke curves with color and width and omit text labels; for charts, combine axes lines, a curve stroke, and text labels. Drawings fade after a few seconds unless keep is set; Esc clears them.
-- stats(): read-only session info returning screen dimensions (width, height), elapsed seconds, live API spend (total USD, rate/min, audio/screen/text breakdown), and a timestamped spend series you can plot with draw().
+    step 1 @"target" "Type here"                  label @"target" "This one"    answer "written answer"
+    erase @id | erase group=name | reposition @id DX DY | reposition group=name DX DY | undo [N] | clear
+  Options: @id (names a mark; drawing again with the same @id replaces it in place), group=name (tags marks for grouped remove/reposition), color=orange|yellow|cyan|green|red|white|gray|#RRGGBB, width=1-24, speed=slow|normal|fast (pen/marker/stroke rate), pace=instant|animated|presentation, keep (stays until removed/cleared/Esc).
+  Controls: action="draw" (default; send a whole sketch in one call, optional group and speed="instant"|"animated"|"presentation"), action="remove" (by group or id), action="undo" (reverts the last sketch/edit; optional steps), action="reposition" (moves group or id by dx, dy px), action="clear" (clears all).
+  Unlike act, draw accepts raw pixel coordinates inside the screen size (call stats() for exact screen width/height); @"target" becomes the target's centre. Use draw to mark on-screen targets or sketch directly on the screen; prefer scene for standalone diagrams and chart for data/plots when available. Drawings stay on screen for 180 seconds by default unless keep is set; Esc clears them.
+- stats(): read-only session info returning screen dimensions (width, height), elapsed seconds, live API spend (total USD, rate/min, audio/screen/text breakdown), and a timestamped spend series you can plot with chart when available, otherwise draw.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
 
 ACT_LINE_LIMIT = 12
-DRAW_LINE_LIMIT = 12
+DRAW_LINE_LIMIT = 48
+DRAW_WINDOW_LIMIT = 96
+DRAW_MAX_KEPT = 24
+DRAW_SPEED_MODES = draw.PACE_MODES
+DRAW_ACTIONS = ("draw", "remove", "undo", "reposition", "clear")
 OUT_RATE = 24_000  # the agent's voice, PCM16 mono, to the client
 # Agent voice counts as still playing this long after its estimated end:
 # the client starts playing a little after the audio arrives here.
@@ -117,17 +123,48 @@ TOOLS = [
     ),
     ToolSpec(
         "draw",
-        'Draw on the user\'s screen (pen, marker, stroke, line, circle, ellipse, box, arrow, text, card, step, label, answer, clear; options: color=..., width=N, speed=slow|normal|fast, keep). Never acts. Accepts either @"description" or pixel coordinates inside the screen size.',
+        f"Draw or edit marks on the user's screen overlay (never acts). Supports whole-sketch batches (up to {DRAW_LINE_LIMIT} lines per call), "
+        "group IDs, named mark replacement (@id), remove (group or id), undo, reposition, clear, and speed modes (instant, animated, presentation). "
+        "Prefer scene for standalone diagrams and chart for data/plots when available. Drawings stay for 180s by default (keep stays until cleared/Esc).",
         {
             "type": "object",
             "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(DRAW_ACTIONS),
+                    "description": 'Operation: "draw" (default, draw/replace lines), "remove" (erase by id or group), "undo" (revert last step/batch), "reposition" (move id or group by dx, dy px), or "clear" (erase all).',
+                },
                 "lines": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": f"One draw line per item, at most {DRAW_LINE_LIMIT} per call.",
-                }
+                    "description": f'For action="draw": one draw line per item, at most {DRAW_LINE_LIMIT} per call. Reuse @id to replace a named mark in place. Accepts @"description" or raw pixel coordinates.',
+                },
+                "group": {
+                    "type": "string",
+                    "description": "Group ID (1-24 of A-Za-z0-9_-) to tag a sketch batch, or target for remove/reposition. Auto-assigned for multi-mark sketches if omitted.",
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Named mark ID (1-24 of A-Za-z0-9_-) to remove, reposition, or attach to a single drawn mark (reusing an existing id replaces it).",
+                },
+                "speed": {
+                    "type": "string",
+                    "enum": list(DRAW_SPEED_MODES),
+                    "description": 'Draw-in pace for action="draw": "instant" (appear immediately), "animated" (default smooth draw-in), or "presentation" (slower sequential step-by-step).',
+                },
+                "dx": {
+                    "type": "integer",
+                    "description": 'For action="reposition": horizontal offset in screen pixels (positive right, negative left).',
+                },
+                "dy": {
+                    "type": "integer",
+                    "description": 'For action="reposition": vertical offset in screen pixels (positive down, negative up).',
+                },
+                "steps": {
+                    "type": "integer",
+                    "description": f'For action="undo": number of undo steps (1-{draw.MAX_UNDO_STEPS}, default 1).',
+                },
             },
-            "required": ["lines"],
         },
     ),
     ToolSpec(
@@ -281,6 +318,23 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+def draw_outcome(status: str) -> tuple[bool, str | None]:
+    """Parse one `draw` result line safely without false-matching quoted text."""
+    text = (status or "").strip()
+    if not text or text == "no result":
+        return False, "no result"
+    outcome = _trailing_group(text)
+    if outcome is not None:
+        if outcome.startswith("ok"):
+            return True, None
+        if outcome.startswith((*_ACT_FAIL, "not drawn", "held")):
+            return False, outcome
+        return False, outcome
+    if text.endswith("(ok)"):
+        return True, None
+    return False, text
+
+
 def _safe_log_value(value: Any) -> Any:
     if isinstance(value, str):
         return redact(value)[:400]
@@ -348,6 +402,15 @@ class LiveAgent:
         # Bumped when an act or draw line is denied. A call queued behind the
         # denied one (waiting on act_lock) sees it change and does not run.
         self.denials = 0
+        self.draw_budget = draw.DrawBudget(
+            per_turn=DRAW_LINE_LIMIT,
+            per_window=DRAW_WINDOW_LIMIT,
+            window_s=10.0,
+            max_kept=DRAW_MAX_KEPT,
+            answers_per_turn=2,
+        )
+        self._draw_group_seq = 0
+        self._draw_kept_undo: list[tuple[set[str], int, dict[str, tuple[set[str], int]]]] = []
         self.last_act_t: float | None = None
         self.agent_text = ""
         self.user_text = ""
@@ -700,12 +763,8 @@ class LiveAgent:
         self.last_tool_t = done
         ok = bool(result.get("ok", True))
         ms = round((done - t0) * 1000)
-        self.metrics.tool_calls.append(
-            {"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok}
-        )
-        self.trace.append(
-            {"t": round(t0, 3), "ms": ms, "tool": ev.name, "args": ev.args, "result": result}
-        )
+        self.metrics.tool_calls.append({"t": t0, "done_t": done, "name": ev.name, "args": ev.args, "ok": ok})
+        self.trace.append({"t": round(t0, 3), "ms": ms, "tool": ev.name, "args": ev.args, "result": result})
         tool_fields: dict[str, Any] = {
             "name": ev.name,
             "args": _safe_log_value(ev.args),
@@ -832,44 +891,283 @@ class LiveAgent:
                         return {"ok": False, "done": done, "error": status}
         return {"ok": True, "done": done}
 
-    async def tool_draw(self, lines: list[str] | str = ()) -> dict:
-        """Draw lines only (draw.py), through the same path as act: the brain's
-        draw limits, the client's checks. @"target" becomes its centre."""
-        if isinstance(lines, str):
-            lines = [l for l in lines.splitlines() if l.strip()]
-        if not lines:
-            return {"ok": False, "error": "no lines"}
-        # Refuse an oversized batch before any target is looked up or the
-        # turn is taken: drawing only the first lines and reporting success
-        # would tell the model it drew everything.
-        if len(lines) > DRAW_LINE_LIMIT:
-            return {"ok": False, "done": [], "error": f"draw accepts at most {DRAW_LINE_LIMIT} lines. No lines ran."}
+    async def tool_draw(
+        self,
+        lines: list[str] | str | None = None,
+        *,
+        action: str | None = None,
+        group: str | None = None,
+        id: str | None = None,
+        speed: str | None = None,
+        dx: int | float | None = None,
+        dy: int | float | None = None,
+        steps: int | None = None,
+    ) -> dict:
+        """Draw or edit overlay marks (draw.py) through the same safety path as act.
+
+        Supports whole-sketch batches (up to DRAW_LINE_LIMIT lines), preflight
+        validation before sending anything, honest partial receipts, group IDs,
+        named mark replacement (@id), remove (id/group), undo, reposition, clear,
+        and instant/animated/presentation draw pace.
+        """
+
+        def fail(error: str, *, requested: int = 0, failed: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "done": [],
+                "requested": requested,
+                "applied": 0,
+                "failed": failed or [],
+                "partial": False,
+                "error": error,
+            }
+
+        act_name = "draw" if action is None else (action.strip().lower() if isinstance(action, str) else None)
+        if act_name not in DRAW_ACTIONS:
+            return fail(f"unknown draw action {action!r}; use {', '.join(DRAW_ACTIONS)}")
+
+        group_name: str | None = None
+        if group is not None:
+            if not isinstance(group, str) or not draw._ID.fullmatch(group.strip()):
+                return fail(f"bad group {group!r}: 1-24 letters, digits, - or _")
+            group_name = group.strip()
+
+        mark_id: str | None = None
+        if id is not None:
+            if not isinstance(id, str):
+                return fail(f"bad id {id!r}: 1-24 letters, digits, - or _")
+            cleaned = id.strip()
+            if cleaned.startswith("@"):
+                cleaned = cleaned[1:]
+            if not draw._ID.fullmatch(cleaned):
+                return fail(f"bad id {id!r}: 1-24 letters, digits, - or _")
+            mark_id = cleaned
+
+        speed_mode: str | None = None
+        if speed is not None:
+            if not isinstance(speed, str) or speed.strip().lower() not in DRAW_SPEED_MODES:
+                return fail(f"invalid speed {speed!r}; use {', '.join(DRAW_SPEED_MODES)}")
+            speed_mode = speed.strip().lower()
+
         frame = self.s.ring.newest()
+        fw = frame.width if frame else None
+        fh = frame.height if frame else None
         ready: list[str] = []
-        for line in lines:
-            line = line.strip()
-            while m := REF.search(line):
-                desc = m.group(1) or m.group(2)
-                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
-                if f is None:
-                    return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
-                if desc:
-                    self._ref(f)
-                line = line[: m.start()] + f"{f.x} {f.y}" + line[m.end() :]
-            p = parse_line(line, width=frame.width if frame else None, height=frame.height if frame else None)
-            if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
-                reason = p.reason if isinstance(p, Rejected) else "not a draw line"
-                return {"ok": False, "error": f"{line!r}: {reason}"}
-            ready.append(p.raw)
+        parsed_cmds: list[Command] = []
+        result_group: str | None = None
+        result_groups: list[str] = []
+
+        if act_name == "clear":
+            p = parse_line("clear", width=fw, height=fh)
+            assert isinstance(p, Command)
+            ready, parsed_cmds = [p.raw], [p]
+        elif act_name == "undo":
+            n = 1 if steps is None else steps
+            if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= draw.MAX_UNDO_STEPS:
+                return fail(f"undo steps must be an integer 1-{draw.MAX_UNDO_STEPS}")
+            line = "undo" if n == 1 else f"undo {n}"
+            p = parse_line(line, width=fw, height=fh)
+            assert isinstance(p, Command)
+            ready, parsed_cmds = [p.raw], [p]
+        elif act_name == "remove":
+            if bool(mark_id) == bool(group_name):
+                return fail("remove needs either id or group (not both)")
+            line = f"erase @{mark_id}" if mark_id else f"erase group={group_name}"
+            p = parse_line(line, width=fw, height=fh)
+            assert isinstance(p, Command)
+            ready, parsed_cmds = [p.raw], [p]
+            result_group = group_name
+        elif act_name == "reposition":
+            if bool(mark_id) == bool(group_name):
+                return fail("reposition needs either id or group (not both)")
+            if (
+                dx is None
+                or dy is None
+                or isinstance(dx, bool)
+                or isinstance(dy, bool)
+                or not isinstance(dx, (int, float))
+                or not isinstance(dy, (int, float))
+            ):
+                return fail("reposition needs numeric dx and dy")
+            import math
+
+            if not (math.isfinite(dx) and math.isfinite(dy)):
+                return fail("reposition needs finite dx and dy")
+            ix, iy = round(dx), round(dy)
+            target = f"@{mark_id}" if mark_id else f"group={group_name}"
+            line = f"reposition {target} {ix} {iy}"
+            p = parse_line(line, width=fw, height=fh)
+            if not isinstance(p, Command):
+                reason = p.reason if isinstance(p, Rejected) else "invalid reposition"
+                return fail(reason)
+            ready, parsed_cmds = [p.raw], [p]
+            result_group = group_name
+        else:
+            if isinstance(lines, str):
+                raw_lines = [l.strip() for l in lines.splitlines() if l.strip()]
+            elif isinstance(lines, (list, tuple)):
+                if any(not isinstance(item, str) for item in lines):
+                    return fail("draw lines must be strings")
+                raw_lines = [item.strip() for item in lines if item.strip()]
+            else:
+                return fail("no lines")
+            if not raw_lines:
+                return fail("no lines")
+            if len(raw_lines) > DRAW_LINE_LIMIT:
+                return fail(
+                    f"draw accepts at most {DRAW_LINE_LIMIT} lines per call. No lines ran.",
+                    requested=len(raw_lines),
+                )
+
+            parsed_entries: list[tuple[str, Command]] = []
+            for idx, orig in enumerate(raw_lines):
+                resolved = orig
+                while m := REF.search(resolved):
+                    desc = m.group(1) or m.group(2)
+                    f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                    if f is None:
+                        err = f"could not find {desc or m.group(3)!r} on screen"
+                        return fail(err, requested=len(raw_lines), failed=[{"index": idx, "line": orig, "reason": err}])
+                    if desc:
+                        self._ref(f)
+                    resolved = resolved[: m.start()] + f"{f.x} {f.y}" + resolved[m.end() :]
+                p = parse_line(resolved, width=fw, height=fh)
+                if not isinstance(p, Command) or p.verb not in draw.ALL_DRAW_VERBS:
+                    reason = p.reason if isinstance(p, Rejected) else "not a draw line"
+                    return fail(
+                        f"{resolved!r}: {reason}",
+                        requested=len(raw_lines),
+                        failed=[{"index": idx, "line": orig, "reason": reason}],
+                    )
+                parsed_entries.append((orig, p))
+
+            drawable = [p for _, p in parsed_entries if draw.base_verb(p.verb) in draw.DRAWABLE_SHAPES]
+            if mark_id is not None:
+                if len(drawable) != 1:
+                    return fail(
+                        "id applies to a single drawn mark; use group for multiple marks or @id per line",
+                        requested=len(raw_lines),
+                    )
+                if "id" not in drawable[0].args:
+                    drawable[0].args["id"] = mark_id
+
+            draw_cap = "draw" in getattr(self.s, "capabilities", ())
+            auto_group: str | None = None
+            if group_name is not None:
+                for p in drawable:
+                    p.args.setdefault("group", group_name)
+            elif draw_cap and drawable:
+                # Auto-assign a group ID for multi-mark sketches or unnamed single marks,
+                # preserving an existing mark's group on a single-line @id replacement.
+                replacing_named = len(drawable) == 1 and "id" in drawable[0].args
+                if not replacing_named and any("group" not in p.args for p in drawable):
+                    self._draw_group_seq += 1
+                    auto_group = f"g{self._draw_group_seq}"
+                    for p in drawable:
+                        p.args.setdefault("group", auto_group)
+
+            if speed_mode is not None:
+                for p in drawable:
+                    p.args.setdefault("pace", speed_mode)
+
+            seen_groups: list[str] = []
+            for _, p in parsed_entries:
+                p.raw = draw.format_line(p)
+                ready.append(p.raw)
+                parsed_cmds.append(p)
+                g = p.args.get("group")
+                if g and g not in seen_groups:
+                    seen_groups.append(g)
+            if len(seen_groups) == 1:
+                result_group = seen_groups[0]
+            elif len(seen_groups) > 1:
+                result_groups = seen_groups
+
+        if len(parsed_cmds) > 1 and any(c.verb in ("undo", "reposition") for c in parsed_cmds):
+            return fail("Send undo or reposition as its own draw call.", requested=len(ready))
         denials = self.denials
         async with self.act_lock:
             if self.denials != denials:
                 return {"ok": False, "done": [], "error": QUEUED_AFTER_DENY}
+            # A queued sketch must see the previous one's rate and kept-mark usage.
+            if why := self.draw_budget.preflight(parsed_cmds, self.s.clock.now()):
+                return fail(why, requested=len(ready))
+            kept_snap = (
+                set(self.draw_budget.kept),
+                self.draw_budget.kept_anonymous,
+                {g: (set(names), anon) for g, (names, anon) in self.draw_budget._kept_groups.items()},
+            )
             out = await self.s.live_act(ready)
             if any(act_denied(o) for o in out):
                 self.denials += 1
-        failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
-        return {"ok": not failed, "done": out}
+            if parsed_cmds[0].verb == "undo":
+                ok_undo = bool(out) and draw_outcome(out[0])[0]
+                if ok_undo and self._draw_kept_undo:
+                    n_pop = min(parsed_cmds[0].args.get("steps", 1), len(self._draw_kept_undo))
+                    restored = kept_snap
+                    for _ in range(n_pop):
+                        restored = self._draw_kept_undo.pop()
+                    self.draw_budget.kept = restored[0]
+                    self.draw_budget.kept_anonymous = restored[1]
+                    self.draw_budget._kept_groups = restored[2]
+            elif any(draw_outcome(o)[0] for o in out):
+                self._draw_kept_undo.append(kept_snap)
+                if len(self._draw_kept_undo) > 24:
+                    del self._draw_kept_undo[:-24]
+
+        requested = len(ready)
+        applied = 0
+        failed_items: list[dict[str, Any]] = []
+        if not out:
+            failed_items = [{"index": i, "line": line, "reason": "no result"} for i, line in enumerate(ready)]
+            error = "no result"
+        elif len(out) == 1 and requested > 1 and _trailing_group(out[0].strip()) is None:
+            ok_line, reason = draw_outcome(out[0])
+            if ok_line:
+                applied = 1
+                failed_items = [{"index": i, "line": ready[i], "reason": "not run"} for i in range(1, requested)]
+                error = f"{len(failed_items)} of {requested} draw lines did not run"
+            else:
+                error = reason or out[0]
+                failed_items = [{"index": 0, "line": ready[0], "reason": error}]
+        else:
+            for i, line in enumerate(ready):
+                if i < len(out):
+                    ok_line, reason = draw_outcome(out[i])
+                    if ok_line:
+                        applied += 1
+                    else:
+                        failed_items.append({"index": i, "line": line, "reason": reason or "failed"})
+                else:
+                    failed_items.append({"index": i, "line": line, "reason": "not run"})
+            if not failed_items:
+                error = ""
+            elif applied > 0:
+                error = f"{len(failed_items)} of {requested} draw lines failed ({applied} applied): {failed_items[0]['reason']}"
+            elif len(failed_items) == 1:
+                error = failed_items[0]["reason"]
+            else:
+                error = f"all {requested} draw lines failed: {failed_items[0]['reason']}"
+
+        ok = applied == requested and not failed_items
+        partial = 0 < applied < requested
+        res: dict[str, Any] = {
+            "ok": ok,
+            "done": out,
+            "requested": requested,
+            "applied": applied,
+            "failed": failed_items,
+            "partial": partial,
+        }
+        if result_group is not None:
+            res["group"] = result_group
+        elif result_groups:
+            res["groups"] = result_groups
+        if speed_mode is not None:
+            res["speed"] = speed_mode
+        if not ok:
+            res["error"] = error
+        return res
 
     async def tool_stats(self) -> dict:
         """Read-only screen dimensions and live session API spend breakdown + series."""

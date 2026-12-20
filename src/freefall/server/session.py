@@ -397,6 +397,7 @@ class Session:
         self.guide_history = []  # Guide mode: (question, what was said and shown), oldest first
         self.planning = None  # the Brain of the running task, for draw.event feedback
         self.draw_notes = []  # draw.event feedback that arrived between tasks (next task's hints)
+        self.batch_cmd_ids: set[str] = set()  # active batched draw cmd_ids awaiting client results
         self.guard_refresh = None
         self.guard_stopped = False
         # The user's local memory (recent tasks, stated preferences), sent by
@@ -452,6 +453,24 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
+
+    async def request_batch(self, keys, kind, timeout, **data):
+        """Send one command batch and wait for each command's individual result."""
+        loop = asyncio.get_running_loop()
+        futures = {key: loop.create_future() for key in keys}
+        self.pending.update(futures)
+        self.batch_cmd_ids.update(keys)
+        try:
+            await self.emit(kind, **data)
+            async with asyncio.timeout(timeout):
+                await asyncio.gather(*futures.values())
+        except TimeoutError:
+            pass
+        finally:
+            for key in keys:
+                self.pending.pop(key, None)
+                self.batch_cmd_ids.discard(key)
+        return {key: (f.result() if f.done() and not f.cancelled() else None) for key, f in futures.items()}
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -865,12 +884,16 @@ class Session:
                 for r in d["results"]:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
+                    if not isinstance(r, dict):
+                        continue
+                    cid = r.get("cmd_id")
                     current = getattr(self, "cmd_id", None)
-                    if current is not None and isinstance(r, dict) and r.get("cmd_id") == current:
-                        self.resolve(current, r)
+                    if isinstance(cid, str) and (cid == current or cid in self.batch_cmd_ids):
+                        self.resolve(cid, r)
             case "confirm.reply":
-                if d["confirm_id"] != getattr(self, "cmd_id", None):
-                    self.resolve(d["confirm_id"], d["approved"] is True)
+                cid = d["confirm_id"]
+                if isinstance(cid, str) and cid != getattr(self, "cmd_id", None) and cid not in self.batch_cmd_ids:
+                    self.resolve(cid, d["approved"] is True)
             case "computer.input.nack":
                 scope = d.get("scope")
                 note = (
@@ -946,6 +969,16 @@ class Session:
             or not all(isinstance(i, str) and draw._ID.fullmatch(i) for i in ids)
         ):
             raise ValueError("invalid draw ids")
+        live = getattr(self, "live", None)
+        if live is not None:
+            if kind in ("cleared", "paused"):
+                live.draw_budget.cleared()
+                if by == "user":
+                    live._draw_kept_undo.clear()
+            elif kind == "dismissed":
+                live.draw_budget.dismissed(ids)
+                if by == "user":
+                    live._draw_kept_undo.clear()
         if self.planning is not None:
             self.planning.draw_event(kind, ids, by)
         elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
@@ -1582,7 +1615,11 @@ class Session:
                         grounder = ProviderGrounder(cfg.grounder, cfg)
                     except Exception as gexc:
                         greason = " ".join(redact(f"{type(gexc).__name__}: {gexc}").split())[:200]
-                        print(f"Live grounder unavailable ({redact(cfg.grounder)}): {greason}", file=sys.stderr, flush=True)
+                        print(
+                            f"Live grounder unavailable ({redact(cfg.grounder)}): {greason}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         grounder = None
                 ax = self.ax_query if "ax.query" in self.capabilities else None
                 decider = get_decider(cfg.decider, cfg)
@@ -1701,7 +1738,11 @@ class Session:
                 return [self.held_message()]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                b = self.brain()
+                if self.live is not None:
+                    b.draw_budget = self.live.draw_budget
+                    b.draw_budget.new_turn()
+                return await b.raw(lines)
             finally:
                 await self.label("Listening")
 

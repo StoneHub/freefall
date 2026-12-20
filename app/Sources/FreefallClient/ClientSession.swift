@@ -197,9 +197,10 @@ public final class ClientSession {
 
     var queue: [WireCommand] = []
     var inFlight: WireCommand?
+    var inFlightBatch: [WireCommand] = []
     /// Input this session started and has not finished: a command queued or
     /// running, or a key or mouse button still held. Stop clears all of it.
-    public var inputUnfinished: Bool { inFlight != nil || !queue.isEmpty || !executor.held.isEmpty }
+    public var inputUnfinished: Bool { inFlight != nil || !inFlightBatch.isEmpty || !queue.isEmpty || !executor.held.isEmpty }
     let work = DispatchQueue(label: "freefall.exec")
     let axWork = DispatchQueue(label: "freefall.ax")
     public private(set) var live: LiveState?
@@ -230,6 +231,8 @@ public final class ClientSession {
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
 
+    private var customDrawLookup = false
+
     /// For a drawing at a point: the window under it (the drawing follows it)
     /// and the password fields of the app to check (frames only). Tests
     /// replace it so they never read the real screen.
@@ -237,6 +240,8 @@ public final class ClientSession {
         let win = window ? DrawOverlayController.window(at: p) : nil
         let owner = pid ?? win?.pid
         return (win, owner.map { SecureFields.rects(pid: $0) } ?? [])
+    } {
+        didSet { customDrawLookup = true }
     }
 
     public init(config: SessionConfig, overlay: OverlayController? = nil) {
@@ -1229,7 +1234,7 @@ public final class ClientSession {
                 if !fresh.isEmpty { ensureCaptureStarted() }
                 queue += fresh.map { var w = $0; if w.frame_seq == nil { w.frame_seq = c.frame_seq }; return w }
                 pump()
-                if inFlight == nil && queue.isEmpty { updateCaptureActivity() }
+                if inFlight == nil && inFlightBatch.isEmpty && queue.isEmpty { updateCaptureActivity() }
             }
         case EventType.safetyStarted, EventType.safetyFinished:
             if let s = try? env.payload(SafetyEvent.self) {
@@ -1403,7 +1408,7 @@ public final class ClientSession {
             return GuideMark(kind: "point", point: p, rect: area ?? CGRect(origin: p, size: .zero), label: label)
         case .draw(let d):
             guard let place = DrawGeometry.place(d, mapping: m, element: d.element != nil ? area : nil, bounds: bounds) else {
-                return d.shape == .answer || d.shape == .erase ? GuideMark(kind: d.shape.rawValue, label: d.text ?? d.id) : nil
+                return d.shape == .answer || d.shape.isControl ? GuideMark(kind: d.shape.rawValue, label: d.text ?? d.id ?? d.group) : nil
             }
             let point = d.shape == .arrow || d.shape == .line ? place.points.last : place.anchor
             return GuideMark(kind: d.shape.rawValue, point: point, rect: place.rect, label: d.text)
@@ -1444,25 +1449,174 @@ public final class ClientSession {
         }
     }
 
+    static func drawDuration(for spec: DrawSpec, place: DrawPlacement) -> Double {
+        let pace = spec.pace ?? .animated
+        switch pace {
+        case .instant:
+            return 0
+        case .presentation:
+            if spec.shape.isInk || spec.shape == .stroke {
+                let fallback = spec.shape == .marker ? 480 : (spec.shape == .stroke ? 550 : 350)
+                let speed = Double(spec.speed ?? fallback)
+                return min(Polyline.duration(place.points, speed: speed), 1.8)
+            }
+            return 0.65
+        case .animated:
+            if spec.shape.isInk || spec.shape == .stroke {
+                let speed = Double(spec.speed ?? (spec.shape == .marker ? 900 : spec.shape == .stroke ? 1400 : 700))
+                return Polyline.duration(place.points, speed: speed)
+            }
+            return 0.45
+        }
+    }
+
     /// A draw line: place it, check it (drawing paused, password fields,
     /// limits), show it, then acknowledge. A refusal is an ordinary error
-    /// (draw_secure_field, draw_limit, draw_paused); the brain only tells the
-    /// model, the run goes on.
+    /// (draw_secure_field, draw_limit, draw_paused, draw_not_found,
+    /// draw_undo_empty); the brain only tells the model, the run goes on.
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
         guard let o = overlay else {
-            done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
+            done(ExecOutcome(ok: false, error: "draw_unavailable: no overlay", via: "none"))
             return
         }
         let store = o.drawing.store
+        if store.paused {
+            done(ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none"))
+            return
+        }
         if spec.shape == .erase {
+            var removed = 0
             if let name = spec.id {
-                store.erase(name: name)
+                guard store.erase(name: name) else {
+                    done(ExecOutcome(ok: false, error: "draw_not_found: no drawing with id '\(name)'", via: "none"))
+                    return
+                }
+                removed = 1
+            } else if let group = spec.group {
+                removed = store.erase(group: group)
+                guard removed > 0 else {
+                    done(ExecOutcome(ok: false, error: "draw_not_found: no drawing in group '\(group)'", via: "none"))
+                    return
+                }
             } else if let place = DrawGeometry.place(spec, mapping: mapping) {
-                store.erase(touching: place.rect)
+                removed = store.erase(touching: place.rect)
             }
-            events.guide(GuideMark(kind: "erase", label: spec.id))
-            done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
+            events.guide(GuideMark(kind: "erase", label: spec.id ?? spec.group))
+            done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now(), observed: ["removed": "\(removed)"]))
+            return
+        }
+        if spec.shape == .undo {
+            let steps = max(1, spec.nums.first ?? 1)
+            guard let restored = store.previewUndo(steps: steps) else {
+                done(ExecOutcome(ok: false, error: "draw_undo_empty: nothing to undo", via: "none"))
+                return
+            }
+            // Undoing a move keeps the same identity but changes which fields are covered.
+            let current = Dictionary(uniqueKeysWithValues: store.items.map { ($0.id, $0.place) })
+            let reappearing = restored.filter { current[$0.id] != $0.place }
+            let target = config.targetApp
+            axWork.async { [weak self] in
+                guard let self else { return }
+                let pid = target.flatMap { Apps.find($0)?.processIdentifier }
+                var fieldCache: [pid_t: [CGRect]] = [:]
+                for it in reappearing {
+                    let center = CGPoint(x: it.place.rect.midX, y: it.place.rect.midY)
+                    let fields = self.lookupFields(at: center, pid: pid, window: true, cache: &fieldCache).fields
+                    if SecureFields.covers(it.place, shape: it.spec.shape, fields: fields) {
+                        DispatchQueue.main.async {
+                            guard self.generation == ticket else { return }
+                            done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
+                        }
+                        return
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    if store.paused {
+                        done(ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none"))
+                        return
+                    }
+                    guard store.previewUndo(steps: steps) == restored, store.undo(steps: steps) else {
+                        done(ExecOutcome(ok: false, error: "draw_undo_empty: nothing to undo", via: "none"))
+                        return
+                    }
+                    self.events.guide(GuideMark(kind: "undo"))
+                    done(ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now()))
+                }
+            }
+            return
+        }
+        if spec.shape == .reposition {
+            guard let m = mapping, spec.nums.count == 2 else {
+                done(ExecOutcome(ok: false, error: "no_frame_mapping", via: "none"))
+                return
+            }
+            let delta = m.scaleDelta(Double(spec.nums[0]), Double(spec.nums[1]))
+            let targets: [DrawItem]
+            if let name = spec.id {
+                targets = store.board.item(named: name).map { [$0] } ?? []
+                guard !targets.isEmpty else {
+                    done(ExecOutcome(ok: false, error: "draw_not_found: no drawing with id '\(name)'", via: "none"))
+                    return
+                }
+            } else if let group = spec.group {
+                targets = store.board.items(inGroup: group)
+                guard !targets.isEmpty else {
+                    done(ExecOutcome(ok: false, error: "draw_not_found: no drawing in group '\(group)'", via: "none"))
+                    return
+                }
+            } else {
+                done(ExecOutcome(ok: false, error: "bad_command: reposition needs @id or group", via: "none"))
+                return
+            }
+            let movedPlaces = targets.map { ($0.spec.shape, $0.place.offsetBy(dx: delta.0, dy: delta.1)) }
+            let target = config.targetApp
+            axWork.async { [weak self] in
+                guard let self else { return }
+                let pid = target.flatMap { Apps.find($0)?.processIdentifier }
+                var fieldCache: [pid_t: [CGRect]] = [:]
+                for (shape, moved) in movedPlaces {
+                    let center = CGPoint(x: moved.rect.midX, y: moved.rect.midY)
+                    let fields = self.lookupFields(at: center, pid: pid, window: true, cache: &fieldCache).fields
+                    if SecureFields.covers(moved, shape: shape, fields: fields) {
+                        DispatchQueue.main.async {
+                            guard self.generation == ticket else { return }
+                            done(ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none"))
+                        }
+                        return
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    if store.paused {
+                        done(ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none"))
+                        return
+                    }
+                    let current = store.items.filter { item in
+                        if let name = spec.id { return item.name == name }
+                        return item.spec.group == spec.group
+                    }
+                    guard current == targets else {
+                        done(ExecOutcome(ok: false, error: "draw_changed: target moved or disappeared", via: "none"))
+                        return
+                    }
+                    let count: Int
+                    if let name = spec.id {
+                        count = store.reposition(name: name, dx: delta.0, dy: delta.1)
+                    } else if let group = spec.group {
+                        count = store.reposition(group: group, dx: delta.0, dy: delta.1)
+                    } else {
+                        count = 0
+                    }
+                    guard count > 0 else {
+                        done(ExecOutcome(ok: false, error: "draw_not_found: target disappeared", via: "none"))
+                        return
+                    }
+                    self.events.guide(GuideMark(kind: "reposition", label: spec.id ?? spec.group))
+                    done(ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now(), observed: ["moved": "\(count)"]))
+                }
+            }
             return
         }
         let pointer = Displays.pointer
@@ -1479,10 +1633,6 @@ public final class ClientSession {
             ?? (spec.shape == .answer ? DrawPlacement(rect: CGRect(origin: pointer, size: .zero), anchor: pointer) : nil)
         guard let place = placed else {
             done(ExecOutcome(ok: false, error: "no_frame_mapping", via: "none"))
-            return
-        }
-        if store.paused {
-            done(ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none"))
             return
         }
         let target = config.targetApp
@@ -1503,11 +1653,9 @@ public final class ClientSession {
                     return
                 }
                 var start = BuddyModel.now
-                var drawTime = 0.45
-                if spec.shape.isInk || spec.shape == .stroke {
-                    let speed = Double(spec.speed ?? (spec.shape == .marker ? 900 : spec.shape == .stroke ? 1400 : 700))
-                    drawTime = Polyline.duration(place.points, speed: speed)
-                    if spec.shape.isInk { start += o.model.trace(place.points, duration: drawTime) }
+                let drawTime = Self.drawDuration(for: spec, place: place)
+                if spec.shape.isInk && (spec.pace ?? .animated) != .instant {
+                    start += o.model.trace(place.points, duration: drawTime)
                 }
                 let item = DrawItem(spec: spec, place: place, start: start, life: store.defaultLife, drawTime: drawTime, window: win?.id,
                                     onElement: element != nil)
@@ -1529,11 +1677,221 @@ public final class ClientSession {
         }
     }
 
+    private func lookupFields(at p: CGPoint, pid: pid_t?, window: Bool, cache: inout [pid_t: [CGRect]])
+        -> (window: (id: UInt32, origin: CGPoint, pid: pid_t)?, fields: [CGRect])
+    {
+        if customDrawLookup {
+            return drawLookup(p, pid, window)
+        }
+        let win = window ? DrawOverlayController.window(at: p) : nil
+        guard let owner = pid ?? win?.pid else { return (win, []) }
+        if let cached = cache[owner] { return (win, cached) }
+        let fields = SecureFields.rects(pid: owner)
+        cache[owner] = fields
+        return (win, fields)
+    }
+
+    /// Run a contiguous batch of non-element draw/clear commands in one AX
+    /// secure-field pass, one board commit (one undo step), and one grouped
+    /// SwiftUI redraw, returning honest per-command outcomes.
+    func runDrawBatch(_ entries: [(cmd: WireCommand, command: Command, mapping: Mapping?)], ticket: UUID) {
+        func done(_ pairs: [(WireCommand, ExecOutcome)]) {
+            if generation == ticket { finishBatch(pairs) }
+        }
+        guard let o = overlay else {
+            done(entries.map { ($0.cmd, ExecOutcome(ok: false, error: "draw_unavailable: no overlay", via: "none")) })
+            return
+        }
+        let store = o.drawing.store
+        if store.paused {
+            done(entries.map { ($0.cmd, ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none")) })
+            return
+        }
+        let pointer = Displays.pointer
+        let displays = Displays.all()
+        struct Prepared {
+            let cmd: WireCommand
+            let command: Command
+            let place: DrawPlacement?
+            let free: Bool
+        }
+        let prepared: [Prepared] = entries.map { e in
+            guard case .draw(let spec) = e.command, !spec.shape.isControl else {
+                return Prepared(cmd: e.cmd, command: e.command, place: nil, free: true)
+            }
+            var guess = pointer
+            if let m = e.mapping, spec.nums.count >= 2 {
+                let g = m.toGlobal(Double(spec.nums[0]), Double(spec.nums[1]))
+                guess = CGPoint(x: g.x, y: g.y)
+            }
+            let bounds = OverlayGeometry.display(for: guess, in: displays).map(OverlayGeometry.frame(of:))
+            let place = DrawGeometry.place(spec, mapping: e.mapping, element: nil, bounds: bounds)
+                ?? (spec.shape == .answer ? DrawPlacement(rect: CGRect(origin: pointer, size: .zero), anchor: pointer) : nil)
+            let free = spec.shape == .answer && spec.nums.isEmpty
+            return Prepared(cmd: e.cmd, command: e.command, place: place, free: free)
+        }
+        let target = config.targetApp
+        axWork.async { [weak self] in
+            guard let self else { return }
+            let pid = target.flatMap { Apps.find($0)?.processIdentifier }
+            var fieldCache: [pid_t: [CGRect]] = [:]
+            var lookups: [(window: (id: UInt32, origin: CGPoint, pid: pid_t)?, covers: Bool)] = []
+            lookups.reserveCapacity(prepared.count)
+            for p in prepared {
+                if case .draw(let spec) = p.command, !spec.shape.isControl, let place = p.place, !p.free {
+                    let center = CGPoint(x: place.rect.midX, y: place.rect.midY)
+                    let found = self.lookupFields(at: center, pid: pid, window: true, cache: &fieldCache)
+                    let covers = SecureFields.covers(place, shape: spec.shape, fields: found.fields)
+                    lookups.append((found.window, covers))
+                } else {
+                    lookups.append((nil, false))
+                }
+            }
+            DispatchQueue.main.async {
+                guard self.generation == ticket else { return }
+                if store.paused {
+                    done(entries.map { ($0.cmd, ExecOutcome(ok: false, error: "draw_paused: the user turned drawing off", via: "none")) })
+                    return
+                }
+                let baseTime = BuddyModel.now
+                // Pre-calculate presentation stagger scale so even large sketches
+                // animate visibly stroke-by-stroke without stalling for minutes.
+                let presDurations: [Double] = prepared.compactMap { p in
+                    guard case .draw(let spec) = p.command, !spec.shape.isControl, spec.pace == .presentation, let place = p.place else { return nil }
+                    return Self.drawDuration(for: spec, place: place)
+                }
+                let rawPresTotal = presDurations.reduce(0, +) + Double(max(0, presDurations.count - 1)) * 0.08
+                let presScale = rawPresTotal > 8.0 ? 8.0 / rawPresTotal : 1.0
+                var staggerCursor = baseTime
+
+                var results: [(WireCommand, ExecOutcome)] = []
+                results.reserveCapacity(prepared.count)
+                var guides: [GuideMark] = []
+                var anchors: [(UInt32, CGPoint)] = []
+                var clearedInk = false
+
+                store.commitBatch({ board in
+                    board.pushUndoSnapshot()
+                    var mutated = false
+                    var removedIDs: [String] = []
+                    for (idx, p) in prepared.enumerated() {
+                        switch p.command {
+                        case .clearInk:
+                            if board.clearInBatch() > 0 { mutated = true }
+                            clearedInk = true
+                            guides.append(GuideMark(kind: "clear"))
+                            results.append((p.cmd, ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now())))
+                        case .draw(let spec) where spec.shape == .erase:
+                            var removed = 0
+                            if let name = spec.id {
+                                if let gone = board.erase(name: name, recordUndo: false) {
+                                    removed = 1; mutated = true; removedIDs.append(gone.id)
+                                } else {
+                                    results.append((p.cmd, ExecOutcome(ok: false, error: "draw_not_found: no drawing with id '\(name)'", via: "none")))
+                                    continue
+                                }
+                            } else if let group = spec.group {
+                                let gone = board.erase(group: group, recordUndo: false)
+                                if !gone.isEmpty {
+                                    removed = gone.count; mutated = true; removedIDs.append(contentsOf: gone.map(\.id))
+                                } else {
+                                    results.append((p.cmd, ExecOutcome(ok: false, error: "draw_not_found: no drawing in group '\(group)'", via: "none")))
+                                    continue
+                                }
+                            } else if let place = DrawGeometry.place(spec, mapping: entries[idx].mapping) {
+                                let gone = board.erase(touching: place.rect, recordUndo: false)
+                                removed = gone.count
+                                if !gone.isEmpty { mutated = true; removedIDs.append(contentsOf: gone.map(\.id)) }
+                            }
+                            guides.append(GuideMark(kind: "erase", label: spec.id ?? spec.group))
+                            results.append((p.cmd, ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now(), observed: ["removed": "\(removed)"])))
+                        case .draw(let spec):
+                            guard let place = p.place else {
+                                results.append((p.cmd, ExecOutcome(ok: false, error: "no_frame_mapping", via: "none")))
+                                continue
+                            }
+                            let lookup = lookups[idx]
+                            if lookup.covers {
+                                results.append((p.cmd, ExecOutcome(ok: false, error: "draw_secure_field: never drawn over a password field", via: "none")))
+                                continue
+                            }
+                            let pace = spec.pace ?? .animated
+                            var drawTime = Self.drawDuration(for: spec, place: place)
+                            var start = baseTime
+                            if pace == .presentation {
+                                drawTime *= presScale
+                                start = staggerCursor
+                                staggerCursor += drawTime + 0.08 * presScale
+                            }
+                            let item = DrawItem(spec: spec, place: place, start: start, life: store.defaultLife, drawTime: drawTime,
+                                                window: lookup.window?.id, onElement: false)
+                            do {
+                                let evicted = try board.add(item, recordUndo: false)
+                                removedIDs.append(contentsOf: evicted)
+                                mutated = true
+                                if let w = lookup.window { anchors.append((w.id, w.origin)) }
+                                guides.append(GuideMark(kind: spec.shape.rawValue,
+                                                        point: spec.shape == .arrow || spec.shape == .line ? place.points.last : place.anchor,
+                                                        rect: place.rect, label: spec.text))
+                                results.append((p.cmd, ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now(), cursor: place.anchor)))
+                            } catch DrawError.limit(let why) {
+                                results.append((p.cmd, ExecOutcome(ok: false, error: why, via: "none")))
+                            } catch {
+                                results.append((p.cmd, ExecOutcome(ok: false, error: "draw_limit", via: "none")))
+                            }
+                        default:
+                            results.append((p.cmd, ExecOutcome(ok: false, error: "bad_command", via: "none")))
+                        }
+                    }
+                    if !mutated { board.popUnusedUndoSnapshot() }
+                    return removedIDs
+                }, now: baseTime)
+
+                if clearedInk { o.model.clearInk() }
+                for (wid, origin) in anchors { o.drawing.anchor(window: wid, origin: origin) }
+                for g in guides { self.events.guide(g) }
+                done(results)
+            }
+        }
+    }
+
     // MARK: - Commands
 
-    /// Run queued commands one at a time; acknowledge each.
+    /// True when `command` can join a grouped draw batch (non-element overlay
+    /// shapes, erase, or clear; undo and reposition run standalone so they
+    /// observe the latest board state and secure fields).
+    private static func isBatchableDraw(_ command: Command) -> Bool {
+        switch command {
+        case .clearInk:
+            return true
+        case .draw(let d):
+            return d.element == nil && d.shape != .undo && d.shape != .reposition
+        default:
+            return false
+        }
+    }
+
+    /// Run queued commands one at a time (or a contiguous draw batch together); acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty else { return }
+        guard inFlight == nil && inFlightBatch.isEmpty, !queue.isEmpty else { return }
+        if !insertPending, queue.count >= 2 {
+            var batch: [(cmd: WireCommand, command: Command, mapping: Mapping?)] = []
+            for w in queue {
+                guard let backend = backend(for: w) else { break }
+                let mapping = w.frame_seq.flatMap { frames[$0] } ?? latest
+                guard let parsed = CommandParser.parse(w.line, width: mapping?.shotW, height: mapping?.shotH),
+                      let command = parsed.command, Self.isBatchableDraw(command),
+                      backend.execute(command, mapping: mapping).ok else { break }
+                batch.append((w, command, mapping))
+            }
+            if batch.count >= 2 {
+                queue.removeFirst(batch.count)
+                inFlightBatch = batch.map(\.cmd)
+                busy = true
+                runDrawBatch(batch, ticket: generation)
+                return
+            }
+        }
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
@@ -1674,6 +2032,26 @@ public final class ClientSession {
         }
     }
 
+    func finishBatch(_ pairs: [(WireCommand, ExecOutcome)]) {
+        guard inFlightBatch.map(\.cmd_id) == pairs.map(\.0.cmd_id) else { return }  // NACKed meanwhile
+        inFlightBatch.removeAll()
+        busy = !queue.isEmpty
+        lastRanCmd = pairs.last?.0.cmd_id
+        send(EventType.commandResults, CommandResults(results: pairs.map { commandResult($0.0, $0.1) }))
+        for (cmd, out) in pairs {
+            if let note = out.localNote {
+                events.log("cmd \(cmd.cmd_id): \(note)")
+                if let o = overlay { o.model.showError(o.visibleToCapture ? "Blocked by another app" : note) }
+            }
+            events.commandDone(cmd, out)
+        }
+        if !queue.isEmpty {
+            DispatchQueue.main.async { [weak self] in self?.pump() }
+        } else {
+            updateCaptureActivity()
+        }
+    }
+
     // MARK: - Stop paths
 
     func userInput(_ d: InputArbiter.Decision, input: ObservedInput? = nil) {
@@ -1710,8 +2088,9 @@ public final class ClientSession {
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
-        let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
+        let ids = ([inFlight].compactMap { $0 } + inFlightBatch + queue).map(\.cmd_id)
         queue.removeAll()
+        inFlightBatch.removeAll()
         insertPending = false
         awaitingTaskStart = false
         awaitingSpeechResult = false
