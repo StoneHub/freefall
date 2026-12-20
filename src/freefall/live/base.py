@@ -96,6 +96,20 @@ class LiveBackend(Protocol):
     async def close(self) -> None: ...
 
 
+class LiveExtra(Protocol):
+    """More tools for a Live session, beside the built-in ones (act, find,
+    check, say, draw, task): `prompt` is added to the system prompt and
+    `tools` to the declared tools; the agent hands calls to those names to
+    `call` and closes the extra when the session ends. A built-in name always
+    wins. An extra never gets the acting turn: it cannot click or type."""
+
+    prompt: str
+    tools: Sequence[ToolSpec]
+
+    async def call(self, name: str, args: dict[str, Any]) -> dict[str, Any]: ...
+    async def close(self) -> None: ...
+
+
 def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:
     """Linear resample of mono PCM16LE. Cheap and good enough for speech."""
     if src == dst or not pcm:

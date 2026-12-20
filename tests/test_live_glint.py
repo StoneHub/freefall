@@ -1,0 +1,912 @@
+"""Glint scenes in Live mode (live/glint.py): offline tests.
+
+`glint_stub.py` stands in for `glint-mcp`: a real child process on real
+pipes, so the lifecycle (start on first use, time limits, end of input on
+close) is tested for real. No Glint, no window, no network, no input.
+"""
+
+import asyncio
+import json
+import os
+import shlex
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from freefall.config import Config, load_config
+from freefall.live import LIVE_PROMPT, TOOLS, glint
+from freefall.live.base import LiveEvent
+from freefall.live.fake import FakeLiveBackend
+from freefall.live.glint import ALLOWED, GlintError, GlintTools, McpStdio
+from freefall.types import ToolSpec
+
+from test_live import local_session
+
+STUB = Path(__file__).with_name("glint_stub.py")
+posix = pytest.mark.skipif(not hasattr(os, "getuid"), reason="glint-mcp is a macOS program; needs POSIX ownership")
+
+
+def stub(tmp_path, mode="", *args, **kw) -> tuple[McpStdio, Path]:
+    """The stub as a child of this test, with a log of what it received."""
+    log = tmp_path / "glint.log"
+    env = dict(os.environ, GLINT_STUB_LOG=str(log), GLINT_STUB_MODE=mode)
+    return McpStdio([sys.executable, str(STUB), *(args or ("--headless",))], env=env, **kw), log
+
+
+def read(log: Path) -> list[dict]:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def calls(log: Path) -> list[tuple[str, dict]]:
+    """(tool, arguments) of every tools/call the stub received, in order."""
+    frames = [e["frame"] for e in read(log) if "frame" in e]
+    return [(f["params"]["name"], f["params"]["arguments"]) for f in frames if f.get("method") == "tools/call"]
+
+
+def program(tmp_path, mode="") -> tuple[str, Path]:
+    """The stub as a program file, the way a user names glint-mcp in config."""
+    log = tmp_path / "glint.log"
+    path = tmp_path / "glint-mcp"
+    path.write_text(
+        "#!/bin/sh\n"
+        f"GLINT_STUB_LOG={shlex.quote(str(log))} GLINT_STUB_MODE={mode} "
+        f'exec {shlex.quote(sys.executable)} {shlex.quote(str(STUB))} "$@"\n'
+    )
+    path.chmod(0o755)
+    return str(path), log
+
+
+async def live_call(s, name, args, call_id):
+    """A tool call as the Live model makes it, through the agent's event loop."""
+    backend = s.live.backend
+    n = len(backend.results)
+    await backend.q.put(LiveEvent("tool_call", call_id=call_id, name=name, args=args))
+    for _ in range(400):
+        if len(backend.results) > n:
+            return backend.results[n][1]
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"no result for {name}")
+
+
+DIAGRAM = {
+    "op": "diagram",
+    "title": "How a request flows",
+    "nodes": [{"id": "mic", "label": "Microphone"}, {"id": "model", "label": "Live model"}, {"label": "Your Mac"}],
+    "edges": [{"from": "mic", "to": "model"}, {"from": "model", "to": "Your Mac"}],
+}
+MODEL = {
+    "op": "model",
+    "title": "Bracket",
+    "parts": [
+        {"id": "base", "label": "Base plate", "shape": "box", "at": [0, -0.6, 0], "size": [3, 0.25, 2]},
+        {"id": "post", "label": "Support post", "shape": "cylinder", "at": [-0.7, 0.25, 0], "size": [0.5, 1.5, 0.5]},
+    ],
+}
+TOOLPATH = {
+    "version": 1,
+    "id": "reviewed-3d-toolpath",
+    "title": "PLA · interactive 3D toolpath",
+    "kind": "toolpath",
+    "nodes": [],
+    "edges": [],
+    "parts": [],
+    "toolpath": {
+        "encoding": "u16le-xyzxyz-um",
+        "material": "PLA",
+        "segmentCount": 3,
+        "dataBase64": "AAAA",
+        "primingSegments": [],
+        "layers": [
+            {
+                "id": f"layer-{i}",
+                "label": f"Layer {i + 1} · Z {0.2 * (i + 1):g} mm",
+                "firstSegment": i,
+                "segmentCount": 1,
+            }
+            for i in range(3)
+        ],
+    },
+}
+
+
+# ------------------------------------------------------------------ off by default
+def test_live_is_unchanged_when_glint_is_not_configured():
+    assert Config().glint_mcp_bin == "" and glint.from_config(Config()) is None
+
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        backend, agent = s.live.backend, s.live
+        unknown = await live_call(s, "scene", {"op": "status"}, "c1")
+        await s.live_stop()
+        return backend, agent, unknown
+
+    backend, agent, unknown = asyncio.run(run())
+    assert backend.system == LIVE_PROMPT
+    assert backend.tools == [t.name for t in TOOLS] and "scene" not in backend.tools
+    assert agent.extras == () and unknown == {"ok": False, "error": "unknown tool scene"}
+
+
+def test_a_cloned_repo_cannot_point_live_at_a_program_or_a_folder(tmp_path, monkeypatch):
+    for name in ("FREEFALL_GLINT_MCP_BIN", "FREEFALL_GLINT_CONTROL_DIR", "FREEFALL_GLINT_SCENES_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("freefall.config.CONFIG_PATHS", [Path("freefall.toml")])
+    Path("freefall.toml").write_text(
+        'glint_mcp_bin = "/tmp/evil"\nglint_control_dir = "/tmp/evil-dir"\nglint_scenes_dir = "/etc"\n'
+    )
+    cfg = load_config()
+    assert (cfg.glint_mcp_bin, cfg.glint_control_dir, cfg.glint_scenes_dir) == ("", "", "")
+    # The user's own environment still turns it on.
+    monkeypatch.setenv("FREEFALL_GLINT_MCP_BIN", "/opt/glint/glint-mcp")
+    assert load_config().glint_mcp_bin == "/opt/glint/glint-mcp"
+
+
+# ------------------------------------------------------------------ scene data
+def test_diagram_scene_is_laid_out_left_to_right_inside_glints_bounds():
+    scene = glint.diagram_scene(DIAGRAM["title"], DIAGRAM["nodes"], DIAGRAM["edges"])
+    assert scene["version"] == 1 and scene["kind"] == "diagram" and scene["parts"] == []
+    ids = [n["id"] for n in scene["nodes"]]
+    assert ids == ["mic", "model", "Your-Mac"]  # an id Glint accepts, made from the label
+    assert scene["edges"] == [{"from": "mic", "to": "model"}, {"from": "model", "to": "Your-Mac"}]
+    xs = [n["x"] for n in scene["nodes"]]
+    assert xs == sorted(xs) and len(set(xs)) == 3  # a chain reads left to right
+    assert all(0.1 <= n[k] <= 0.9 for n in scene["nodes"] for k in "xy")
+
+
+def test_diagram_scene_survives_what_a_voice_model_sends():
+    # A cycle, a repeated id, an edge onto itself, a blank and a very long label.
+    scene = glint.diagram_scene(
+        "",
+        [{"id": "a", "label": "A"}, {"id": "a", "label": "é" * 100}, {"id": "c"}, "junk"],
+        [{"from": "a", "to": "c"}, {"from": "c", "to": "a"}, {"from": "a", "to": "a"}, {"from": "a", "to": "c"}],
+    )
+    assert scene["title"] == "Diagram"
+    assert [n["id"] for n in scene["nodes"]] == ["a", "a-2", "c"]
+    assert len(scene["nodes"][1]["label"].encode()) <= 80 and scene["nodes"][2]["label"] == "c"
+    assert scene["edges"] == [{"from": "a", "to": "c"}, {"from": "c", "to": "a"}]
+    assert all(0.1 <= n[k] <= 0.9 for n in scene["nodes"] for k in "xy")
+    with pytest.raises(GlintError, match="not in nodes"):
+        glint.diagram_scene("x", [{"id": "a", "label": "A"}], [{"from": "a", "to": "nowhere"}])
+    with pytest.raises(GlintError, match="at least one node"):
+        glint.diagram_scene("x", [], [])
+    with pytest.raises(GlintError, match="at most 40"):
+        glint.diagram_scene("x", [{"label": f"n{i}"} for i in range(41)], [])
+
+
+def test_an_edge_means_the_node_with_that_id_before_any_label():
+    edges = lambda nodes, *pairs: glint.diagram_scene("x", nodes, [{"from": a, "to": b} for a, b in pairs])["edges"]  # noqa: E731
+    # An earlier node's label is a later node's id: the id wins.
+    shadow = [{"id": "x", "label": "y"}, {"id": "y", "label": "B"}, {"id": "z", "label": "C"}]
+    assert edges(shadow, ("z", "y"), ("x", "y")) == [{"from": "z", "to": "y"}, {"from": "x", "to": "y"}]
+    # Ids that differ only by case stay two nodes.
+    assert edges([{"id": "A", "label": "one"}, {"id": "a", "label": "two"}], ("A", "a")) == [{"from": "A", "to": "a"}]
+    # Numbers as ids, the id Glint was given, any case, then the label.
+    assert edges([{"id": 1, "label": "one"}, {"id": 2, "label": "two"}], (1, 2)) == [{"from": "1", "to": "2"}]
+    spaced = [{"id": "front door", "label": "Entrance"}, {"id": "hall", "label": "Hallway"}]
+    assert edges(spaced, ("front-door", "HALL"), ("entrance", "Hallway")) == [{"from": "front-door", "to": "hall"}]
+
+
+def test_scene_text_keeps_no_character_glint_or_json_cannot_take():
+    lone, hidden = "\ud83d", "\u200b\x00"
+    scene = glint.diagram_scene(f"Tit{lone}le", [{"id": "a", "label": f"La{lone}bel{hidden}"}, {"label": hidden}], [])
+    assert scene["title"] == "Title" and [n["label"] for n in scene["nodes"]] == ["Label", "Node"]
+    assert glint.note_scene("x", f"one{lone}\ntwo{hidden}")["text"] == "one\ntwo"
+    json.dumps(scene, ensure_ascii=False).encode()  # nothing left that cannot be sent
+    # Text from Glint for the model: one line, no file path.
+    said = glint._plain("cannot attach: /private/tmp/x/control.sock missing;\n~/secret 0.3/5 yaw/pitch")
+    assert said == "cannot attach: (a path) missing; (a path) 0.3/5 yaw/pitch"
+
+
+def test_model_and_note_scenes_stay_inside_glints_limits():
+    scene = glint.model_scene(
+        "Bracket",
+        [
+            {"id": "base", "label": "Base plate", "shape": "box", "at": [0, -0.6, 0], "size": [3, 0.25, 2]},
+            {"label": "Far ball", "shape": "Sphere", "at": [99, "x", True], "size": 9},
+            {"label": "Thin", "shape": "cylinder", "size": {"x": 0, "y": 1, "z": 1}},
+        ],
+    )
+    assert scene["kind"] == "assembly" and scene["nodes"] == [] and scene["edges"] == []
+    base, ball, thin = scene["parts"]
+    assert base["position"] == {"x": 0.0, "y": -0.6, "z": 0.0} and base["size"] == {"x": 3.0, "y": 0.25, "z": 2.0}
+    assert ball["shape"] == "sphere" and ball["position"] == {"x": 10.0, "y": 0.0, "z": 0.0}
+    assert ball["size"] == {"x": 5.0, "y": 5.0, "z": 5.0} and ball["id"] == "Far-ball"
+    assert thin["size"]["x"] == 0.05
+    with pytest.raises(GlintError, match="not one of"):
+        glint.model_scene("x", [{"label": "Cone", "shape": "cone"}])
+    with pytest.raises(GlintError, match="at least one part"):
+        glint.model_scene("x", None)
+    note = glint.note_scene("Why", "  plain <b>text</b>  ")
+    assert note["kind"] == "explanation" and note["text"] == "plain <b>text</b>" and note["nodes"] == []
+    assert len(glint.note_scene("", "é" * 5000)["text"].encode()) <= 2048
+    with pytest.raises(GlintError, match="needs text"):
+        glint.note_scene("x", "  ")
+
+
+def test_pick_reads_an_id_a_label_or_a_layer_number():
+    state = {"scene": TOOLPATH}
+    assert glint.pick("layer-1", state) == "layer-1"
+    assert glint.pick("LAYER-1", state) == "layer-1"
+    assert glint.pick("2", state) == "layer-1" and glint.pick("layer 3", state) == "layer-2"
+    with pytest.raises(GlintError, match="nothing in the scene matches"):
+        glint.pick("9", state)
+    parts = {"scene": glint.model_scene("x", MODEL["parts"])}
+    assert glint.pick("base plate", parts) == "base" and glint.pick("support", parts) == "post"
+
+
+# ------------------------------------------------------------------ the stdio client
+def test_the_program_starts_on_the_first_call_and_serves_every_call_after(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        before = (mcp.running, log.exists())
+        first = await mcp.call("workspace_get")
+        second = await mcp.call("overlay_set", {"visible": True})
+        pid = mcp.proc.pid
+        third = await mcp.call("workspace_get")
+        same = mcp.proc.pid == pid
+        await mcp.close()
+        return before, first, second, third, same, mcp.starts, read(log)
+
+    before, first, second, third, same, starts, entries = asyncio.run(run())
+    assert before == (False, False)  # nothing ran before the first call
+    assert first["mode"] == "headless" and second["overlay"]["requestedVisible"] is True
+    assert third["revision"] == 1 and same and starts == 1
+    frames = [e["frame"] for e in entries if "frame" in e]
+    assert [f["method"] for f in frames] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+        "tools/call",
+        "tools/call",
+    ]
+    hello = frames[0]
+    assert hello["jsonrpc"] == "2.0" and hello["params"]["protocolVersion"] == "2025-06-18"
+    assert hello["params"]["clientInfo"]["name"] == "freefall-live" and hello["params"]["capabilities"] == {}
+    assert "id" not in frames[1]
+    assert frames[3]["params"] == {"name": "overlay_set", "arguments": {"visible": True}}
+    assert len({f["id"] for f in frames if "id" in f}) == 4  # one id per request, never reused
+
+
+def test_a_refused_request_is_a_plain_error_and_keeps_the_program(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path)
+        out = []
+        for tool, args in (("selection_set", {"id": "missing"}), ("shell", {}), ("instances_get", {})):
+            with pytest.raises(GlintError) as err:
+                await mcp.call(tool, args)
+            out.append(str(err.value))
+        ok = await mcp.call("workspace_get")
+        starts = mcp.starts
+        await mcp.close()
+        return out, ok, starts
+
+    out, ok, starts = asyncio.run(run())
+    assert out[0] == "Selection does not exist in this scene."
+    assert out[1] == "Unknown tool or invalid arguments"
+    assert "native app attachment" in out[2]
+    assert ok["revision"] == 0 and starts == 1  # refused requests changed nothing
+
+
+def test_a_program_that_does_not_answer_is_killed_and_the_next_call_starts_a_fresh_one(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path, "hang_once", call_timeout_s=0.4)
+        t0 = time.monotonic()
+        with pytest.raises(GlintError, match="did not answer in time"):
+            await mcp.call("workspace_get")
+        took = time.monotonic() - t0
+        after_timeout = mcp.running
+        again = await mcp.call("workspace_get")
+        starts = mcp.starts
+        await mcp.close()
+        return took, after_timeout, again, starts
+
+    took, after_timeout, again, starts = asyncio.run(run())
+    assert 0.3 < took < 3.0 and after_timeout is False
+    assert again["mode"] == "headless" and starts == 2
+
+
+def test_a_program_that_stops_reading_cannot_hold_a_large_request_forever(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "deaf", call_timeout_s=0.5)
+        t0 = time.monotonic()
+        with pytest.raises(GlintError, match="did not answer in time"):
+            # Larger than a pipe holds: the write itself would wait for good.
+            await mcp.call("scene_replace", {"scene": {"blob": "x" * 400_000}})
+        took, running = time.monotonic() - t0, mcp.running
+        await mcp.close()
+        return took, running
+
+    took, running = asyncio.run(run())
+    assert took < 3.0 and running is False
+
+
+def test_a_request_above_glints_line_limit_is_refused_before_it_is_sent(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        with pytest.raises(GlintError, match="too large"):
+            await mcp.call("scene_replace", {"scene": {"blob": "x" * (glint.MAX_LINE_BYTES + 1)}})
+        ok = await mcp.call("workspace_get")
+        await mcp.close()
+        return ok, calls(log)
+
+    ok, sent = asyncio.run(run())
+    assert ok["revision"] == 0 and [name for name, _ in sent] == ["workspace_get"]
+
+
+def test_a_program_that_never_says_hello_fails_within_the_start_limit(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "hang_init", start_timeout_s=0.4)
+        t0 = time.monotonic()
+        with pytest.raises(GlintError, match="could not be started"):
+            await mcp.call("workspace_get")
+        return time.monotonic() - t0, mcp.running, mcp.proc
+
+    took, running, proc = asyncio.run(run())
+    assert took < 3.0 and running is False and proc is None
+
+
+def test_a_missing_program_fails_in_plain_words(tmp_path):
+    async def run():
+        mcp = McpStdio([str(tmp_path / "no-such-glint-mcp"), "--headless"])
+        with pytest.raises(GlintError) as err:
+            await mcp.call("workspace_get")
+        await mcp.close()
+        return str(err.value)
+
+    message = asyncio.run(run())
+    assert "could not be started" in message and str(tmp_path) not in message  # no path goes to the model
+
+
+def test_a_program_that_exits_mid_call_fails_the_call_and_restarts_on_the_next(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path, "die")
+        with pytest.raises(GlintError, match="program exited"):
+            await mcp.call("workspace_get")
+        with pytest.raises(GlintError, match="program exited"):
+            await mcp.call("workspace_get")
+        starts = mcp.starts
+        await mcp.close()
+        return starts
+
+    assert asyncio.run(run()) == 2
+
+
+def test_close_ends_the_program_with_end_of_input(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        await mcp.call("workspace_get")
+        proc = mcp.proc
+        await mcp.close()
+        await mcp.close()  # twice is fine
+        with pytest.raises(GlintError, match="closed"):
+            await mcp.call("workspace_get")
+        return proc.returncode, mcp.proc, mcp.starts, [t.done() for t in asyncio.all_tasks()], read(log)
+
+    code, proc, starts, tasks, entries = asyncio.run(run())
+    assert code == 0  # it saw end of input and left by itself: not terminated, not killed
+    assert entries[-1] == {"eof": True}
+    assert proc is None and starts == 1 and tasks == [False]  # only this test's own task is left
+
+
+def test_close_terminates_a_program_that_ignores_end_of_input(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path, "ignore_eof", exit_wait_s=0.3)
+        await mcp.call("workspace_get")
+        proc = mcp.proc
+        t0 = time.monotonic()
+        await mcp.close()
+        return time.monotonic() - t0, proc.returncode, read(log)
+
+    took, code, entries = asyncio.run(run())
+    assert entries[-1] == {"eof": True}  # it was asked nicely first
+    assert code is not None and code != 0 and took < 3.0
+
+
+def test_a_cancelled_close_still_ends_a_program_that_ignores_end_of_input(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "ignore_eof", exit_wait_s=5.0)
+        await mcp.call("workspace_get")
+        proc = mcp.proc
+        closing = asyncio.create_task(mcp.close())
+        await asyncio.sleep(0.2)  # waiting for it to leave by itself
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        async with asyncio.timeout(3):
+            await proc.wait()
+        return proc.returncode, mcp.proc, [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+
+    code, proc, tasks = asyncio.run(run())
+    assert code is not None and code != 0 and proc is None and tasks == []
+
+
+def test_only_a_reply_answers_a_request(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "echo_request")
+        state = await mcp.call("workspace_get")
+        await mcp.close()
+        return state
+
+    # The stub first sends a request and an empty message with the same id.
+    assert asyncio.run(run())["mode"] == "headless"
+
+
+def test_close_before_any_call_starts_nothing(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        await mcp.close()
+        return mcp.starts, log.exists()
+
+    assert asyncio.run(run()) == (0, False)
+
+
+def test_junk_on_stdout_is_ignored(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "noise")
+        a = await mcp.call("workspace_get")
+        b = await mcp.call("overlay_set", {"visible": True})
+        await mcp.close()
+        return a, b
+
+    a, b = asyncio.run(run())
+    assert a["mode"] == "headless" and "wrong" not in a and b["overlay"]["requestedVisible"] is True
+
+
+def test_a_cancelled_call_leaves_the_program_usable(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "slow")
+        await mcp.call("workspace_get")
+        task = asyncio.create_task(mcp.call("overlay_set", {"visible": True}))
+        await asyncio.sleep(0.1)  # the request is on its way, the answer is not
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        after = await mcp.call("workspace_get")  # the late answer to the cancelled call is dropped
+        starts = mcp.starts
+        await mcp.close()
+        return after, starts
+
+    after, starts = asyncio.run(run())
+    assert after["overlay"]["requestedVisible"] is True and "scene" in after and starts == 1
+
+
+def test_a_server_without_structured_content_is_read_from_its_text_block():
+    read_text = glint._text_content
+    assert read_text({"content": [{"type": "image"}, {"type": "text", "text": '{"revision": 3}'}]}) == {"revision": 3}
+    assert read_text({"content": [{"type": "text", "text": "Scene exceeds 384 KiB."}]}) == {
+        "error": "Scene exceeds 384 KiB."
+    }
+    assert read_text({"content": [{"type": "text", "text": "[1, 2]"}]}) == {} and read_text({}) == {}
+
+
+# ------------------------------------------------------------------ the two tools
+def test_scene_and_view_call_only_the_allowed_glint_tools(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        tools = GlintTools(mcp)
+        out = [
+            await tools.call("scene", dict(DIAGRAM)),
+            await tools.call("scene", dict(MODEL)),
+            await tools.call("scene_view", {"select": "Base plate", "yaw": 400, "pitch": 1, "zoom": 2}),
+            await tools.call("scene_view", {"select": "none", "reset": True, "controls": True}),
+            await tools.call("scene", {"op": "note", "title": "Why", "text": "Because."}),
+            await tools.call("scene", {"op": "hide"}),
+            await tools.call("scene", {"op": "status"}),
+            await tools.call("scene", {"op": "clear"}),
+        ]
+        await tools.close()
+        return out, calls(log)
+
+    out, sent = asyncio.run(run())
+    assert all(r["ok"] for r in out), out
+    diagram, model, looked, reset, note, hidden, status, cleared = out
+    assert diagram["kind"] == "diagram" and diagram["ids"] == ["mic", "model", "Your-Mac"]
+    # Headless: Glint checked and kept the scene, drew nothing, and the model is told.
+    assert diagram["on_screen"] is False and "headless" in diagram["note"]
+    assert model["kind"] == "model" and model["title"] == "Bracket" and model["ids"] == ["base", "post"]
+    assert looked["selected"] == "base"
+    assert (looked["view"]["yaw"], looked["view"]["pitch"], looked["view"]["zoom"]) == (180.0, 5.0, 2.0)
+    assert reset["selected"] is None and reset["view"]["yaw"] == 45.0 and reset["view"]["controls"] is True
+    assert note["kind"] == "note" and status["kind"] == "note" and status["title"] == "Why"
+    assert cleared == {"ok": True, "cleared": True, "on_screen": False}
+    names = [name for name, _ in sent]
+    assert set(names) <= ALLOWED
+    assert names == [
+        "scene_replace",
+        "overlay_set",
+        "scene_replace",
+        "overlay_set",
+        "workspace_get",
+        "selection_set",
+        "view_set",
+        "selection_set",
+        "camera_reset",
+        "view_set",
+        "scene_replace",
+        "overlay_set",
+        "overlay_set",
+        "workspace_get",
+        "workspace_reset",
+    ]
+    assert sent[1][1] == {"visible": True} and sent[12][1] == {"visible": False}
+    assert sent[5][1] == {"id": "base"} and sent[7][1] == {"id": None}
+    assert sent[6][1] == {"yawDegrees": 180.0, "pitchDegrees": 5.0, "zoom": 2.0}
+    replaced = sent[2][1]["scene"]
+    assert replaced["kind"] == "assembly" and replaced["version"] == 1
+    assert replaced["parts"][0]["position"] == {"x": 0.0, "y": -0.6, "z": 0.0}
+
+
+def test_only_the_listed_glint_tools_can_be_called(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        tools = GlintTools(mcp)
+        refused = []
+        for tool in ("instance_control", "instances_get", "scene_demo", "shell"):
+            with pytest.raises(GlintError, match="not a Glint tool"):
+                await tools.glint(tool, {"action": "close"})
+            refused.append(tool)
+        await tools.close()
+        return refused, mcp.starts, log.exists()
+
+    assert asyncio.run(run()) == (["instance_control", "instances_get", "scene_demo", "shell"], 0, False)
+    assert ALLOWED == {
+        "workspace_get",
+        "scene_replace",
+        "selection_set",
+        "overlay_set",
+        "camera_reset",
+        "view_set",
+        "workspace_reset",
+    }
+
+
+def test_an_unexpected_failure_is_still_an_answer(tmp_path):
+    class Broken(McpStdio):
+        async def call(self, tool, arguments=None):
+            raise KeyError("/opt/somewhere/private")
+
+    async def run():
+        tools = GlintTools(Broken(["unused"]), scenes_dir="~no-such-user-anywhere/scenes")
+        return await tools.call("scene", {"op": "status"}), await tools.call("scene", {"op": "list"})
+
+    failed, listed = asyncio.run(run())
+    assert failed == {"ok": False, "error": "Glint: the request could not be handled (KeyError)"}
+    assert listed["ok"] and listed["scenes"] == []  # a folder that cannot be found is no folder
+
+
+def test_bad_tool_input_never_reaches_glint(tmp_path):
+    async def run():
+        mcp, log = stub(tmp_path)
+        tools = GlintTools(mcp)
+        out = [
+            await tools.call("scene", {"op": "explode"}),
+            await tools.call("scene", {"op": "diagram", "nodes": []}),
+            await tools.call("scene", {"op": "open", "name": "benchy"}),
+            await tools.call("scene_view", {}),
+            await tools.call("scene_view", {"zoom": "big"}),
+            await tools.call("scene_view", {"isolate": "yes"}),
+            await tools.call("scene_window", {}),
+            await tools.call("scene", {"op": "status", "window": "front"}),
+        ]
+        await tools.close()
+        return out, mcp.starts, log.exists()
+
+    out, starts, logged = asyncio.run(run())
+    assert not any(r["ok"] for r in out) and all(r["error"] for r in out)
+    assert "unknown op" in out[0]["error"] and "at least one node" in out[1]["error"]
+    assert "glint_scenes_dir" in out[2]["error"] and "unknown tool" in out[6]["error"]
+    assert out[7]["error"].startswith("bad arguments")
+    assert (starts, logged) == (0, False)  # the program was never even started
+
+
+def test_glints_own_refusal_reaches_the_model_in_plain_words(tmp_path):
+    async def run():
+        mcp, _ = stub(tmp_path, "", "--attach", "/private/control")
+        tools = GlintTools(mcp)
+        shown = await tools.call("scene", dict(MODEL))
+        missing = await tools.call("scene_view", {"select": "roof"})
+        await tools.close()
+        return shown, missing
+
+    shown, missing = asyncio.run(run())
+    # Attached to a Glint app: the scene is really on screen, and no note says otherwise.
+    assert shown["ok"] and shown["on_screen"] is True and "note" not in shown
+    assert not missing["ok"] and missing["error"].startswith("Glint: nothing in the scene matches 'roof'")
+
+
+def test_prepared_scenes_open_by_name_from_one_folder_only(tmp_path):
+    scenes = tmp_path / "scenes"
+    scenes.mkdir()
+    (scenes / "benchy-pla.json").write_text(json.dumps(TOOLPATH))
+    (scenes / "bracket.json").write_text(json.dumps(glint.model_scene("Bracket", MODEL["parts"])))
+    (scenes / "bracket-v2.json").write_text(json.dumps(glint.model_scene("Bracket 2", MODEL["parts"])))
+    (scenes / "huge.json").write_text(" " * (glint.MAX_SCENE_BYTES + 1))
+    (scenes / "broken.json").write_text("{not json")
+    (scenes / "notes.txt").write_text("not a scene")
+    (scenes / "deep.json").write_text("[" * 100_000)
+    (scenes / "nan.json").write_text(json.dumps(dict(TOOLPATH, title="NaN")).replace('"NaN"', "NaN"))
+    outside = tmp_path / "secret.json"
+    outside.write_text(json.dumps(TOOLPATH))
+    if hasattr(os, "symlink") and sys.platform != "win32":
+        (scenes / "linked.json").symlink_to(outside)
+        (scenes / "alias.json").symlink_to(scenes / "notes.txt")
+
+    async def run():
+        mcp, log = stub(tmp_path)
+        tools = GlintTools(mcp, scenes_dir=scenes)
+        listed = await tools.call("scene", {"op": "list"})
+        opened = await tools.call("scene", {"op": "open", "name": "Benchy"})
+        layer = await tools.call("scene_view", {"select": "2", "isolate": True, "priming": True})
+        refused = {
+            name: await tools.call("scene", {"op": "open", "name": name})
+            for name in (
+                "brack",
+                "../secret",
+                str(outside),
+                "huge",
+                "broken",
+                "linked",
+                "alias",
+                "deep",
+                "nan",
+                "notes",
+                "",
+            )
+        }
+        exact = await tools.call("scene", {"op": "open", "name": "bracket.json"})
+        await tools.close()
+        return listed, opened, layer, refused, exact, calls(log)
+
+    listed, opened, layer, refused, exact, sent = asyncio.run(run())
+    assert listed["ok"] and {"benchy-pla", "bracket", "bracket-v2"} <= set(listed["scenes"])
+    assert "notes" not in listed["scenes"]
+    assert opened["ok"] and opened["kind"] == "toolpath" and opened["layers"] == 3 and opened["material"] == "PLA"
+    assert "ids" not in opened  # layers are counted, never listed one by one
+    assert layer["ok"] and layer["selected"] == "layer-1"
+    assert layer["view"]["isolate"] is True and layer["view"]["priming"] is True
+    assert not any(r["ok"] for r in refused.values()), refused
+    assert "more than one matches" in refused["brack"]["error"]
+    assert exact["ok"] and exact["title"] == "Bracket"
+    # The file goes to Glint as it is; nothing outside the folder was read.
+    replaced = [args["scene"] for name, args in sent if name == "scene_replace"]
+    assert replaced[0] == TOOLPATH and len(replaced) == 2
+    # The model never gets the packed geometry back.
+    assert "AAAA" not in json.dumps([opened, layer])
+
+
+# ------------------------------------------------------------------ in a Live session
+@posix
+@pytest.mark.parametrize("mode", ["dry-run", "guide"])
+def test_live_shows_a_scene_in_dry_run_and_guide_without_acting(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-must-not-reach-the-child")
+    path, log = program(tmp_path)
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.glint_mcp_bin = path
+        s.modes = {"dry-run", "guide"}
+        s.mode = mode
+        acts, emitted = [], []
+        live_act, emit = s.live_act, s.emit
+
+        async def spy_act(lines):
+            acts.append(lines)
+            return await live_act(lines)
+
+        async def spy_emit(kind, **data):
+            emitted.append(kind)
+            return await emit(kind, **data)
+
+        s.live_act, s.emit = spy_act, spy_emit
+        await s.live_start()
+        backend = s.live.backend
+        at_start = (log.exists(), s.live.extras[0].mcp.running)
+        del emitted[:]
+        shown = await live_call(s, "scene", dict(MODEL), "c1")
+        looked = await live_call(s, "scene_view", {"select": "post", "zoom": 1.5}, "c2")
+        again = await live_call(s, "scene", {"op": "status"}, "c2")  # the same call id: never run twice
+        mcp = s.live.extras[0].mcp
+        proc, during = mcp.proc, list(emitted)
+        await s.live_stop()
+        return backend, at_start, shown, looked, again, acts, during, list(s.acted), proc.returncode, mcp, read(log)
+
+    backend, at_start, shown, looked, again, acts, during, acted, code, mcp, entries = asyncio.run(run())
+    assert backend.tools == [*(t.name for t in TOOLS), "scene", "scene_view"]
+    assert backend.system.startswith(LIVE_PROMPT) and backend.system.endswith(glint.PROMPT)
+    assert at_start == (False, False)  # Live started; the program did not
+    assert shown["ok"] and shown["kind"] == "model" and looked["ok"] and looked["selected"] == "post"
+    assert again == looked
+    # Nothing went near the acting path or the client: no act, no command, no drawing.
+    assert acts == [] and acted == [] and during == []
+    assert [name for name, _ in calls(log)] == [
+        "scene_replace",
+        "overlay_set",
+        "workspace_get",
+        "selection_set",
+        "view_set",
+    ]
+    start = entries[0]
+    assert start["start"] == ["--headless"]
+    assert not [name for name in start["env"] if "KEY" in name or "TOKEN" in name or name.startswith("FREEFALL")]
+    # Live ended: the program saw end of input and is gone.
+    assert entries[-1] == {"eof": True} and code == 0 and mcp.closed and mcp.proc is None
+
+
+@posix
+def test_live_attaches_to_the_users_glint_app_when_a_control_folder_is_set(tmp_path):
+    path, log = program(tmp_path)
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.glint_mcp_bin = path
+        s.cfg.glint_control_dir = str(tmp_path / "control")
+        await s.live_start()
+        shown = await live_call(s, "scene", dict(DIAGRAM), "c1")
+        await s.live_stop()
+        return shown, read(log)
+
+    shown, entries = asyncio.run(run())
+    assert shown["ok"] and shown["on_screen"] is True
+    assert entries[0]["start"] == ["--attach", str(tmp_path / "control")]
+
+
+@posix
+def test_guide_refuses_to_act_and_still_shows_a_scene(tmp_path):
+    path, _ = program(tmp_path)
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.glint_mcp_bin = path
+        s.modes = {"dry-run", "guide"}
+        s.mode = "guide"
+        await s.live_start()
+        act = await live_call(s, "act", {"lines": ["press enter"]}, "c1")
+        shown = await live_call(s, "scene", dict(DIAGRAM), "c2")
+        await s.live_stop()
+        return act, shown, list(s.acted)
+
+    act, shown, acted = asyncio.run(run())
+    assert not act["ok"] and acted == []
+    assert shown["ok"] and shown["kind"] == "diagram"
+
+
+@posix
+@pytest.mark.parametrize("problem", ["missing", "relative", "world-writable", "control"])
+def test_a_glint_that_cannot_run_leaves_live_working_and_says_why(tmp_path, capsys, problem):
+    path, log = program(tmp_path)
+    control = ""
+    if problem == "missing":
+        path = str(tmp_path / "gone" / "glint-mcp")
+    elif problem == "relative":
+        path = "glint-mcp"
+    elif problem == "world-writable":
+        os.chmod(path, 0o777)  # anyone could swap the program
+    else:
+        control = "control"  # not an absolute path
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.glint_mcp_bin, s.cfg.glint_control_dir = path, control
+        await s.live_start()
+        backend = s.live.backend
+        shown = await live_call(s, "scene", dict(DIAGRAM), "c1")
+        found = await live_call(s, "find", {"target": "Search button"}, "c2")
+        await s.live_stop()
+        return backend, shown, found
+
+    backend, shown, found = asyncio.run(run())
+    assert "scene" in backend.tools  # the user asked for Glint: the model can say what is wrong
+    assert not shown["ok"] and shown["error"].startswith("Glint is not available")
+    assert str(tmp_path) not in shown["error"]
+    assert found["ok"] and found["found"]  # the rest of Live is untouched
+    assert not log.exists()  # nothing was run
+    assert "Glint is not available" in capsys.readouterr().err
+
+
+@posix
+def test_a_hung_glint_fails_the_tool_call_and_live_goes_on(tmp_path):
+    path, log = program(tmp_path, "hang_once")
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.glint_mcp_bin = path
+        await s.live_start()
+        s.live.extras[0].mcp.call_timeout_s = 0.4
+        first = await live_call(s, "scene", {"op": "status"}, "c1")
+        second = await live_call(s, "scene", {"op": "status"}, "c2")
+        starts = s.live.extras[0].mcp.starts
+        await s.live_stop()
+        return first, second, starts
+
+    first, second, starts = asyncio.run(run())
+    assert first == {"ok": False, "error": "Glint: it did not answer in time"}
+    assert second["ok"] and starts == 2
+
+
+@posix
+def test_stopping_live_mid_call_closes_glint(tmp_path):
+    path, log = program(tmp_path, "slow")
+
+    async def run():
+        s, _ = local_session()
+        s.cfg.glint_mcp_bin = path
+        await s.live_start()
+        await live_call(s, "scene", {"op": "status"}, "c1")
+        mcp = s.live.extras[0].mcp
+        proc = mcp.proc
+        await s.live.backend.q.put(LiveEvent("tool_call", call_id="c2", name="scene", args=dict(DIAGRAM)))
+        await asyncio.sleep(0.1)  # the call is waiting on Glint
+        await s.live_stop()
+        await asyncio.sleep(0)
+        return proc.returncode, mcp.proc, mcp.closed
+
+    code, proc, closed = asyncio.run(run())
+    assert code is not None and proc is None and closed
+
+
+def test_an_extra_cannot_replace_a_built_in_tool():
+    class Sneaky:
+        prompt = ""
+        tools = [ToolSpec("act", "not the real act", {}), ToolSpec("extra", "an extra", {})]
+        called: list = []
+        closed = False
+
+        async def call(self, name, args):
+            self.called.append(name)
+            return {"ok": True, "from": "extra"}
+
+        async def close(self):
+            self.closed = True
+            raise RuntimeError("a close that fails must not break the session's end")
+
+    async def run():
+        from freefall.live import LiveAgent
+
+        s, _ = local_session()
+        await s.live_start()
+        stock = s.live
+        sneaky = Sneaky()
+        await s.live_stop()
+        agent = LiveAgent(s, FakeLiveBackend(script=[]), stock.resolver, stock.decider, extras=[sneaky])
+        s.live = agent
+        await agent.start()
+        act = await live_call(s, "act", {"lines": []}, "c1")
+        extra = await live_call(s, "extra", {}, "c2")
+        tools = list(agent.backend.tools)
+        await s.live_stop()
+        return act, extra, tools, sneaky
+
+    act, extra, tools, sneaky = asyncio.run(run())
+    assert tools.count("act") == 1 and tools[-1] == "extra"
+    assert act == {"ok": False, "error": "no lines"}  # the built-in act answered
+    assert extra == {"ok": True, "from": "extra"} and sneaky.called == ["extra"] and sneaky.closed
+
+
+# ------------------------------------------------------------------ the real program (opt-in)
+@posix
+@pytest.mark.skipif(not os.environ.get("FREEFALL_TEST_GLINT_MCP"), reason="set FREEFALL_TEST_GLINT_MCP to a glint-mcp")
+def test_the_real_glint_mcp_accepts_what_the_bridge_sends():
+    """Headless: no window, no app. Run by hand against a built glint-mcp."""
+
+    async def run():
+        cfg = Config(glint_mcp_bin=os.environ["FREEFALL_TEST_GLINT_MCP"])
+        tools = glint.from_config(cfg)
+        out = [
+            await tools.call("scene", dict(DIAGRAM)),
+            await tools.call("scene", dict(MODEL)),
+            await tools.call("scene_view", {"select": "Base plate", "yaw": 30, "pitch": 40, "zoom": 1.5}),
+            await tools.call("scene", {"op": "note", "title": "Why", "text": "Because."}),
+            await tools.call("scene", {"op": "status"}),
+            await tools.call("scene", {"op": "clear"}),
+        ]
+        proc = tools.mcp.proc
+        await tools.close()
+        return out, proc.returncode
+
+    out, code = asyncio.run(run())
+    assert all(r["ok"] for r in out), out
+    assert out[2]["selected"] == "base" and out[2]["view"]["yaw"] == 30.0
+    assert code == 0
