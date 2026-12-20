@@ -31,7 +31,7 @@ from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..redact import redact
 from ..types import Frame, ToolSpec
-from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
+from .base import PER_MINUTE, PRICES, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
 _IS_WIN = sys.platform == "win32"
@@ -60,10 +60,16 @@ Tools:
 - find(target): check whether an element exists and where; returns a ref like t1.
 - check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.
 - say(text): show a short message on screen (for things the user must read).
-- draw(lines): draw on the user's screen to show where, never acting, one line per item:
-    circle @"target" 30    step 1 @"target" "Type here"    label @"target" "This one"    arrow 40 40 @"target"
-    answer "a written answer with details"    clear
-  @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
+- draw(lines): draw on the user's screen, never acting, one line per item (up to 12 lines; up to 8 with keep):
+    circle X Y R [color=yellow] [width=4]         circle @"target" 30
+    ellipse X Y W H                               box X Y W H ["label"]
+    line X1 Y1 X2 Y2                              arrow X1 Y1 X2 Y2 ["label"]
+    stroke X1 Y1 X2 Y2 ...                        text X Y "label"
+    card X Y "text"                               step 1 @"target" "Type here"
+    label @"target" "This one"                    answer "written answer"    clear
+  Options: color=orange|yellow|cyan|green|red|white|gray|#RRGGBB, width=1-24, keep (stays until clear/Esc).
+  Unlike act, draw accepts raw pixel coordinates inside the screen size (call stats() if you want exact screen width/height). @"target" becomes the target's centre. For a sketch (e.g. a smiley face: head circle, two eye circles, curved smile stroke) or a chart (axes lines, curve stroke, text labels), use pixel coordinates directly. Drawings fade after a few seconds unless keep is set; Esc clears them.
+- stats(): read-only session info returning screen dimensions (width, height), elapsed seconds, live API spend (total USD, rate/min, audio/screen/text breakdown), and a timestamped spend series you can plot with draw().
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
 If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
@@ -111,7 +117,7 @@ TOOLS = [
     ),
     ToolSpec(
         "draw",
-        'Draw on the user\'s screen to show where (circle, arrow, step badge, label, answer card, clear). Never acts. Use @"description" for a place.',
+        'Draw on the user\'s screen (circle, ellipse, box, line, arrow, stroke, text, card, step, label, answer, clear; options: color=..., width=N, keep). Never acts. Accepts either @"description" or pixel coordinates inside the screen size.',
         {
             "type": "object",
             "properties": {
@@ -123,6 +129,11 @@ TOOLS = [
             },
             "required": ["lines"],
         },
+    ),
+    ToolSpec(
+        "stats",
+        "Get current screen width/height and live session API spend (total USD, rate/min, audio/screen/text breakdown, and timestamped spend series for drawing charts).",
+        {"type": "object", "properties": {}},
     ),
     ToolSpec(
         "task",
@@ -161,6 +172,7 @@ class LiveMetrics:
     interrupts: int = 0
     errors: list[str] = field(default_factory=list)
     speech_events: list[tuple[float, bool]] = field(default_factory=list)
+    spend_series: list[tuple[float, float]] = field(default_factory=list)
 
 
 def voiced(pcm: bytes, threshold: float = 0.01) -> bool:
@@ -358,6 +370,7 @@ class LiveAgent:
     async def start(self) -> None:
         await self.backend.connect(LIVE_PROMPT, TOOLS)
         self.metrics.started_t = self.s.clock.now()
+        self.metrics.spend_series.append((0.0, 0.0))
         self._started = True
         self._log("live_start", model=self.backend.model, provider=self.backend.name, fps=self.backend.max_fps)
         self.loops = [
@@ -584,10 +597,12 @@ class LiveAgent:
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
             if ev.usage.total() > 0:
-                mins = max(1e-6, (s.clock.now() - self.metrics.started_t) / 60) if self.metrics.started_t else 0.0
+                elapsed_s = max(0.0, s.clock.now() - self.metrics.started_t) if self.metrics.started_t else 0.0
+                mins = max(1e-6, elapsed_s / 60) if self.metrics.started_t else 0.0
                 session_cost = self.metrics.usage.cost(self.backend.model) + mins * PER_MINUTE.get(
                     self.backend.model, 0.0
                 )
+                self.metrics.spend_series.append((elapsed_s, session_cost))
                 self._log(
                     "live_usage",
                     model=self.backend.model,
@@ -644,6 +659,7 @@ class LiveAgent:
             "say": self.tool_say,
             "task": self.tool_task,
             "draw": self.tool_draw,
+            "stats": self.tool_stats,
         }.get(ev.name)
         try:
             result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
@@ -834,6 +850,43 @@ class LiveAgent:
                 self.denials += 1
         failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
         return {"ok": not failed, "done": out}
+
+    async def tool_stats(self) -> dict:
+        """Read-only screen dimensions and live session API spend breakdown + series."""
+        frame = self.s.ring.newest()
+        elapsed = max(0.0, self.s.clock.now() - self.metrics.started_t) if self.metrics.started_t else 0.0
+        mins = elapsed / 60.0
+        model = self.backend.model
+        u = self.metrics.usage
+        p = PRICES.get(model, {})
+        audio_usd = (u.in_audio * p.get("in_audio", 0.0) + u.out_audio * p.get("out_audio", 0.0)) / 1e6
+        screen_usd = (u.in_image * p.get("in_image", 0.0)) / 1e6
+        text_usd = (u.in_text * p.get("in_text", 0.0) + u.out_text * p.get("out_text", 0.0)) / 1e6
+        time_usd = mins * PER_MINUTE.get(model, 0.0)
+        total_usd = u.cost(model) + time_usd
+        pts = list(self.metrics.spend_series)
+        if not pts:
+            pts = [(0.0, 0.0)]
+        if pts[-1][0] < elapsed or pts[-1][1] != total_usd:
+            pts.append((elapsed, total_usd))
+        if len(pts) > 16:
+            step = (len(pts) - 1) / 15.0
+            pts = [pts[round(i * step)] for i in range(16)]
+        return {
+            "ok": True,
+            "screen": {"width": frame.width, "height": frame.height} if frame else None,
+            "model": model,
+            "elapsed_s": round(elapsed, 1),
+            "total_usd": round(total_usd, 6),
+            "rate_per_min_usd": round(total_usd / max(mins, 1e-6), 6) if elapsed > 0 else 0.0,
+            "by_modality_usd": {
+                "audio": round(audio_usd, 6),
+                "screen": round(screen_usd, 6),
+                "text": round(text_usd, 6),
+                **({"session_time": round(time_usd, 6)} if time_usd > 0 else {}),
+            },
+            "series": [{"t_s": round(t, 1), "usd": round(val, 6)} for t, val in pts],
+        }
 
     async def tool_check(self, question: str = "") -> dict:
         if self.last_act_t is not None:

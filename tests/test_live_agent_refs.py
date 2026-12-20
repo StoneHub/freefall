@@ -237,3 +237,69 @@ def test_live_session_writes_jsonl_events(tmp_path):
     assert end["tool_calls"] == 1 and end["cost_usd"] > 0
     raw = "\n".join(str(r) for r in records)
     assert "sk-testsecret123456" not in raw
+
+
+def test_live_draw_smiley_face_and_spend_chart_with_stats():
+    """Live draw accepts freehand raw-pixel shapes (smiley face, spend chart) and stats() returns spend series."""
+    from freefall.live.agent import LIVE_PROMPT, TOOLS
+    from freefall.live.base import LiveEvent, Usage
+
+    assert "stroke X1 Y1 X2 Y2" in LIVE_PROMPT
+    assert "stats()" in LIVE_PROMPT
+    tool_names = {t.name for t in TOOLS}
+    assert "stats" in tool_names
+
+    async def run():
+        s = _session()
+        s.capabilities = {"ax.query", "draw"}
+        await s.live_start()
+        try:
+            a = s.live
+            a.backend.model = "gemini-live-1"
+
+            async def fake_live_act(lines):
+                return [f"{line} (ok)" for line in lines]
+
+            s.live_act = fake_live_act
+
+            # Smiley face using raw pixel coordinates (4 lines)
+            smiley = await a.tool_draw(
+                [
+                    "circle 640 420 90 color=yellow width=5",
+                    "circle 608 395 10 color=yellow width=5",
+                    "circle 672 395 10 color=yellow width=5",
+                    "stroke 598 445 618 468 640 475 662 468 682 445 color=yellow width=5",
+                ]
+            )
+            assert smiley["ok"], smiley
+
+            # Record live usage and query stats()
+            await a._on_event(
+                LiveEvent("usage", usage=Usage(in_audio=10_000, in_image=5_000, in_text=1_000, out_audio=2_000))
+            )
+            stats = await a.tool_stats()
+            assert stats["ok"]
+            assert stats["screen"] == {"width": 1280, "height": 831}
+            assert stats["total_usd"] > 0
+            assert stats["by_modality_usd"]["audio"] > 0
+            assert stats["by_modality_usd"]["screen"] > 0
+            assert len(stats["series"]) >= 2
+
+            # Draw an 8-line kept spend chart using draw()
+            chart = await a.tool_draw(
+                [
+                    "box 860 90 360 220 color=gray keep",
+                    'text 880 112 "Live Spend" color=orange keep',
+                    "line 900 140 900 265 color=gray width=2 keep",
+                    "line 900 265 1190 265 color=gray width=2 keep",
+                    "stroke 900 265 1000 230 1100 190 1190 155 color=orange width=4 keep",
+                    'text 868 148 "$0.10" color=white keep',
+                    'text 868 265 "$0.00" color=white keep',
+                    'text 900 290 "Audio · Screen · Text" color=cyan keep',
+                ]
+            )
+            assert chart["ok"], chart
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
