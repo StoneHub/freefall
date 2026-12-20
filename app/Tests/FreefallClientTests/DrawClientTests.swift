@@ -1,3 +1,4 @@
+import Combine
 import CoreGraphics
 import Foundation
 import Testing
@@ -83,7 +84,7 @@ import Testing
         let errors = done.value.compactMap(\.1.error)
         #expect(errors.count == 1 && errors[0].hasPrefix("draw_limit"))
         #expect(s.overlay?.drawing.store.board.kept == DrawLimits.maxKept)
-        await run(s, done, (0..<30).map { "circle 100 100 \($0 + 5)" })
+        await run(s, done, (0..<(DrawLimits.maxOnScreen + 6)).map { "circle 100 100 \($0 + 5)" })
         #expect(s.overlay?.drawing.store.items.count == DrawLimits.maxOnScreen)
     }
 
@@ -222,5 +223,171 @@ import Testing
         let view = DrawLayerContent(items: items, time: 2, bounds: CGRect(x: 0, y: 0, width: 600, height: 400), reduceMotion: true)
         let image = DrawShots.render(view, size: CGSize(width: 600, height: 400), scale: 1)
         #expect(image != nil && image!.width == 600)
+    }
+
+    @Test func drawingStoreSkipsRedrawTicksWhileStaticAndExpiresAtTimeout() throws {
+        let store = DrawingStore()
+        let item = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: CGRect(x: 100, y: 100, width: 80, height: 40)),
+                            start: 10, life: 180, drawTime: 0.45)
+        try store.add(item)
+        // Finish draw-in animation.
+        store.tick(10.4)
+        #expect(store.now == 10.4)
+        store.tick(10.5)
+        #expect(store.now == 10.5)
+        // Static middle of 3-minute hold: `now` stays parked (zero 60 Hz redraw churn).
+        store.tick(60.0)
+        #expect(store.now == 10.5)
+        #expect(store.items.count == 1)
+        // Near fade-out (`until` = 190.45): resumes animating smoothly and expires after fade.
+        store.tick(190.5)
+        #expect(store.now == 190.5)
+        #expect(store.items.count == 1)
+        store.tick(191.5)
+        #expect(store.items.isEmpty)
+        #expect(store.now == 191.5)
+    }
+
+    @Test func thirteenMarkBatchUsesOneGroupedRedrawAndOneUndoStep() async throws {
+        let (s, done, _) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        var notifications = 0
+        let cancellable = store.objectWillChange.sink { notifications += 1 }
+        defer { cancellable.cancel() }
+
+        let lines = (0..<13).map { i in "box \(20 + i * 60) 100 40 40 @m\(i) group=sketch pace=instant" }
+        await run(s, done, lines)
+        #expect(done.value.count == 13 && done.value.allSatisfy { $0.1.ok })
+        #expect(store.items.count == 13)
+        #expect(notifications == 1)  // ONE grouped redraw for the entire 13-mark sketch
+        #expect(store.items.allSatisfy { $0.drawTime == 0 && $0.spec.group == "sketch" })
+
+        // Instant items are immediately static (zero extra tick redraw churn).
+        let baseNow = store.now
+        store.tick(baseNow + 10)
+        #expect(store.now == baseNow)
+
+        // One undo reverts the entire 13-mark grouped batch.
+        await run(s, done, ["undo"])
+        #expect(done.value.last?.1.ok == true)
+        #expect(store.items.isEmpty)
+
+        // Undo on empty stack fails honestly.
+        await run(s, done, ["undo"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_undo_empty") == true)
+    }
+
+    @Test func batchClearAndRedrawIsOneReversibleChange() async throws {
+        let (s, done, _) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        await run(s, done, ["circle 80 80 20 @first"])
+        await run(s, done, ["clear", "circle 100 100 20 @second"])
+        #expect(store.items.map(\.name) == ["second"])
+        await run(s, done, ["undo"])
+        #expect(store.items.map(\.name) == ["first"])
+        await run(s, done, ["undo"])
+        #expect(store.items.isEmpty)
+    }
+
+    @Test func batchHonestPartialReceiptSkipsSecureFieldMarkOnly() async throws {
+        // Password field at global (240, 90, 60, 40) -> frame px (280..400, 80..160).
+        let (s, done, _) = session(fields: [CGRect(x: 240, y: 90, width: 60, height: 40)])
+        let store = try #require(s.overlay?.drawing.store)
+        var notifications = 0
+        let cancellable = store.objectWillChange.sink { notifications += 1 }
+        defer { cancellable.cancel() }
+
+        var lines = (0..<13).map { i in "box \(20 + i * 20) 300 16 16 @ok\(i) group=g1 pace=instant" }
+        lines[4] = "box 290 90 40 40 @blocked group=g1 pace=instant"
+        await run(s, done, lines)
+        #expect(done.value.count == 13)
+        #expect(done.value[4].1.ok == false && done.value[4].1.error?.hasPrefix("draw_secure_field") == true)
+        #expect(done.value.enumerated().filter { $0.offset != 4 }.allSatisfy { $0.element.1.ok })
+        #expect(store.items.count == 12 && store.board.item(named: "blocked") == nil)
+        #expect(notifications == 1)
+    }
+
+    @Test func presentationPaceStaggersMarksAndInstantHasZeroDuration() async throws {
+        let (s, done, _) = session()
+        let store = try #require(s.overlay?.drawing.store)
+        let lines = (0..<4).map { i in "box \(20 + i * 100) 100 50 50 @p\(i) group=pres pace=presentation" }
+        await run(s, done, lines)
+        #expect(store.items.count == 4)
+        for i in 0..<3 {
+            #expect(store.items[i + 1].start > store.items[i].start)
+        }
+        #expect(store.items.allSatisfy { $0.drawTime > 0.45 })
+    }
+
+    @Test func replaySequenceReplaceRepositionSecureFieldAndUserEscSafety() async throws {
+        let fields = Box<[CGRect]>([])
+        var cfg = SessionConfig()
+        cfg.mode = .guide
+        cfg.inputTap = false
+        let s = ClientSession(config: cfg, overlay: OverlayController())
+        s.latest = m
+        s.drawLookup = { _, _, window in (window ? (id: 9, origin: CGPoint(x: 100, y: 50), pid: 1) : nil, fields.value) }
+        let done = Box<[(String, ExecOutcome)]>([])
+        s.events.commandDone = { c, out in done.value.append((c.line, out)) }
+        let store = try #require(s.overlay?.drawing.store)
+
+        // 1. Draw a named group + one separate mark.
+        await run(s, done, [
+            #"box 100 100 80 40 "Old" @head group=bird pace=instant"#,
+            "circle 240 120 20 @wing group=bird pace=instant",
+            "box 600 300 40 40 @other group=other pace=instant",
+        ])
+        #expect(store.items.count == 3)
+        let headX0 = try #require(store.board.item(named: "head")?.place.rect.minX)
+
+        // 2. Named mark replace without repeating group preserves group=bird.
+        await run(s, done, [#"box 100 100 80 40 "New" @head pace=instant"#])
+        #expect(store.board.item(named: "head")?.spec.text == "New")
+        #expect(store.board.item(named: "head")?.spec.group == "bird")
+
+        // 3. Reposition group=bird by (+100 px, -40 px) -> (+50 pt, -20 pt).
+        await run(s, done, ["reposition group=bird 100 -40"])
+        #expect(done.value.last?.1.ok == true)
+        let headX1 = try #require(store.board.item(named: "head")?.place.rect.minX)
+        #expect(abs(headX1 - (headX0 + 50)) < 0.01)
+
+        // 4. Reposition into a password field is refused and leaves every mark untouched.
+        fields.value = [CGRect(x: headX1 + 40, y: 60, width: 100, height: 80)]
+        await run(s, done, ["reposition group=bird 100 0"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_secure_field") == true)
+        #expect(abs((store.board.item(named: "head")?.place.rect.minX ?? 0) - headX1) < 0.01)
+
+        // An undo to the old coordinates must check those fields, even for unchanged IDs.
+        fields.value = [CGRect(x: headX0, y: 100, width: 40, height: 20)]
+        await run(s, done, ["undo"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_secure_field") == true)
+        #expect(store.board.item(named: "head")?.place.rect.minX == headX1)
+
+        // 5. Missing targets return draw_not_found honestly.
+        fields.value = []
+        await run(s, done, ["reposition group=missing 20 0"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_not_found") == true)
+        await run(s, done, ["erase group=missing"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_not_found") == true)
+        await run(s, done, ["erase @missing"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_not_found") == true)
+
+        // 6. Erase group=bird removes bird only; undo restores it unless blocked by a password field.
+        await run(s, done, ["erase group=bird"])
+        #expect(done.value.last?.1.ok == true && store.items.map(\.name) == ["other"])
+        fields.value = [CGRect(x: headX1, y: 60, width: 100, height: 80)]
+        await run(s, done, ["undo"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_secure_field") == true)
+        #expect(store.items.map(\.name) == ["other"])
+        fields.value = []
+        await run(s, done, ["undo"])
+        #expect(done.value.last?.1.ok == true && store.items.count == 3)
+
+        // 7. User Esc clear prevents model undo from resurrecting user-cleared drawings.
+        s.escapePressed()
+        #expect(store.items.isEmpty)
+        await run(s, done, ["undo"])
+        #expect(done.value.last?.1.error?.hasPrefix("draw_undo_empty") == true)
+        #expect(store.items.isEmpty)
     }
 }

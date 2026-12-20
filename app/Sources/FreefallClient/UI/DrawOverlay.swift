@@ -4,8 +4,9 @@ import SwiftUI
 
 /// Every drawing on screen (docs/draw.md). Main thread only.
 public final class DrawingStore: ObservableObject {
-    @Published public private(set) var board = DrawBoard()
-    @Published public private(set) var now: Double = 0
+    public var defaultLife: Double = 180
+    public private(set) var board = DrawBoard()
+    public private(set) var now: Double = 0
     /// The drawing under the pointer (shows its close button).
     @Published public var hover: String?
     /// The user turned drawing off: new lines are refused with draw_paused.
@@ -21,13 +22,36 @@ public final class DrawingStore: ObservableObject {
 
     public var items: [DrawItem] { board.items }
 
+    /// Apply a grouped batch mutation in one `objectWillChange` notification so
+    /// SwiftUI performs a single grouped redraw for the whole sketch.
+    public func commitBatch(_ body: (inout DrawBoard) -> [String], now timestamp: Double = BuddyModel.now) {
+        var next = board
+        let removed = body(&next)
+        objectWillChange.send()
+        board = next
+        now = timestamp
+        for id in removed { forget(id) }
+        pruneMetadata()
+    }
+
+    func pruneMetadata() {
+        let live = Set(board.items.map(\.id))
+        for k in Array(elements.keys) where !live.contains(k) { elements[k] = nil }
+        for k in Array(cardFrames.keys) where !live.contains(k) { cardFrames[k] = nil }
+        for k in Array(lastMoved.keys) where !live.contains(k) { lastMoved[k] = nil }
+        if let h = hover, !live.contains(h) { hover = nil }
+    }
+
     /// Add a drawing. Throws `draw_limit` (too many kept or on screen) or `draw_paused`.
     public func add(_ item: DrawItem, element: AXNode? = nil) throws {
         if paused { throw DrawError.limit("draw_paused: the user turned drawing off") }
-        let evicted = try board.add(item)
+        var next = board
+        let evicted = try next.add(item)
+        objectWillChange.send()
+        board = next
+        now = BuddyModel.now
         for id in evicted { forget(id) }
         if let element { elements[item.id] = element }
-        now = BuddyModel.now
     }
 
     func forget(_ id: String) {
@@ -40,41 +64,125 @@ public final class DrawingStore: ObservableObject {
     /// `erase @id`: true when there was one.
     @discardableResult
     public func erase(name: String) -> Bool {
-        guard let it = board.erase(name: name) else { return false }
+        var next = board
+        guard let it = next.erase(name: name) else { return false }
+        objectWillChange.send()
+        board = next
         forget(it.id)
         return true
+    }
+
+    /// `erase group=name`: returns number of drawings removed.
+    @discardableResult
+    public func erase(group: String) -> Int {
+        var next = board
+        let gone = next.erase(group: group)
+        guard !gone.isEmpty else { return 0 }
+        objectWillChange.send()
+        board = next
+        gone.forEach { forget($0.id) }
+        pruneMetadata()
+        return gone.count
     }
 
     /// `erase X Y W H` (global points).
     @discardableResult
     public func erase(touching r: CGRect) -> Int {
-        let gone = board.erase(touching: r)
+        var next = board
+        let gone = next.erase(touching: r)
+        guard !gone.isEmpty else { return 0 }
+        objectWillChange.send()
+        board = next
         gone.forEach { forget($0.id) }
+        pruneMetadata()
         return gone.count
+    }
+
+    /// Reposition a named drawing by (dx, dy) global points.
+    @discardableResult
+    public func reposition(name: String, dx: Double, dy: Double) -> Int {
+        var next = board
+        let moved = next.reposition(name: name, dx: dx, dy: dy)
+        guard !moved.isEmpty else { return 0 }
+        objectWillChange.send()
+        board = next
+        for it in moved {
+            elements[it.id] = nil
+            cardFrames[it.id] = nil
+        }
+        return moved.count
+    }
+
+    /// Reposition every drawing in `group` by (dx, dy) global points.
+    @discardableResult
+    public func reposition(group: String, dx: Double, dy: Double) -> Int {
+        var next = board
+        let moved = next.reposition(group: group, dx: dx, dy: dy)
+        guard !moved.isEmpty else { return 0 }
+        objectWillChange.send()
+        board = next
+        for it in moved {
+            elements[it.id] = nil
+            cardFrames[it.id] = nil
+        }
+        return moved.count
+    }
+
+    public func previewUndo(steps: Int = 1) -> [DrawItem]? {
+        board.previewUndo(steps: steps)
+    }
+
+    @discardableResult
+    public func undo(steps: Int = 1) -> Bool {
+        var next = board
+        guard next.undo(steps: steps) != nil else { return false }
+        objectWillChange.send()
+        board = next
+        now = BuddyModel.now
+        pruneMetadata()
+        return true
     }
 
     /// `clear` (the model) or Esc and the menu (the user, who the brain hears about).
     public func clear(byUser: Bool) {
         let names = board.items.compactMap(\.name)
-        guard board.clear() > 0 else { return }
-        elements.removeAll()
-        cardFrames.removeAll()
-        lastMoved.removeAll()
-        hover = nil
-        if byUser { onEvent?(DrawEvent(kind: .cleared, ids: names, byUser: true)) }
+        var next = board
+        let count = next.clear(recordUndo: !byUser)
+        if byUser { next.clearUndoHistory() }
+        guard count > 0 || byUser else { return }
+        if count > 0 {
+            objectWillChange.send()
+            board = next
+            elements.removeAll()
+            cardFrames.removeAll()
+            lastMoved.removeAll()
+            hover = nil
+            if byUser { onEvent?(DrawEvent(kind: .cleared, ids: names, byUser: true)) }
+        } else {
+            board = next
+        }
     }
 
     /// A click on a drawing, its close button or "Erase this drawing".
     public func dismiss(id: String, byUser: Bool = true) {
-        guard let it = board.dismiss(id: id) else { return }
+        var next = board
+        guard let it = next.dismiss(id: id) else { return }
+        // User explicitly dismissed this mark: prevent model undo from bringing it back.
+        if byUser { next.clearUndoHistory() }
+        objectWillChange.send()
+        board = next
         forget(id)
         onEvent?(DrawEvent(kind: .dismissed, ids: it.name.map { [$0] } ?? [], byUser: byUser))
     }
 
     /// "Erase drawings in this window", or the window closed.
     public func dismiss(window: UInt32, byUser: Bool) {
-        let gone = board.dismiss(window: window)
+        var next = board
+        let gone = next.dismiss(window: window)
         guard !gone.isEmpty else { return }
+        if byUser { next.clearUndoHistory() }
+        objectWillChange.send()
+        board = next
         gone.forEach { forget($0.id) }
         onEvent?(DrawEvent(kind: .dismissed, ids: gone.compactMap(\.name), byUser: byUser))
     }
@@ -82,7 +190,7 @@ public final class DrawingStore: ObservableObject {
     public func setPaused(_ on: Bool) {
         guard on != paused else { return }
         paused = on
-        if on { clear(byUser: false) }
+        if on { clear(byUser: false); board.clearUndoHistory() }
         onEvent?(DrawEvent(kind: on ? .paused : .resumed, byUser: true))
     }
 
@@ -94,11 +202,19 @@ public final class DrawingStore: ObservableObject {
 
     /// Move a window's drawings with it (dx, dy in points).
     func move(window: UInt32, dx: Double, dy: Double, at t: Double = BuddyModel.now) {
-        for id in board.move(window: window, dx: dx, dy: dy) { lastMoved[id] = t }
+        var next = board
+        let ids = next.move(window: window, dx: dx, dy: dy)
+        guard !ids.isEmpty else { return }
+        objectWillChange.send()
+        board = next
+        for id in ids { lastMoved[id] = t }
     }
 
     func setPlace(id: String, _ place: DrawPlacement, at t: Double = BuddyModel.now) {
-        board.setPlace(id: id, place)
+        var next = board
+        next.setPlace(id: id, place)
+        objectWillChange.send()
+        board = next
         lastMoved[id] = t
     }
 
@@ -123,14 +239,23 @@ public final class DrawingStore: ObservableObject {
     func tick(_ t: Double) {
         settleMoves(at: t)
         guard !board.items.isEmpty else { return }
-        let before = board.items.count
-        board.expire(at: t)
-        if board.items.count != before {
-            let ids = Set(board.items.map(\.id))
-            for k in Array(elements.keys) where !ids.contains(k) { elements[k] = nil }
-            for k in Array(cardFrames.keys) where !ids.contains(k) { cardFrames[k] = nil }
+        var next = board
+        let before = next.items.count
+        next.expire(at: t)
+        let expired = next.items.count != before
+        let animating = next.items.contains { item in
+            let introSpan = item.drawTime <= 0 ? 0.0 : max(DrawItem.fadeIn, item.drawTime) + 0.05
+            let introEnd = item.start + introSpan
+            if t <= introEnd || now < introEnd { return true }
+            if item.until.isFinite && t >= item.until - 0.05 { return true }
+            return false
         }
-        now = t
+        if expired || animating {
+            objectWillChange.send()
+            if expired { board = next }
+            now = t
+            if expired { pruneMetadata() }
+        }
     }
 }
 

@@ -57,7 +57,9 @@ SHAPES = (
     "erase",
     "answer",
 )
-DRAW_VERBS = set(SHAPES) | {"clear"}
+DRAWABLE_SHAPES = set(SHAPES) - {"erase"}
+DRAW_CONTROL_VERBS = {"clear", "erase", "undo", "reposition"}
+DRAW_VERBS = set(SHAPES) | {"clear", "undo", "reposition"}
 DRAW_ALIASES = {
     "rect": "box",
     "rectangle": "box",
@@ -89,6 +91,8 @@ MAX_STROKE_POINTS = 48
 MAX_INK_MOVES = 64
 MAX_STEP = 99
 MAX_WIDTH = 24
+MAX_UNDO_STEPS = 20
+PACE_MODES = ("instant", "animated", "presentation")
 SPEED_PRESETS = {"slow": 300, "normal": 700, "fast": 1600}
 MIN_SPEED, MAX_SPEED = 50, 4000
 COLORS = (
@@ -168,6 +172,8 @@ _NEEDS = {
     "step": "step needs K X Y or K #N",
     "erase": "erase needs @id or X Y W H",
     "answer": 'answer needs "text" (answer "...", answer #N "...", answer X Y "...")',
+    "undo": f"undo takes an optional step count (1-{MAX_UNDO_STEPS})",
+    "reposition": "reposition needs @id DX DY or group=name DX DY",
 }
 LABELED = {"box", "highlight", "circle", "ellipse", "arrow", "step"}
 NEEDS_TEXT = {"label", "card", "text", "answer"}
@@ -249,6 +255,15 @@ def _options(verb: str, opts: list[str]) -> dict[str, Any] | Bad:
             if not _ID.fullmatch(name):
                 return Bad(f"bad id {o!r}: 1-24 letters, digits, - or _")
             out["id"] = name
+        elif key == "group" and eq and verb in (DRAWABLE_SHAPES | {"erase", "reposition"}):
+            if not _ID.fullmatch(value):
+                return Bad(f"bad group {value!r}: 1-24 letters, digits, - or _")
+            out["group"] = value
+        elif key == "pace" and eq and verb in DRAWABLE_SHAPES:
+            p = value.lower()
+            if p not in PACE_MODES:
+                return Bad(f"pace must be {', '.join(PACE_MODES)}")
+            out["pace"] = p
         elif key == "keep" and not eq:
             out["keep"] = True
         elif key == "straight" and not eq and verb == "arrow":
@@ -299,6 +314,49 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
 
     if verb == "clear":
         return command_cls("clear", {}, "clear", index, source=raw if raw != "clear" else None) if not rest else None
+    if verb == "undo":
+        toks = tokens(rest)
+        if isinstance(toks, Bad):
+            return bad(toks.reason)
+        if not toks:
+            return command_cls("undo", {"steps": 1}, "undo", index, source=raw if raw != "undo" else None)
+        n = _number(toks[0])
+        if n is None:
+            return None
+        if len(toks) > 1:
+            return bad(_NEEDS["undo"])
+        if not 1 <= n <= MAX_UNDO_STEPS:
+            return bad(f"undo steps must be 1-{MAX_UNDO_STEPS}")
+        cmd = command_cls("undo", {"steps": n}, raw, index)
+        cmd.raw = format_line(cmd)
+        if cmd.raw != raw:
+            cmd.source = raw
+        return cmd
+    if verb == "reposition":
+        toks = tokens(rest)
+        if isinstance(toks, Bad):
+            return bad(toks.reason)
+        first = toks[0] if toks else ""
+        if not (first.startswith("@") or first.lower().startswith("group=")):
+            return None
+        target_opt = _options("reposition", [first])
+        if isinstance(target_opt, Bad):
+            return bad(target_opt.reason)
+        if len(toks) != 3:
+            return bad(_NEEDS["reposition"])
+        dx, dy = _number(toks[1]), _number(toks[2])
+        if dx is None or dy is None:
+            return bad(_NEEDS["reposition"])
+        if dx == 0 and dy == 0:
+            return bad("reposition needs non-zero DX DY")
+        w, h = size
+        if w is not None and h is not None and (abs(dx) > w or abs(dy) > h):
+            return bad(f"reposition offset {dx},{dy} larger than screenshot")
+        cmd = command_cls("reposition", {**target_opt, "dx": dx, "dy": dy}, raw, index)
+        cmd.raw = format_line(cmd)
+        if cmd.raw != raw:
+            cmd.source = raw
+        return cmd
     toks = tokens(rest)
     if isinstance(toks, Bad):
         return bad(toks.reason)
@@ -311,7 +369,7 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
         _number(first) is not None
         or _ELEM.fullmatch(first)
         or _quoted(first)
-        or (verb == "erase" and first.startswith("@"))
+        or (verb == "erase" and (first.startswith("@") or first.lower().startswith("group=")))
     )
     if verb == "answer" and toks and not starts and not prose_ok:
         # `answer The menu is at the top` (lowercase verb): the rest is the text.
@@ -382,7 +440,7 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
             if n % 2 or not 4 <= n <= 2 + 2 * MAX_INK_MOVES:
                 return bad(f"{verb} needs X Y then 1-{MAX_INK_MOVES} moves DX DY")
         elif verb == "erase":
-            if n == 0 and "id" in opts and len(opts) == 1:
+            if n == 0 and len(opts) == 1 and ("id" in opts or "group" in opts):
                 pass
             elif n != 4 or len(opts) != 0:
                 return bad(_NEEDS["erase"])
@@ -455,6 +513,12 @@ def format_line(cmd) -> str:
 
     a = cmd.args
     verb = base_verb(cmd.verb)
+    if verb == "undo":
+        steps = a.get("steps", 1)
+        return "undo" if steps == 1 else f"undo {steps}"
+    if verb == "reposition":
+        target = "@" + a["id"] if "id" in a else f"group={a['group']}"
+        return f"reposition {target} {a['dx']} {a['dy']}"
     parts = [verb]
     if verb == "step":
         parts.append(str(a["n"]))
@@ -477,6 +541,8 @@ def format_line(cmd) -> str:
             parts.append(quote(a[key]))
     if "id" in a:
         parts.append("@" + a["id"])
+    if "group" in a:
+        parts.append(f"group={a['group']}")
     if "color" in a:
         parts.append(f"color={a['color']}")
     if "icon" in a:
@@ -485,6 +551,8 @@ def format_line(cmd) -> str:
         parts.append(f"width={a['width']}")
     if "speed" in a:
         parts.append(f"speed={a['speed']}")
+    if "pace" in a:
+        parts.append(f"pace={a['pace']}")
     if a.get("straight"):
         parts.append("straight")
     if a.get("keep"):
@@ -499,9 +567,23 @@ def to_frame(cmd, width: int, height: int):
     single pixel."""
     from .commands import Command, Rejected, grid_len_to_px, grid_to_px
 
-    if cmd.verb not in DRAW_VERBS:
-        return cmd  # element shapes carry no coordinates
+    if cmd.verb not in DRAW_VERBS or cmd.verb == "undo":
+        return cmd  # element shapes and undo carry no coordinates
     a = dict(cmd.args)
+    if cmd.verb == "reposition":
+
+        def _signed(v: int, span: int) -> int:
+            if v == 0:
+                return 0
+            mag = grid_len_to_px(abs(v), span)
+            return -mag if v < 0 else mag
+
+        a["dx"], a["dy"] = _signed(a["dx"], width), _signed(a["dy"], height)
+        if a["dx"] == 0 and a["dy"] == 0:
+            return Rejected(cmd.as_written, "reposition needs a non-zero offset in pixels", cmd.index)
+        out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.source or cmd.raw)
+        out.raw = format_line(out)
+        return out
     for kx, ky in (("x", "y"), ("x1", "y1"), ("x2", "y2")):
         if kx in a:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
@@ -568,10 +650,27 @@ class DrawBudget:
     turn_answers: int = 0
     kept: set[str] = field(default_factory=set)
     kept_anonymous: int = 0
+    _kept_groups: dict[str, tuple[set[str], int]] = field(default_factory=dict, repr=False)
 
     def new_turn(self) -> None:
         self.turn_count = 0
         self.turn_answers = 0
+
+    def _drop_group_kept(self, group: str) -> None:
+        entry = self._kept_groups.pop(group, None)
+        if entry is None:
+            return
+        names, anon = entry
+        self.kept.difference_update(names)
+        self.kept_anonymous = max(0, self.kept_anonymous - anon)
+
+    def _remove_name_from_groups(self, name: str) -> None:
+        for g in list(self._kept_groups):
+            names, anon = self._kept_groups[g]
+            if name in names:
+                names.discard(name)
+                if not names and anon == 0:
+                    del self._kept_groups[g]
 
     def check(self, cmd, now: float) -> str | None:
         """None when the line may go out (and it is counted), else why not."""
@@ -579,10 +678,16 @@ class DrawBudget:
         if verb == "clear":
             self.kept.clear()
             self.kept_anonymous = 0
+            self._kept_groups.clear()
             return None
         if verb == "erase":
             if "id" in cmd.args:
                 self.kept.discard(cmd.args["id"])
+                self._remove_name_from_groups(cmd.args["id"])
+            elif "group" in cmd.args:
+                self._drop_group_kept(cmd.args["group"])
+            return None
+        if verb in ("undo", "reposition"):
             return None
         self.times = [t for t in self.times if now - t < self.window_s]
         if self.turn_count >= self.per_turn:
@@ -591,41 +696,87 @@ class DrawBudget:
             return f"drawing too fast (at most {self.per_window} in {self.window_s:.0f} s)"
         if verb == "answer" and self.turn_answers >= self.answers_per_turn:
             return f"at most {self.answers_per_turn} answer cards per turn"
+        group = cmd.args.get("group")
         if cmd.args.get("keep"):
             name = cmd.args.get("id")
             if (name not in self.kept) and len(self.kept) + self.kept_anonymous >= self.max_kept:
                 return f"at most {self.max_kept} kept drawings; erase or clear first"
             if name:
+                # Named replacements inherit the existing group on the board.
+                if not group:
+                    group = next((g for g, (names, _) in self._kept_groups.items() if name in names), None)
+                self._remove_name_from_groups(name)
                 self.kept.add(name)
+                if group:
+                    names, anon = self._kept_groups.setdefault(group, (set(), 0))
+                    names.add(name)
             else:
                 self.kept_anonymous += 1
+                if group:
+                    names, anon = self._kept_groups.setdefault(group, (set(), 0))
+                    self._kept_groups[group] = (names, anon + 1)
         elif cmd.args.get("id"):
             self.kept.discard(cmd.args["id"])  # redrawn without keep: it fades now
+            self._remove_name_from_groups(cmd.args["id"])
         self.turn_count += 1
         self.turn_answers += verb == "answer"
         self.times.append(now)
+        return None
+
+    def preflight(self, cmds, now: float) -> str | None:
+        """Read-only check whether a whole batch fits in a fresh turn and the
+        current rate/kept budget without mutating this budget."""
+        sim = DrawBudget(
+            per_turn=self.per_turn,
+            per_window=self.per_window,
+            window_s=self.window_s,
+            max_kept=self.max_kept,
+            answers_per_turn=self.answers_per_turn,
+            times=list(self.times),
+            turn_count=0,
+            turn_answers=0,
+            kept=set(self.kept),
+            kept_anonymous=self.kept_anonymous,
+            _kept_groups={g: (set(names), anon) for g, (names, anon) in self._kept_groups.items()},
+        )
+        for cmd in cmds:
+            if why := sim.check(cmd, now):
+                return why
         return None
 
     def cleared(self) -> None:
         """The user wiped the drawings (Esc, menu): nothing is kept any more."""
         self.kept.clear()
         self.kept_anonymous = 0
+        self._kept_groups.clear()
 
     def release(self, cmd) -> None:
         """A kept line counted by `check` never stayed on screen (the gate or
         the client refused it): its kept slot is free again."""
-        if not cmd.args.get("keep") or base_verb(cmd.verb) in ("clear", "erase"):
+        if not cmd.args.get("keep") or base_verb(cmd.verb) in DRAW_CONTROL_VERBS:
             return
+        group = cmd.args.get("group")
         if cmd.args.get("id"):
             self.kept.discard(cmd.args["id"])
+            self._remove_name_from_groups(cmd.args["id"])
         elif self.kept_anonymous:
             self.kept_anonymous -= 1
+            if group and group in self._kept_groups:
+                names, anon = self._kept_groups[group]
+                if anon > 0:
+                    anon -= 1
+                    if not names and anon == 0:
+                        del self._kept_groups[group]
+                    else:
+                        self._kept_groups[group] = (names, anon)
 
     def dismissed(self, ids: list[str]) -> None:
         """The user dismissed drawings (click, menu): named ones free their
         kept slot; an unnamed one frees one unnamed slot."""
         if ids:
             self.kept.difference_update(ids)
+            for name in ids:
+                self._remove_name_from_groups(name)
         elif self.kept_anonymous:
             self.kept_anonymous -= 1
 

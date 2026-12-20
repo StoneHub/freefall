@@ -14,8 +14,12 @@ import Foundation
 ///
 /// Options: @id, color=NAME|#RRGGBB[AA] (or a bare colour name), keep,
 /// icon=NAME, width=N, speed=N|slow|normal|fast, straight.
+public enum DrawPace: String, Sendable, CaseIterable {
+    case instant, animated, presentation
+}
+
 public enum DrawShape: String, Sendable, CaseIterable {
-    case box, highlight, circle, ellipse, line, arrow, stroke, step, label, card, text, pen, marker, erase, answer
+    case box, highlight, circle, ellipse, line, arrow, stroke, step, label, card, text, pen, marker, erase, answer, undo, reposition
 
     /// Shapes that also take `#N` (an element of the turn's table).
     public var takesElement: Bool {
@@ -24,11 +28,14 @@ public enum DrawShape: String, Sendable, CaseIterable {
         default: return false
         }
     }
+    public var isControl: Bool { self == .erase || self == .undo || self == .reposition }
     var takesLabel: Bool { [.box, .highlight, .circle, .ellipse, .arrow, .step].contains(self) }
     var needsText: Bool { [.label, .card, .text, .answer].contains(self) }
     var takesWidth: Bool { [.line, .arrow, .stroke, .pen, .marker, .box, .highlight, .circle, .ellipse].contains(self) }
     var takesIcon: Bool { [.label, .card, .step, .answer].contains(self) }
     var paced: Bool { [.stroke, .pen, .marker].contains(self) }
+    var takesGroup: Bool { self != .undo }
+    var takesPace: Bool { !isControl }
     /// Ink drawn at a pace, with the companion moving along it.
     public var isInk: Bool { self == .pen || self == .marker }
 }
@@ -37,7 +44,8 @@ public struct DrawSpec: Equatable, Sendable {
     public var shape: DrawShape
     /// Frame pixels as written: box/ellipse/erase X Y W H, circle X Y R,
     /// line/arrow X1 Y1 X2 Y2, stroke X1 Y1 ..., pen/marker X Y DX DY ...,
-    /// step/label/card/text/answer X Y. Empty with `element` or for `answer "..."`.
+    /// step/label/card/text/answer X Y, undo [steps], reposition [dx, dy].
+    /// Empty with `element` or for `answer "..."`.
     public var nums: [Int] = []
     public var element: Int?
     /// K of `step K ...`.
@@ -45,27 +53,31 @@ public struct DrawSpec: Equatable, Sendable {
     /// The label, or the text of label, card, text and answer.
     public var text: String?
     public var id: String?
+    public var group: String?
     public var color: String?
     public var keep = false
     public var icon: String?
     public var width: Int?
     public var speed: Int?
+    public var pace: DrawPace?
     public var straight = false
 
     public init(shape: DrawShape, nums: [Int] = [], element: Int? = nil, step: Int? = nil, text: String? = nil,
-                id: String? = nil, color: String? = nil, keep: Bool = false, icon: String? = nil, width: Int? = nil,
-                speed: Int? = nil, straight: Bool = false) {
+                id: String? = nil, group: String? = nil, color: String? = nil, keep: Bool = false, icon: String? = nil,
+                width: Int? = nil, speed: Int? = nil, pace: DrawPace? = nil, straight: Bool = false) {
         self.shape = shape
         self.nums = nums
         self.element = element
         self.step = step
         self.text = text
         self.id = id
+        self.group = group
         self.color = color
         self.keep = keep
         self.icon = icon
         self.width = width
         self.speed = speed
+        self.pace = pace
         self.straight = straight
     }
 }
@@ -74,9 +86,10 @@ public enum DrawLimits {
     public static let maxLabel = 120, maxText = 120, maxCard = 600, maxAnswer = 4000
     public static let maxStrokePoints = 48, maxInkMoves = 64, maxStep = 99, maxWidth = 24
     public static let minSpeed = 50, maxSpeed = 4000
+    public static let maxUndoSteps = 20, maxUndoHistory = 24
     public static let speedPresets = ["slow": 300, "normal": 700, "fast": 1600]
     /// Drawings on screen at once (the oldest one not kept goes first) and kept ones.
-    public static let maxOnScreen = 24, maxKept = 8
+    public static let maxOnScreen = 64, maxKept = 24
     /// Seconds a drawing stays before it fades (unless kept).
     public static let life = 6.0
     public static let colors = ["red", "orange", "yellow", "green", "mint", "teal", "cyan", "blue", "indigo", "purple",
@@ -199,6 +212,16 @@ public enum DrawParser {
                     throw Failure.bad("bad id '\(o)': 1-24 letters, digits, - or _")
                 }
                 spec.id = name
+            } else if key == "group" && eq && spec.shape.takesGroup {
+                guard value.range(of: #"^[A-Za-z0-9_-]{1,24}$"#, options: .regularExpression) != nil else {
+                    throw Failure.bad("bad group '\(value)': 1-24 letters, digits, - or _")
+                }
+                spec.group = value
+            } else if key == "pace" && eq && spec.shape.takesPace {
+                guard let p = DrawPace(rawValue: value.lowercased()) else {
+                    throw Failure.bad("pace must be instant, animated, presentation")
+                }
+                spec.pace = p
             } else if key == "keep" && !eq {
                 spec.keep = true
             } else if key == "straight" && !eq && spec.shape == .arrow {
@@ -248,6 +271,8 @@ public enum DrawParser {
         .pen: "pen needs X Y then moves DX DY", .marker: "marker needs X Y then moves DX DY",
         .step: "step needs K X Y or K #N", .erase: "erase needs @id or X Y W H",
         .answer: "answer needs \"text\" (answer \"...\", answer #N \"...\", answer X Y \"...\")",
+        .undo: "undo takes an optional step count (1-\(DrawLimits.maxUndoSteps))",
+        .reposition: "reposition needs @id DX DY or group=name DX DY",
     ]
     static let counts: [DrawShape: Int] = [.box: 4, .highlight: 4, .ellipse: 4, .circle: 3, .line: 4, .arrow: 4,
                                            .label: 2, .card: 2, .text: 2]
@@ -260,6 +285,38 @@ public enum DrawParser {
         func bad(_ r: String) -> ParsedLine.Result? { proseOK ? nil : .rejected(r) }
         if verb == "clear" { return rest.isEmpty ? .command(.clearInk) : nil }
         guard let shape = DrawShape(rawValue: verb) else { return nil }
+        if shape == .undo {
+            guard let toks = tokens(rest) else { return bad("unterminated quoted string") }
+            if toks.isEmpty { return .command(.draw(DrawSpec(shape: .undo, nums: [1]))) }
+            guard let n = number(toks[0]) else { return nil }
+            if toks.count > 1 { return bad(needs[.undo]!) }
+            guard (1...DrawLimits.maxUndoSteps).contains(n) else {
+                return bad("undo steps must be 1-\(DrawLimits.maxUndoSteps)")
+            }
+            return .command(.draw(DrawSpec(shape: .undo, nums: [n])))
+        }
+        if shape == .reposition {
+            guard let toks = tokens(rest) else { return bad("unterminated quoted string") }
+            let first = toks.first ?? ""
+            guard first.hasPrefix("@") || first.lowercased().hasPrefix("group=") else { return nil }
+            var spec = DrawSpec(shape: .reposition)
+            do {
+                try options(&spec, toks[0..<1])
+                guard toks.count == 3, let dx = number(toks[1]), let dy = number(toks[2]) else {
+                    throw Failure.bad(needs[.reposition]!)
+                }
+                if dx == 0 && dy == 0 { throw Failure.bad("reposition needs non-zero DX DY") }
+                if let w = width, let h = height, abs(dx) > w || abs(dy) > h {
+                    throw Failure.bad("reposition offset \(dx),\(dy) larger than screenshot")
+                }
+                spec.nums = [dx, dy]
+            } catch Failure.bad(let r) {
+                return bad(r)
+            } catch {
+                return bad("bad reposition line")
+            }
+            return .command(.draw(spec))
+        }
         guard var toks = tokens(rest) else { return bad("unterminated quoted string") }
         if shape == .answer, let f = toks.first, f.hasPrefix(":") {
             toks[0] = String(f.dropFirst())
@@ -267,7 +324,7 @@ public enum DrawParser {
         }
         let first = toks.first ?? ""
         var starts = !first.isEmpty && (number(first) != nil || elementRef(first) != nil || quoted(first)
-                                         || (shape == .erase && first.hasPrefix("@")))
+                                         || (shape == .erase && (first.hasPrefix("@") || first.lowercased().hasPrefix("group="))))
         if shape == .answer, !toks.isEmpty, !starts, !proseOK {
             // `answer The menu is at the top` (lowercase verb): the rest is the text.
             var body = rest.trimmingCharacters(in: .whitespaces)
@@ -330,8 +387,10 @@ public enum DrawParser {
                     throw Failure.bad("\(verb) needs X Y then 1-\(DrawLimits.maxInkMoves) moves DX DY")
                 }
             case .erase:
-                if n == 0 && spec.id != nil && spec.color == nil && !spec.keep && spec.icon == nil {
-                } else if n != 4 || spec.id != nil || spec.color != nil || spec.keep {
+                let singleTarget = (spec.id != nil) != (spec.group != nil)
+                let noExtra = spec.color == nil && !spec.keep && spec.icon == nil && spec.pace == nil
+                if n == 0 && singleTarget && noExtra {
+                } else if n != 4 || spec.id != nil || spec.group != nil || !noExtra {
                     throw Failure.bad(needs[.erase]!)
                 }
             case .answer:
@@ -340,7 +399,12 @@ public enum DrawParser {
             }
         }
         switch shape {
-        case .box, .highlight, .ellipse, .erase where n == 4:
+        case .box, .highlight, .ellipse:
+            let (x, y, bw, bh) = (nums[0], nums[1], nums[2], nums[3])
+            if !inBounds(x, y) { throw Failure.bad("\(verb) corner \(x),\(y) outside screenshot") }
+            if bw <= 0 || bh <= 0 { throw Failure.bad("\(verb) needs positive W H") }
+            if let w, let h, x + bw > w || y + bh > h { throw Failure.bad("\(verb) \(x),\(y) \(bw)x\(bh) runs outside screenshot") }
+        case .erase where n == 4:
             let (x, y, bw, bh) = (nums[0], nums[1], nums[2], nums[3])
             if !inBounds(x, y) { throw Failure.bad("\(verb) corner \(x),\(y) outside screenshot") }
             if bw <= 0 || bh <= 0 { throw Failure.bad("\(verb) needs positive W H") }
