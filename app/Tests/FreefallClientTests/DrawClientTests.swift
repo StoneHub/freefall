@@ -223,4 +223,48 @@ import Testing
         let image = DrawShots.render(view, size: CGSize(width: 600, height: 400), scale: 1)
         #expect(image != nil && image!.width == 600)
     }
+
+    @Test func defaultLifeIsThreeMinutesAndClearAllHitsTopRight() throws {
+        let store = DrawingStore()
+        #expect(store.defaultLife == 180)
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        // Only cards -> no clear-all shape button.
+        let card = DrawItem(spec: DrawSpec(shape: .answer, text: "Hi"), place: DrawPlacement(rect: .zero, anchor: .zero), start: 0)
+        #expect(DrawMetrics.clearAllRect(for: [card], in: bounds) == nil)
+        // Two strokes -> clear-all button sits near their union top-right and hits `.clearAll`.
+        let a = DrawItem(spec: DrawSpec(shape: .circle), place: DrawPlacement(rect: CGRect(x: 200, y: 200, width: 80, height: 80)),
+                         start: 0, life: store.defaultLife)
+        let b = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: CGRect(x: 320, y: 240, width: 100, height: 60)),
+                         start: 0, life: store.defaultLife)
+        #expect(a.until > 180)
+        let clearRect = try #require(DrawMetrics.clearAllRect(for: [a, b], in: bounds))
+        #expect(clearRect.minX >= 420 && clearRect.maxX <= bounds.maxX - 14)
+        #expect(clearRect.minY >= 44)
+        let center = CGPoint(x: clearRect.midX, y: clearRect.midY)
+        let hit = DrawHitTest.hit(center, items: [a, b], cards: [:], hover: nil, time: 10, bounds: { _ in bounds })
+        #expect(hit == .clearAll)
+    }
+
+    @Test func drawingStoreSkipsRedrawTicksWhileStaticAndExpiresAtTimeout() throws {
+        let store = DrawingStore()
+        let item = DrawItem(spec: DrawSpec(shape: .box), place: DrawPlacement(rect: CGRect(x: 100, y: 100, width: 80, height: 40)),
+                            start: 10, life: 180, drawTime: 0.45)
+        try store.add(item)
+        // Finish draw-in animation.
+        store.tick(10.4)
+        #expect(store.now == 10.4)
+        store.tick(10.5)
+        #expect(store.now == 10.5)
+        // Static middle of 3-minute hold: `now` stays parked (zero 60 Hz redraw churn).
+        store.tick(60.0)
+        #expect(store.now == 10.5)
+        #expect(store.items.count == 1)
+        // Near fade-out (`until` = 190.45): resumes animating smoothly and expires after fade.
+        store.tick(190.5)
+        #expect(store.now == 190.5)
+        #expect(store.items.count == 1)
+        store.tick(191.5)
+        #expect(store.items.isEmpty)
+        #expect(store.now == 191.5)
+    }
 }

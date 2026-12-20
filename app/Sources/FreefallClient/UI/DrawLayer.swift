@@ -10,6 +10,7 @@ enum DrawMetrics {
     static let cardFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
     static let badge: CGFloat = 26
     static let close: CGFloat = 18
+    static let clearAll: CGFloat = 24
     static let cardWidth: CGFloat = 260
     static let answerWidth: CGFloat = 380
     static let answerMaxHeight: CGFloat = 420
@@ -100,6 +101,32 @@ enum DrawMetrics {
         }
         return CGRect(x: corner.x - close / 2, y: corner.y - close / 2, width: close, height: close)
     }
+
+    /// One-click clear-all `×` button for non-card drawings on a display,
+    /// anchored at the top-right corner of their combined bounds and clamped
+    /// safely inside `bounds` (below the menu bar).
+    static func clearAllRect(for items: [DrawItem], in bounds: CGRect) -> CGRect? {
+        var union: CGRect?
+        for item in items where !item.isCard {
+            var r = item.place.rect
+            if r.isEmpty { r = CGRect(origin: item.place.anchor, size: .zero).insetBy(dx: -12, dy: -12) }
+            union = union.map { $0.union(r) } ?? r
+        }
+        guard let box = union else { return nil }
+        let s = clearAll
+        let padX: CGFloat = 14
+        let padTop: CGFloat = 44
+        let padBottom: CGFloat = 14
+        let rawX = box.maxX + 8
+        let rawY = box.minY - s / 2
+        let minX = bounds.minX + padX
+        let maxX = max(minX, bounds.maxX - s - padX)
+        let minY = bounds.minY + padTop
+        let maxY = max(minY, bounds.maxY - s - padBottom)
+        let x = min(max(rawX, minX), maxX)
+        let y = min(max(rawY, minY), maxY)
+        return CGRect(x: x, y: y, width: s, height: s)
+    }
 }
 
 extension DrawItem {
@@ -174,9 +201,11 @@ struct DrawLayerContent: View {
     /// The display, in global points.
     let bounds: CGRect
     var hover: String?
+    var hoverClearAll = false
     var pointer: CGPoint = .zero
     var reduceMotion = Theme.Motion.reduce
     var onDismiss: (String) -> Void = { _ in }
+    var onClearAll: () -> Void = {}
     var onCardFrame: (String, CGRect) -> Void = { _, _ in }
 
     var body: some View {
@@ -190,6 +219,14 @@ struct DrawLayerContent: View {
                 for item in items where item.isCard && (item.spec.element != nil || !item.spec.nums.isEmpty) {
                     DrawRenderer.connector(item, card: DrawMetrics.cardRect(for: item, bounds: bounds, pointer: pointer),
                                            in: &ctx, time: time)
+                }
+                if let clearRect = DrawMetrics.clearAllRect(for: items, in: bounds) {
+                    let maxAlpha = items.filter { !$0.isCard }.map { $0.opacity(at: time) }.max() ?? 0
+                    if maxAlpha > 0.05 {
+                        var c = ctx
+                        c.opacity = maxAlpha
+                        DrawRenderer.clearAllButton(clearRect, hover: hoverClearAll, in: &c)
+                    }
                 }
             }
             .allowsHitTesting(false)
@@ -352,6 +389,21 @@ enum DrawRenderer {
         x.move(to: CGPoint(x: i.maxX, y: i.minY))
         x.addLine(to: CGPoint(x: i.minX, y: i.maxY))
         c.stroke(x, with: .color(.primary.opacity(0.8)), style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+    }
+
+    static func clearAllButton(_ r: CGRect, hover: Bool, in c: inout GraphicsContext) {
+        c.drawLayer { l in
+            l.addFilter(.shadow(color: .black.opacity(hover ? 0.42 : 0.3), radius: hover ? 5 : 4, y: 1.5))
+            l.fill(Path(ellipseIn: r), with: .color(Color(nsColor: .windowBackgroundColor).opacity(hover ? 0.98 : 0.88)))
+        }
+        c.stroke(Path(ellipseIn: r), with: .color(.primary.opacity(hover ? 0.35 : 0.18)), lineWidth: 0.75)
+        var x = Path()
+        let i = r.insetBy(dx: 7.5, dy: 7.5)
+        x.move(to: CGPoint(x: i.minX, y: i.minY))
+        x.addLine(to: CGPoint(x: i.maxX, y: i.maxY))
+        x.move(to: CGPoint(x: i.maxX, y: i.minY))
+        x.addLine(to: CGPoint(x: i.minX, y: i.maxY))
+        c.stroke(x, with: .color(.primary.opacity(hover ? 0.95 : 0.78)), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
     }
 
     /// A thin dashed line from a card to what it is about.

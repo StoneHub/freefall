@@ -207,6 +207,13 @@ final class AppState: ObservableObject {
             captureChanged(oldValue != drawingsVisible)
         }
     }
+    /// Seconds drawings stay on screen before fading out (`0` = until cleared).
+    @Published var drawingDuration: Double {
+        didSet {
+            defaults.set(drawingDuration, forKey: "drawingDuration")
+            overlay.drawing.store.defaultLife = drawingDuration <= 0 ? .infinity : drawingDuration
+        }
+    }
     @Published var cursorSpeed: Theme.Buddy.Speed {
         didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
     }
@@ -518,6 +525,7 @@ final class AppState: ObservableObject {
         letModelSeeFreefall = d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
+        drawingDuration = d.object(forKey: "drawingDuration") as? Double ?? 180
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
@@ -549,6 +557,7 @@ final class AppState: ObservableObject {
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
+        overlay.drawing.store.defaultLife = drawingDuration <= 0 ? .infinity : drawingDuration
         if !drawingOn { overlay.drawing.store.setPaused(true) }
         overlay.model.onStateReset = { [weak self] in
             guard let self else { return }

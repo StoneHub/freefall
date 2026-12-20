@@ -102,6 +102,14 @@ struct SettingsView: View {
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
+                Picker("Keep drawings", selection: $state.drawingDuration) {
+                    Text("6 seconds").tag(6.0)
+                    Text("30 seconds").tag(30.0)
+                    Text("1 minute").tag(60.0)
+                    Text("3 minutes").tag(180.0)
+                    Text("10 minutes").tag(600.0)
+                    Text("Until cleared").tag(0.0)
+                }
                 Picker("Pointer speed", selection: $state.cursorSpeed) {
                     Text("Slow").tag(Theme.Buddy.Speed.slow)
                     Text("Normal").tag(Theme.Buddy.Speed.normal)
