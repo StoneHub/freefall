@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -22,6 +23,7 @@ from ..capture.ring import FrameRing
 from ..commands import POINTER, Command, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
+from ..redact import redact
 from ..types import Frame
 
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
@@ -378,7 +380,13 @@ class Resolver:
             try:
                 async with asyncio.timeout(15):
                     pt = await self.grounder.locate(target, frame)
-            except Exception:
+            except Exception as exc:
+                reason = redact(str(exc) or type(exc).__name__)
+                print(
+                    f"grounder {redact(self.grounder.name)} failed ({type(exc).__name__}): {reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 pt = None
             if pt:
                 self.stats["grounder"] += 1

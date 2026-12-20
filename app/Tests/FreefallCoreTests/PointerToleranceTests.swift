@@ -22,7 +22,7 @@ import Testing
     @Test func standardIsTheDefaultAndEqualsTheOldRule() {
         let fresh = InputArbiter()
         let standard = arbiter(.standard)
-        #expect(fresh.moveThreshold == 3 && fresh.moveWindow == 0.25 && fresh.minTravel == 0)
+        #expect(fresh.moveThreshold == 3 && fresh.moveWindow == 0.25 && fresh.minTravel == 28)
         #expect(standard.moveThreshold == fresh.moveThreshold && standard.moveWindow == fresh.moveWindow
                 && standard.minTravel == fresh.minTravel)
         // Same decisions as the default arbiter on a mixed stream, with and
@@ -39,11 +39,13 @@ import Testing
     }
 
     @Test func standardCountsEventsAtAnyDistance() {
-        // Just below: 2 events in the window. Just above: 3, even with no travel.
+        // Just below: 2 events in the window, or 3 micro-events under 28 pt.
         var a = arbiter(.standard)
         #expect(drift(&a, events: 2, span: 0.2, travel: 500) == .ignore)
         a = arbiter(.standard)
-        #expect(drift(&a, events: 3, span: 0.2, travel: 0) == .interrupt)
+        #expect(drift(&a, events: 3, span: 0.2, travel: 0) == .ignore)
+        a = arbiter(.standard)
+        #expect(drift(&a, events: 3, span: 0.2, travel: 28) == .interrupt)
         // The window: 3 events over 0.26 s are not 3 inside 0.25 s.
         a = arbiter(.standard)
         #expect(drift(&a, events: 3, span: 0.26, travel: 100) == .ignore)

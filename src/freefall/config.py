@@ -212,7 +212,7 @@ class Config:
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
-    risk_timeout_s: float = 2.5
+    risk_timeout_s: float = 4.5
     risk_check: str = "mutating"  # "mutating" | "off"
     # First tier of the risk check: `press #N` on, or `type #N` of one plain
     # line into, an ordinary named text field of the accessibility table
@@ -265,7 +265,10 @@ class Config:
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
-    grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
+    # Plain Gemini vision pointing on its 0-1000 grid. The computer-use
+    # preview model takes ENVIRONMENT_BROWSER only, and gemini-3.5-flash-lite
+    # is not served to standard API keys. "" = AX only.
+    grounder: str = "gemini:gemini-2.5-flash"
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off

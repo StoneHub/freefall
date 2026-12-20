@@ -789,6 +789,35 @@ def test_grounder_follows_the_provider_coordinate_space():
     assert "1000x800" in px.prompt
 
 
+def test_default_grounder_and_risk_timeout():
+    from freefall.live.resolve import ProviderGrounder
+
+    cfg = Config()
+    assert cfg.risk_timeout_s == 4.5
+    assert cfg.grounder == "gemini:gemini-2.5-flash"
+    assert ProviderGrounder(cfg.grounder, cfg).provider.coordinate_space == "norm1000"
+
+
+def test_resolver_logs_redacted_grounder_error(monkeypatch, capsys):
+    from freefall.live.resolve import Resolver
+
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-gem-token-12345")
+
+    class FailingGrounder:
+        name = "gemini-computer-use:gemini-2.5-computer-use-preview-10-2025"
+
+        async def locate(self, target, frame):
+            raise RuntimeError("HTTP 404 model not found (key=secret-gem-token-12345)")
+
+    resolver = Resolver(ax_query=None, grounder=FailingGrounder(), frame=lambda: Frame(jpeg(100, 100), 100, 100, 0.0))
+    assert asyncio.run(resolver.find("Submit")) is None
+    assert resolver.stats["miss"] == 1
+    err = capsys.readouterr().err
+    assert "grounder gemini-computer-use:gemini-2.5-computer-use-preview-10-2025 failed (RuntimeError)" in err
+    assert "HTTP 404" in err
+    assert "secret-gem-token-12345" not in err
+
+
 def test_act_failed_ignores_words_inside_the_command():
     assert not act_failed('type "busy" (ok)')
     assert not act_failed('type "error log" (ok, simulated)')

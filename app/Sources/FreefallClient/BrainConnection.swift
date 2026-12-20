@@ -10,8 +10,15 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
     public var onOpen: (() -> Void)?
     public var onClose: ((String) -> Void)?
     var task: URLSessionWebSocketTask?
-    lazy var session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+    private var activeSession: URLSession?
+    var session: URLSession {
+        if let activeSession { return activeSession }
+        let s = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        activeSession = s
+        return s
+    }
     public private(set) var isOpen = false
+    public private(set) var isInvalidated = false
     public private(set) var sentFrames = 0
     public private(set) var sentEvents = 0
 
@@ -27,7 +34,13 @@ public final class BrainConnection: NSObject, URLSessionWebSocketDelegate {
 
     public func close() {
         task?.cancel(with: .normalClosure, reason: nil)
+        task = nil
         isOpen = false
+        if let activeSession {
+            activeSession.invalidateAndCancel()
+            self.activeSession = nil
+            isInvalidated = true
+        }
     }
 
     /// Tests read outgoing events here (no socket needed).

@@ -201,10 +201,33 @@ public final class VoicePlayer {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
     let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+    private let lock = NSLock()
+    private var attached = false
+    private var configObserver: NSObjectProtocol?
     var started = false
     public var onLevel: ((Double) -> Void)?
 
-    public init() {}
+    public init() {
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+    }
+
+    deinit {
+        if let configObserver {
+            NotificationCenter.default.removeObserver(configObserver)
+        }
+    }
+
+    func handleConfigurationChange() {
+        lock.lock()
+        defer { lock.unlock() }
+        started = false
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -215,10 +238,18 @@ public final class VoicePlayer {
         let dst = buf.floatChannelData![0]
         for i in 0..<n { dst[i] = Float(Int16(littleEndian: samples[i])) / 32768 }
         onLevel?(AudioLevel.level(samples))
-        if !started {
-            engine.attach(node)
+        lock.lock()
+        defer { lock.unlock() }
+        if !started || !engine.isRunning {
+            if !attached {
+                engine.attach(node)
+                attached = true
+            }
             engine.connect(node, to: engine.mainMixerNode, format: format)
-            do { try engine.start() } catch { return }
+            do { try engine.start() } catch {
+                started = false
+                return
+            }
             node.play()
             started = true
         }
@@ -227,14 +258,22 @@ public final class VoicePlayer {
 
     /// Barge-in: drop whatever is still queued.
     public func flush() {
-        guard started else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard started, engine.isRunning else {
+            if attached { node.stop() }
+            started = false
+            return
+        }
         node.stop()
         node.play()
     }
 
     public func stop() {
-        guard started else { return }
-        node.stop()
+        lock.lock()
+        defer { lock.unlock() }
+        guard started || engine.isRunning else { return }
+        if attached { node.stop() }
         engine.stop()
         started = false
     }

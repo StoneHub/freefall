@@ -59,6 +59,7 @@ struct PillFrameKey: PreferenceKey {
 /// Everything drawn on one screen: ink, trail, ripple, buddy, bubble, pill.
 struct OverlayRootView: View {
     @ObservedObject var model: BuddyModel
+    let displayID: CGDirectDisplayID
     /// Quartz origin of this screen (global points, top-left).
     let origin: CGPoint
     let size: CGSize
@@ -121,7 +122,8 @@ struct OverlayRootView: View {
         .coordinateSpace(name: "overlay")
         .frame(width: size.width, height: size.height)
         .onPreferenceChange(PillFrameKey.self) { r in
-            model.pillRect = r.isNull ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
+            let rect = (r.isNull || r.isEmpty) ? nil : r.offsetBy(dx: origin.x, dy: origin.y)
+            model.setPillRect(rect, on: displayID)
         }
         .accessibilityHidden(model.confirm == nil)
     }
@@ -210,7 +212,15 @@ struct PillContent: View {
                             onApprove: { model.answerConfirm(true, source: $0) }, onCancel: { model.answerConfirm(false) })
                     .onHover { model.hoverConfirm($0) }
             } else if model.state != .idle && !model.labelText.isEmpty {
-                LabelPill(state: model.state, text: model.labelText, time: time, onStop: { model.onStop?() })
+                LabelPill(state: model.state, text: model.labelText, time: time, onStop: {
+                    if model.state == .paused || model.state == .done || model.state == .error {
+                        model.dismissFinishedPill()
+                    } else if let onStop = model.onStop {
+                        onStop()
+                    } else {
+                        model.finishTask(stopped: true)
+                    }
+                })
             }
         }
         .animation(Theme.Motion.snappy, value: model.state)
@@ -225,6 +235,8 @@ public final class OverlayController {
     var panels: [OverlayPanel] = []
     var timer: Timer?
     var observer: NSObjectProtocol?
+    private var wasDrawingActive = false
+    private var lastPillRect: CGRect?
 
     public init(model: BuddyModel = BuddyModel()) {
         self.model = model
@@ -273,11 +285,13 @@ public final class OverlayController {
             p.orderOut(nil)
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: false)  // the number may go to another window of ours
         }
+        model.clearPillRects()
+        lastPillRect = nil
         panels = NSScreen.screens.map { screen in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
             let p = OverlayPanel(screen: screen, displayID: id)
             let b = CGDisplayBounds(id)
-            let host = NSHostingView(rootView: OverlayRootView(model: model, origin: b.origin, size: b.size))
+            let host = NSHostingView(rootView: OverlayRootView(model: model, displayID: id, origin: b.origin, size: b.size))
             p.contentView = host
             p.orderFrontRegardless()
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
@@ -287,16 +301,33 @@ public final class OverlayController {
 
     func step() {
         let pointer = Displays.pointer
-        model.advance(pointer: pointer)
-        drawing.step(pointer: pointer, now: model.pose.time)
-        // Clicks pass through except over a pill.
-        let pill = model.pillRect?.insetBy(dx: -2, dy: -2)
-        // The pill takes clicks once the pointer reaches it, so drive mode
-        // treats it as a window on top even while the panel lets clicks through.
-        OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])
+        let modelActive = model.needsAnimationFrame
+        if modelActive || model.needsPoseSettle {
+            model.advance(pointer: pointer)
+        }
+        let drawingActive = !drawing.store.items.isEmpty || !drawing.store.lastMoved.isEmpty
+        if drawingActive || wasDrawingActive {
+            drawing.step(pointer: pointer, now: modelActive ? model.pose.time : BuddyModel.now)
+            wasDrawingActive = drawingActive
+        }
+        // Clicks pass through except over a visible pill.
+        let pill = Self.activePillRect(for: model)
+        if pill != lastPillRect {
+            lastPillRect = pill
+            // The pill takes clicks once the pointer reaches it, so drive mode
+            // treats it as a window on top even while the panel lets clicks through.
+            OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])
+        }
         let overPill = pill?.contains(pointer) ?? false
         for p in panels where p.ignoresMouseEvents == overPill {
             p.ignoresMouseEvents = !overPill
         }
+    }
+
+    static func activePillRect(for model: BuddyModel) -> CGRect? {
+        guard model.visible,
+              model.confirm != nil || (model.state != .idle && !model.labelText.isEmpty),
+              let rect = model.pillRect, !rect.isEmpty else { return nil }
+        return rect.insetBy(dx: -2, dy: -2)
     }
 }

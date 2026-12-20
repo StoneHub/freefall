@@ -59,12 +59,18 @@ public enum OnDeviceSpeechError: Error, Equatable {
     case notOnDevice
     case noAudio
     case nothingHeard
+    case timedOut
 }
 
 /// The real recognizer. Tests use a fake: nothing here touches the microphone,
 /// and recognition only runs on audio push to talk already recorded.
 public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
-    public init() {}
+    public static let defaultTimeout: TimeInterval = 8.0
+    public let timeout: TimeInterval
+
+    public init(timeout: TimeInterval = AppleOnDeviceSpeech.defaultTimeout) {
+        self.timeout = timeout
+    }
 
     public func supportsOnDevice(_ locale: Locale) -> Bool {
         SFSpeechRecognizer(locale: locale)?.supportsOnDeviceRecognition ?? false
@@ -111,19 +117,80 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
         let request = Self.request()
         request.append(buffer)
         request.endAudio()
-        let once = Once()
-        return try await withCheckedThrowingContinuation { c in
-            _ = recognizer.recognitionTask(with: request) { result, error in
+        return try await Self.awaitRecognition(timeout: timeout) { finish in
+            let task = recognizer.recognitionTask(with: request) { result, error in
                 if let error {
-                    if once.take() { c.resume(throwing: error) }
+                    finish(.failure(error))
                 } else if let result, result.isFinal {
                     let text = result.bestTranscription.formattedString
-                    if once.take() {
-                        if text.isEmpty { c.resume(throwing: OnDeviceSpeechError.nothingHeard) } else { c.resume(returning: text) }
+                    if text.isEmpty {
+                        finish(.failure(OnDeviceSpeechError.nothingHeard))
+                    } else {
+                        finish(.success(text))
                     }
                 }
             }
+            return { task.cancel() }
         }
+    }
+
+    /// Runs a recognition callback with a timeout, retaining the cancel handle
+    /// until either completion or timeout and resuming the continuation once.
+    static func awaitRecognition(
+        timeout: TimeInterval,
+        start: (@escaping (Result<String, Error>) -> Void) -> () -> Void
+    ) async throws -> String {
+        let once = Once()
+        let holder = RecognitionTaskHolder()
+        return try await withCheckedThrowingContinuation { c in
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+            timer.schedule(deadline: .now() + max(0, timeout))
+            timer.setEventHandler {
+                holder.cancel()
+                if once.take() {
+                    c.resume(throwing: OnDeviceSpeechError.timedOut)
+                }
+            }
+            timer.resume()
+
+            let cancel = start { result in
+                guard once.take() else { return }
+                timer.cancel()
+                holder.release()
+                c.resume(with: result)
+            }
+            holder.retain(cancel)
+        }
+    }
+}
+
+/// Retains the active recognition task's cancel handle until completion or timeout.
+final class RecognitionTaskHolder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelFn: (() -> Void)?
+    private var cancelled = false
+
+    func retain(_ cancel: @escaping () -> Void) {
+        lock.lock()
+        let cancelNow = cancelled
+        if !cancelNow { cancelFn = cancel }
+        lock.unlock()
+        if cancelNow { cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let fn = cancelFn
+        cancelFn = nil
+        lock.unlock()
+        fn?()
+    }
+
+    func release() {
+        lock.lock()
+        cancelFn = nil
+        lock.unlock()
     }
 }
 

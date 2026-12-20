@@ -19,7 +19,7 @@ import SwiftUI
 //                                     and dark); needs no visible screen
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    let state = AppState.shared
+    let state: AppState
     var statusItem: NSStatusItem?
     let popover = NSPopover()
     var windows: [String: NSWindow] = [:]
@@ -29,10 +29,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The command box as a floating window, when the menu-bar icon cannot hold the popover.
     var commandPanel: NSPanel?
     private var indicatorObserver: AnyCancellable?
+    /// Monotonic timestamp of the last AppKit `.transient` popover close, used to
+    /// suppress a same-click reopen bounce.
+    var lastTransientPopoverClose: TimeInterval?
+    /// True while our own code is closing `popover`, so `popoverWillClose` does not
+    /// record a `.transient` close timestamp.
+    private var closingPopoverProgrammatically = false
+    /// Injectable monotonic clock (defaults to `ProcessInfo.processInfo.systemUptime`) for tests.
+    var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// "Check for Updates…" or turns on the daily check.
     var updates: UpdateController?
     let updateItem = NSMenuItem(title: "Check for Updates…", action: nil, keyEquivalent: "")
+
+    init(state: AppState = .shared) {
+        self.state = state
+        super.init()
+    }
 
     /// An accessory app shows no menu bar, but AppKit still finds the editing shortcuts
     /// (Cmd+V, Cmd+C, Cmd+A, Cmd+Z) through the main menu's key equivalents. Without one,
@@ -70,18 +83,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
-            self?.popover.performClose(nil)
+            self?.closePopoverProgrammatically()
             u?.menuAction()
         }
         updates = u
         installMenu()
         u.start()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = StatusIcon.image(running: false)
-        item.button?.target = self
-        item.button?.action = #selector(togglePopover)
-        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        item.button?.setAccessibilityLabel("Freefall")
+        configureStatusItem(item)
         statusItem = item
 
         popover.behavior = .transient
@@ -104,7 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         state.hideCommandBox = { [weak self] in
-            self?.popover.performClose(nil)
+            self?.closePopoverProgrammatically()
             self?.commandPanel?.orderOut(nil)
         }
         state.revealCommandBox = { [weak self] in
@@ -144,6 +153,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return false
     }
 
+    /// Sets up the icon-only status item and its mouse-down click handler.
+    func configureStatusItem(_ item: NSStatusItem) {
+        item.length = NSStatusItem.squareLength
+        item.button?.image = StatusIcon.image(running: false)
+        item.button?.title = ""
+        item.button?.imagePosition = .imageOnly
+        item.button?.target = self
+        item.button?.action = #selector(togglePopover)
+        // Fire on mouseDown (like native macOS menu-bar items) so a small
+        // pointer drift before mouseUp never drops a click and a transient
+        // popover close on mouseDown cannot race a slow mouseUp release.
+        item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        item.button?.setAccessibilityLabel("Freefall")
+    }
+
+    func closePopoverProgrammatically(animated: Bool = true) {
+        lastTransientPopoverClose = nil
+        guard popover.isShown else { return }
+        closingPopoverProgrammatically = true
+        let wasAnimating = popover.animates
+        if !animated { popover.animates = false }
+        popover.close()
+        if !animated { popover.animates = wasAnimating }
+        closingPopoverProgrammatically = false
+        lastTransientPopoverClose = nil
+    }
+
     /// The command box: the popover under the menu-bar icon when the icon is
     /// on screen and clear of the notch, else a floating window (CommandBox).
     func openCommandBox() {
@@ -157,9 +193,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// (under the menu bar, behind the notch, past an edge), the floating
     /// window opens on that screen instead (public #1007, #854).
     func showCommandBox() {
-        guard !popover.isShown else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if popover.isShown {
+            if let pw = popover.contentViewController?.view.window,
+               pw.isOnActiveSpace, pw.occlusionState.contains(.visible) {
+                pw.makeKeyAndOrderFront(nil)
+                return
+            }
+            // Stale popover stuck on another Space or occluded: close and reopen here.
+            closePopoverProgrammatically(animated: false)
+        }
         if let p = commandPanel, p.isVisible {  // already open, maybe because the popover did not fit
-            p.makeKeyAndOrderFront(nil)
+            showCommandPanel()
             return
         }
         guard commandBoxPresentation == .popover, let b = statusItem?.button, let screen = b.window?.screen else {
@@ -169,6 +214,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         commandPanel?.close()
         popover.contentViewController = commandView(on: screen).makeController()
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
+        if popover.isShown {
+            popover.contentViewController?.view.window?.makeKey()
+        } else {
+            showCommandPanel(on: screen)
+        }
     }
 
     func commandView(on screen: NSScreen) -> PopoverView {
@@ -192,6 +242,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         keepPopoverOnScreen()
     }
 
+    func popoverWillClose(_ notification: Notification) {
+        if !closingPopoverProgrammatically {
+            lastTransientPopoverClose = clock()
+        }
+    }
+
     func popoverDidClose(_ notification: Notification) {
         popoverWatch.forEach(NotificationCenter.default.removeObserver)
         popoverWatch = []
@@ -205,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
               let screen = w.screen ?? statusItem?.button?.window?.screen else { return }
         let content = w.convertToScreen(v.convert(v.bounds, to: nil))
         if CommandBox.fits(content, in: screen.visibleFrame) { return }
-        popover.performClose(nil)
+        closePopoverProgrammatically()
         showCommandPanel(on: screen)
     }
 
@@ -236,16 +292,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// another app is in front.
     func showCommandPanel(on screen: NSScreen? = nil) {
         NSApp.activate(ignoringOtherApps: true)
-        popover.performClose(nil)
-        if let p = commandPanel, p.isVisible, screen == nil || p.screen == screen {
+        closePopoverProgrammatically()
+        let screens = NSScreen.screens
+        let pointer = CommandBox.visibleFrame(at: NSEvent.mouseLocation, screens: screens.map { ($0.frame, $0.visibleFrame) })
+        guard let targetScreen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
+        if let p = commandPanel, p.isVisible, p.screen == targetScreen {
+            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            // `.moveToActiveSpace` only moves a window onto the current Space when
+            // ordered in from ordered-out; an already-visible panel on another Space
+            // would stay stranded there without `orderOut` first.
+            if !p.isOnActiveSpace { p.orderOut(nil) }
+            let inside = CommandBox.clamped(p.frame, to: targetScreen.visibleFrame)
+            if inside != p.frame { p.setFrame(inside, display: true) }
             p.makeKeyAndOrderFront(nil)
             return
         }
         commandPanel?.close()
-        let screens = NSScreen.screens
-        let pointer = CommandBox.visibleFrame(at: NSEvent.mouseLocation, screens: screens.map { ($0.frame, $0.visibleFrame) })
-        guard let screen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
-        let host = NSHostingController(rootView: commandView(on: screen).background(P.surface))
+        let host = NSHostingController(rootView: commandView(on: targetScreen).background(P.surface))
         host.sizingOptions = [.preferredContentSize]
         host.view.setFrameSize(host.preferredContentSize)  // placed from its real size, as the popover
         let p = NSPanel(contentViewController: host)
@@ -258,14 +321,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         p.isReleasedWhenClosed = false
         p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         p.setAccessibilityLabel("Freefall command box")
-        p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: screen.visibleFrame))
+        p.setFrameOrigin(CommandBox.floatingOrigin(size: p.frame.size, visibleFrame: targetScreen.visibleFrame))
         stopPanelWatch()
+        let fallbackVisible = targetScreen.visibleFrame
         let center = NotificationCenter.default
         panelWatch = [
             center.addObserver(forName: NSWindow.didResizeNotification, object: p, queue: .main) { [weak p] _ in
                 MainActor.assumeIsolated {
                     guard let p else { return }
-                    let inside = CommandBox.clamped(p.frame, to: (p.screen ?? screen).visibleFrame)
+                    let inside = CommandBox.clamped(p.frame, to: p.screen?.visibleFrame ?? fallbackVisible)
                     if inside != p.frame { p.setFrame(inside, display: true) }
                 }
             },
@@ -333,42 +397,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
     }
 
-    /// "Screen → OpenAI" next to the icon while frames stream, with the full
-    /// sentence as tooltip and accessibility label; the bare icon otherwise.
+    /// Always icon-only in the menu bar; the full sharing sentence stays in
+    /// the hover tooltip and accessibility label so the bar never overflows.
     func refreshIndicator() {
         guard let item = statusItem, let b = item.button else { return }
         let activity = state.menuBarActivity
+        item.length = NSStatusItem.squareLength
         b.image = StatusIcon.image(running: activity.isActive)
+        b.title = ""
+        b.imagePosition = .imageOnly
         let label = activity.displayLabel
         let word = label == .idle ? "" : ", \(label.word)"
         if state.status == .connected {
-            item.length = NSStatusItem.variableLength
-            b.imagePosition = .imageLeading
-            b.title = " " + state.menuBarTitle
             b.toolTip = "\(state.sendingText). Hold \(state.companion.talk.display) to talk."
             b.setAccessibilityLabel("Freefall\(word). \(state.sendingText)")
         } else {
-            item.length = NSStatusItem.squareLength
-            b.title = ""
-            b.imagePosition = .imageOnly
             b.toolTip = "Freefall: hold \(state.companion.talk.display) to talk. Not sending anything."
             b.setAccessibilityLabel("Freefall\(word)")
         }
     }
 
+    func currentToggleAction() -> CommandBox.ToggleAction {
+        let pw = popover.contentViewController?.view.window
+        let transientCloseAge = lastTransientPopoverClose.map { clock() - $0 }
+        let p = commandPanel
+        return CommandBox.toggleAction(
+            popoverShown: popover.isShown,
+            popoverOnActiveSpace: pw?.isOnActiveSpace ?? false,
+            popoverVisibleOnScreen: pw?.occlusionState.contains(.visible) ?? false,
+            panelVisible: p?.isVisible ?? false,
+            panelIsKey: p?.isKeyWindow ?? false,
+            panelOnActiveSpace: p?.isOnActiveSpace ?? false,
+            panelVisibleOnScreen: p?.occlusionState.contains(.visible) ?? false,
+            transientCloseAge: transientCloseAge
+        )
+    }
+
     @objc func togglePopover() {
         guard let b = statusItem?.button else { return }
-        if let e = NSApp.currentEvent, e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
-            popover.performClose(nil)
+        if let e = NSApp.currentEvent,
+           e.type == .rightMouseDown || e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
+            closePopoverProgrammatically()
+            lastTransientPopoverClose = nil
             statusMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height + 4), in: b)
             return
         }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else if let p = commandPanel, p.isVisible {
-            p.close()
-        } else {
-            showCommandBox()
+        switch currentToggleAction() {
+        case .closePopover:
+            closePopoverProgrammatically()
+        case .closePanel:
+            commandPanel?.close()
+        case .ignore:
+            // Consume the bounce guard so an immediate second click opens cleanly.
+            lastTransientPopoverClose = nil
+        case .open:
+            lastTransientPopoverClose = nil
+            openCommandBox()
         }
     }
 
@@ -406,7 +490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func show(_ name: String) {
-        popover.performClose(nil)
+        closePopoverProgrammatically()
         if let w = windows[name] {
             w.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)

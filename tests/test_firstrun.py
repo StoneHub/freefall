@@ -138,6 +138,29 @@ def test_serve_dictates_with_deepseek_only_when_it_is_the_planner(monkeypatch):
     assert cfg.stt == Config().stt
 
 
+def test_serve_falls_back_to_gemini_stt_when_openai_key_missing(monkeypatch):
+    _clear_keys(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "gem-secret-key")
+    cfg = Config(provider="anthropic:claude-haiku-5-5", decider="local")
+    notes = serve_notes(cfg)
+    assert cfg.stt == "gemini:gemini-2.5-flash"
+    assert any("gemini:gemini-2.5-flash" in n for n in notes)
+    # Explicit stt choice is never silently rerouted to Gemini.
+    named = Config(provider="anthropic:claude-haiku-5-5", decider="local", named=frozenset({"stt"}))
+    serve_notes(named)
+    assert named.stt == "off"
+    # DeepSeek planner still prefers deepseek:asr over Gemini when both keys exist.
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-key")
+    ds = Config(provider="deepseek:deepseek-flash", decider="local")
+    serve_notes(ds)
+    assert ds.stt == "deepseek:asr"
+    # OpenAI key keeps the default OpenAI STT.
+    monkeypatch.setenv("OPENAI_API_KEY", "oa-key")
+    oa = Config(provider="anthropic:claude-haiku-5-5", decider="local")
+    serve_notes(oa)
+    assert oa.stt == Config().stt
+
+
 def test_serve_says_where_the_key_came_from(monkeypatch):
     _clear_keys(monkeypatch)
     monkeypatch.setenv("OPENROUTER_API_KEY", FAKE_OR_KEY)

@@ -201,6 +201,13 @@ public final class Executor {
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
     public var frontmostWait: Double = 0.5
+    /// How long drive mode waits for an opened app to become frontmost.
+    public var openFrontmostWait: Double = 0.8
+    /// Fallback activation when `NSWorkspace` leaves an app behind on drive `open`.
+    /// Replaceable in tests.
+    public var activateAppAX: (pid_t) -> Bool = { pid in
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue) == .success
+    }
     /// How long `axType` polls `AXValue` after an AX write returns success, so
     /// asynchronous AX trees (Chromium/Electron `contenteditable`) settle before
     /// falling back to key events (which would otherwise insert a duplicate copy).
@@ -828,9 +835,16 @@ public final class Executor {
             }
         }
         var observed = ["open": kind]
-        if mode == .drive, case .app(let path) = target, let pid = runningPID(path),
-           let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
-            observed["opened_app"] = app.localizedName
+        if mode == .drive, case .app(let path) = target, let pid = runningPID(path) {
+            if !waitFrontmost(pid, timeout: openFrontmostWait) {
+                _ = activateAppAX(pid)
+                if !waitFrontmost(pid, timeout: min(openFrontmostWait, 0.4)) {
+                    return ExecOutcome(ok: false, error: "open_not_frontmost: \(name) did not come to front", via: "workspace")
+                }
+            }
+            if let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
+                observed["opened_app"] = app.localizedName
+            }
         }
         return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
     }
@@ -1015,8 +1029,8 @@ public final class Executor {
         return execute(.type(text: text), mapping: mapping)  // keys to the focused field
     }
 
-    func waitFrontmost(_ pid: pid_t) -> Bool {
-        let deadline = Date().addingTimeInterval(frontmostWait)
+    func waitFrontmost(_ pid: pid_t, timeout: Double? = nil) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout ?? frontmostWait)
         while true {
             if frontmostPID() == pid { return true }
             if !(Date() < deadline) { return false }  // `<` only: see #1167

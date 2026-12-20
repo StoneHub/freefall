@@ -153,6 +153,7 @@ public struct LabelPill: View {
     }
 
     public var body: some View {
+        let finished = state == .paused || state == .done || state == .error
         HStack(spacing: 7) {
             Circle().fill(state.dot).frame(width: 6, height: 6)
                 .opacity(state == .listening ? 0.55 + 0.45 * cos(2 * .pi * time / 1.2) : 1)
@@ -160,12 +161,16 @@ public struct LabelPill: View {
             Button(action: onStop) {
                 ZStack {
                     Circle().fill(Theme.Palette.ink.opacity(0.10))
-                    RoundedRectangle(cornerRadius: 1.5).fill(Theme.Palette.ink).frame(width: 7, height: 7)
+                    if finished {
+                        Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(Theme.Palette.ink)
+                    } else {
+                        RoundedRectangle(cornerRadius: 1.5).fill(Theme.Palette.ink).frame(width: 7, height: 7)
+                    }
                 }
                 .frame(width: 18, height: 18)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Stop task")
+            .accessibilityLabel(finished ? "Dismiss" : "Stop task")
         }
         .padding(.leading, 10)
         .padding(.trailing, 4)
@@ -302,7 +307,7 @@ public struct SpeechBubble: View {
             Text(shown)
                 .font(Theme.Typography.bubble)
                 .foregroundStyle(bubble.style == .transcript ? Theme.Palette.ink2 : Theme.Palette.ink)
-            if bubble.style == .transcript {
+            if bubble.style == .transcript && bubble.streaming {
                 Rectangle().fill(Theme.Palette.canopy).frame(width: 1.5, height: 15)
                     .opacity(time.truncatingRemainder(dividingBy: 1) < 0.5 ? 1 : 0)
             }

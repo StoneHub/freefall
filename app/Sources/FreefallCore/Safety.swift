@@ -101,8 +101,9 @@ public struct InputArbiter: Sendable {
     /// Straight-line travel (points) from the oldest motion event inside the
     /// window to the newest one before motion counts; 0 = any distance.
     /// Without locations on the events the count alone decides.
-    public var minTravel = 0.0
+    public var minTravel = 28.0
     private var moves: [(time: Double, x: Double?, y: Double?)] = []
+    private var motionGraceUntil = 0.0
     public private(set) var lastUserInput: Double?
     /// Modifier state from the last untagged `flagsChanged` event that
     /// carried one; nothing held at start.
@@ -117,6 +118,14 @@ public struct InputArbiter: Sendable {
         apply(tolerance)
     }
 
+    /// Clear buffered pointer motion and ignore `mouseMove` events (never
+    /// clicks, keys, scrolls, drags, or Esc) until `graceUntil` on the
+    /// session clock.
+    public mutating func resetMotion(graceUntil: Double = 0) {
+        moves.removeAll()
+        motionGraceUntil = graceUntil
+    }
+
     /// Ignore the upcoming release of `modifiers` that are currently held
     /// (e.g. the push-to-talk shortcut's modifier key released right after
     /// the main key). Pressing any new modifier, or releasing a modifier
@@ -125,8 +134,8 @@ public struct InputArbiter: Sendable {
         ignoredReleaseMask |= modifiers & lastFlags
     }
 
-    /// Use the motion rule of `t`. `.standard` is the rule above with its
-    /// defaults (3 events in 0.25 s, any distance).
+    /// Use the motion rule of `t`. `.standard` is the default (3 events in
+    /// 0.25 s covering at least 28 points).
     public mutating func apply(_ t: PointerTolerance) {
         moveThreshold = t.moveThreshold
         moveWindow = t.moveWindow
@@ -136,6 +145,7 @@ public struct InputArbiter: Sendable {
 
     public mutating func observe(_ e: ObservedInput, agentBusy: Bool) -> Decision {
         if e.isOurs { return .ignore }
+        if e.kind == .mouseMove, e.time < motionGraceUntil { return .ignore }
         if e.kind == .flagsChanged, let f = e.flags {
             let prev = lastFlags
             lastFlags = f
@@ -177,9 +187,9 @@ public struct InputArbiter: Sendable {
 /// Gamepad and assistive pointers (head pointers, joysticks, eye trackers)
 /// drift and jitter by themselves, which Standard can read as a takeover.
 ///
-/// - `standard` (default): 3 motion events within 0.25 s, any distance:
-///   exactly the rule before this setting existed.
-/// - `sensitive`: 2 motion events within 0.25 s.
+/// - `standard` (default): 3 motion events within 0.25 s covering at least
+///   28 points in a straight line, so trackpad micro-bumps do not stop a task.
+/// - `sensitive`: 2 motion events within 0.25 s, any distance.
 /// - `assistive`: 3 motion events within 0.5 s that also travel at least
 ///   48 points in a straight line, so drift and jitter in place never stop a
 ///   task while a deliberate move (about 100 points a second or faster) does.
@@ -193,7 +203,13 @@ public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
 
     public var moveThreshold: Int { self == .sensitive ? 2 : 3 }
     public var moveWindow: Double { self == .assistive ? 0.5 : 0.25 }
-    public var minTravel: Double { self == .assistive ? 48 : 0 }
+    public var minTravel: Double {
+        switch self {
+        case .sensitive: return 0
+        case .standard: return 28
+        case .assistive: return 48
+        }
+    }
 
     public var title: String {
         switch self {

@@ -151,6 +151,7 @@ import Testing
         for mode in [InputMode.dryRun, .drive] {
             let other = executor(mode, opens: opens)
             other.runningPID = { _ in 4242 }
+            other.frontmostPID = { 4242 }
             #expect(other.execute(.open(target: "Safari"), mapping: nil).ok && other.lastPID == nil)
         }
     }
@@ -271,7 +272,7 @@ import Testing
         tap.tolerance = .assistive
         #expect(tap.arbiter.minTravel == 48 && tap.arbiter.moveWindow == 0.5)
         tap.tolerance = .standard
-        #expect(tap.arbiter.minTravel == 0 && tap.arbiter.moveWindow == 0.25 && tap.arbiter.moveThreshold == 3)
+        #expect(tap.arbiter.minTravel == 28 && tap.arbiter.moveWindow == 0.25 && tap.arbiter.moveThreshold == 3)
     }
 
     @Test func tapReadsThePointerLocation() {

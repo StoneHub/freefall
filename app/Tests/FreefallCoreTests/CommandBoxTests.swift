@@ -180,3 +180,45 @@ private func floating(_ size: CGSize, on visible: CGRect) -> CGRect {
     #expect(!ShortcutRules.allowed(Shortcut(keyCode: 53, modifiers: [.control]), others: []))  // Esc
     #expect(!ShortcutRules.allowed(Shortcut("cmd+space")!, others: []))  // Spotlight
 }
+
+@Test func toggleActionOnlyClosesFrontmostVisibleCommandBoxAndIgnoresTransientBounce() {
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: false, panelIsKey: false, panelOnActiveSpace: false
+    ) == .open)
+    #expect(CommandBox.toggleAction(
+        popoverShown: true, popoverOnActiveSpace: true, popoverVisibleOnScreen: true,
+        panelVisible: false, panelIsKey: false, panelOnActiveSpace: false
+    ) == .closePopover)
+    #expect(CommandBox.toggleAction(
+        popoverShown: true, popoverOnActiveSpace: false, popoverVisibleOnScreen: true,
+        panelVisible: false, panelIsKey: false, panelOnActiveSpace: false
+    ) == .open)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: true, panelIsKey: true,
+        panelOnActiveSpace: true, panelVisibleOnScreen: true
+    ) == .closePanel)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: true, panelIsKey: false,
+        panelOnActiveSpace: true, panelVisibleOnScreen: true
+    ) == .open)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: true, panelIsKey: true,
+        panelOnActiveSpace: false, panelVisibleOnScreen: true
+    ) == .open)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: true, panelIsKey: true,
+        panelOnActiveSpace: true, panelVisibleOnScreen: false
+    ) == .open)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: false, panelIsKey: false, panelOnActiveSpace: false,
+        transientCloseAge: 0.05
+    ) == .ignore)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: false, panelIsKey: false, panelOnActiveSpace: false,
+        transientCloseAge: -0.1
+    ) == .open)
+    #expect(CommandBox.toggleAction(
+        popoverShown: false, panelVisible: false, panelIsKey: false, panelOnActiveSpace: false,
+        transientCloseAge: 0.30
+    ) == .open)
+}

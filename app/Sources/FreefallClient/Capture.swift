@@ -175,7 +175,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let s = SCStream(filter: filter, configuration: configuration(for: display), delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        if stopped { throw Self.stoppedError }
+        if stopped { stop(); throw Self.stoppedError }
         try await s.startCapture()
         stream = s
         lastRegionCheck = clock.now()
@@ -451,6 +451,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
             }
         }
+    }
+
+    deinit {
+        if let o = drawObserver { NotificationCenter.default.removeObserver(o) }
     }
 
     public func stop() {
