@@ -297,6 +297,7 @@ public struct SpeechBubble: View {
 
     public var body: some View {
         let shown = String(bubble.text.prefix(bubble.visible(at: time)))
+        let opacity = bubble.opacity(at: time)
         HStack(spacing: 1) {
             Text(shown)
                 .font(Theme.Typography.bubble)
@@ -313,8 +314,8 @@ public struct SpeechBubble: View {
         .padding(.leading, 12 + (tailOnLeft ? 8 : 0))
         .padding(.trailing, 12 + (tailOnLeft ? 0 : 8))
         .floatingSurface(BubbleShape(tailOnLeft: tailOnLeft), material: .regularMaterial)
-        .opacity(bubble.opacity(at: time))
-        .offset(y: -4 * (1 - bubble.opacity(at: time)))
+        .opacity(opacity)
+        .offset(y: -4 * (1 - opacity))
         .accessibilityHidden(true)
     }
 }
