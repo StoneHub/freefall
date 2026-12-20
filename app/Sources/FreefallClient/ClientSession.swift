@@ -1404,11 +1404,11 @@ public final class ClientSession {
             finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
             return
         }
-        // inspect posts no input, and the brain cuts its zoom from the turn's
-        // own frame: a screen that changed since is not a reason to fail it
-        // (public #938).
+        // inspect and overlay drawings/points post no input: a changed screen
+        // (including Freefall's own previous stroke) cannot make them act on
+        // the wrong control (public #938).
         let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
+        if !readsItsFrame, !command.isShow, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
             finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }

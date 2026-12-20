@@ -39,6 +39,14 @@ def test_a_changed_screen_does_not_make_inspect_stale():
     # The same frames make a click stale: the setup is the #938 case.
     assert stale(parse_line("click 250 120"), old, new, now)
     assert not stale(parse_line("inspect 250 120 88 60"), old, new, now)
+    # Drawings post no input and must never be rejected by a changed screen (including prior strokes).
+    for line in (
+        "circle 250 120 20 color=yellow",
+        "arrow 250 120 200 180",
+        "stroke 100 100 150 120 200 100",
+        "pen 100 100 20 10 20 -10 speed=normal",
+    ):
+        assert not stale(parse_line(line), old, new, now), line
 
 
 def test_a_failed_inspect_is_feedback_and_the_turn_goes_on(monkeypatch):

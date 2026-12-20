@@ -85,8 +85,8 @@ READS_ITS_FRAME = frozenset({"inspect"})
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
-    if cmd.verb in READS_ITS_FRAME:
-        return False  # posts no input; its zoom comes from the turn's own frame (public #938)
+    if cmd.verb in READS_ITS_FRAME or cmd.verb in draw.ALL_DRAW_VERBS:
+        return False  # posts no input; drawings never act on apps and must not stale-reject each other
     point = target(cmd, frame)
     if not point or latest is frame or now - frame.t <= 1.5:
         return False
