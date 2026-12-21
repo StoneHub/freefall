@@ -766,6 +766,10 @@ class LiveAgent:
             "ok": ok,
             "ms": ms,
         }
+        if result.get("targets"):
+            tool_fields["targets"] = _safe_log_value(result["targets"])
+        if result.get("done"):
+            tool_fields["done"] = _safe_log_value(result["done"])
         if result.get("error"):
             tool_fields["error"] = redact(str(result["error"]))[:200]
         self._log("live_tool", **tool_fields)
