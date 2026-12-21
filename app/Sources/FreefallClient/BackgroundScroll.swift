@@ -95,8 +95,10 @@ struct AXScrollWebArea {
     var deadlineSeconds: TimeInterval = 1.5
 
     /// Picks the first candidate just past the viewport edge in the requested
-    /// direction. Handles Chromium's clamped edge coordinates (where off-screen
-    /// elements report `minY == viewport.maxY`).
+    /// direction (assuming `candidates` is in forward top-to-bottom /
+    /// left-to-right DOM order). Handles Chromium's clamped edge coordinates
+    /// where off-screen elements tie at `minY == viewport.maxY` (scroll down
+    /// picks the first tied element; scroll up picks the last tied element).
     static func pickCandidate(
         from candidates: [AXScrollCandidate],
         viewport: CGRect,
@@ -107,23 +109,40 @@ struct AXScrollWebArea {
         let eligible = candidates.filter(\.canScrollToVisible)
         let tolerance: CGFloat = 1.0
         switch (axis, deltaPx > 0) {
-        case (.y, true):  // scroll down -> first element below viewport bottom
+        case (.y, true):  // scroll down -> first element below viewport bottom (ties keep first)
             return eligible
                 .filter { $0.frame.minY >= viewport.maxY - tolerance || $0.frame.maxY > viewport.maxY + tolerance }
                 .min { $0.frame.minY < $1.frame.minY }
-        case (.y, false): // scroll up -> last element above viewport top
+        case (.y, false): // scroll up -> last element above viewport top (ties keep last)
             return eligible
                 .filter { $0.frame.maxY <= viewport.minY + tolerance || $0.frame.minY < viewport.minY - tolerance }
-                .max { $0.frame.maxY < $1.frame.maxY }
-        case (.x, true):  // scroll right -> first element past viewport right
+                .max { $0.frame.maxY <= $1.frame.maxY }
+        case (.x, true):  // scroll right -> first element past viewport right (ties keep first)
             return eligible
                 .filter { $0.frame.minX >= viewport.maxX - tolerance || $0.frame.maxX > viewport.maxX + tolerance }
                 .min { $0.frame.minX < $1.frame.minX }
-        case (.x, false): // scroll left -> last element past viewport left
+        case (.x, false): // scroll left -> last element past viewport left (ties keep last)
             return eligible
                 .filter { $0.frame.maxX <= viewport.minX + tolerance || $0.frame.minX < viewport.minX - tolerance }
-                .max { $0.frame.maxX < $1.frame.maxX }
+                .max { $0.frame.maxX <= $1.frame.maxX }
         }
+    }
+
+    /// Walks a tree in forward pre-order (first child first), bounded by `maxNodes`.
+    /// Forward order is essential for Chromium/Electron: off-screen elements tie
+    /// at the clamped viewport edge, so reverse traversal picks the page footer.
+    static func traverseForward<Node>(
+        roots: [Node],
+        maxNodes: Int,
+        children: (Node) -> [Node]
+    ) -> [Node] {
+        var out: [Node] = []
+        var stack = Array(roots.reversed())
+        while let n = stack.popLast(), out.count < maxNodes {
+            out.append(n)
+            stack.append(contentsOf: children(n).reversed())
+        }
+        return out
     }
 
     /// Invokes `AXScrollToVisible` repeatedly until the reference element has
@@ -248,7 +267,7 @@ extension AXScrollArea {
 }
 
 extension AXScrollWebArea {
-    static func live(from hit: AXNode, maxDepth: Int = 12, maxNodes: Int = 250) -> AXScrollWebArea? {
+    static func live(from hit: AXNode, maxDepth: Int = 12, maxNodes: Int = 1000) -> AXScrollWebArea? {
         var current: AXNode? = hit
         var webArea: AXNode?
         for _ in 0..<maxDepth {
@@ -262,17 +281,10 @@ extension AXScrollWebArea {
         guard let root = webArea, let viewport = root.frame, !viewport.isEmpty else { return nil }
 
         func collectCandidates() -> [(AXNode, CGRect)] {
-            var out: [(AXNode, CGRect)] = []
-            var stack = root.children
-            var seen = 0
-            while let n = stack.popLast(), seen < maxNodes {
-                seen += 1
-                if let f = n.frame, !f.isEmpty {
-                    out.append((n, f))
-                }
-                stack.append(contentsOf: n.children)
+            traverseForward(roots: root.children, maxNodes: maxNodes, children: \.children).compactMap { n in
+                guard let f = n.frame, !f.isEmpty else { return nil }
+                return (n, f)
             }
-            return out
         }
 
         // Capture a stable reference element currently inside the viewport.
