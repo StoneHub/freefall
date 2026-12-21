@@ -458,6 +458,10 @@ public final class Executor {
             }
         case .press(let keys) where keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
+        case .scroll(_, _, let dx, let dy):
+            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+                if let out = axScroll(hit, dx: dx, dy: dy, planned: planned, cursor: p) { return out }
+            }
         default:
             break
         }
@@ -685,6 +689,28 @@ public final class Executor {
         let t = clock.now()
         guard f.perform(action) else { return nil }
         return ExecOutcome(ok: true, via: "ax-confirm", postedAt: t, observed: f.summary, planned: planned)
+    }
+
+    /// Scroll a background window via Accessibility scroll bar or `AXScrollToVisible` (#2673).
+    /// When at least one axis is handled by AX, never replay the full wheel event.
+    func axScroll(_ hit: AXNode, dx: Int, dy: Int, planned: [OSEvent], cursor: CGPoint) -> ExecOutcome? {
+        let t = clock.now()
+        let result = BackgroundScroll.perform(
+            dx: dx,
+            dy: dy,
+            scrollArea: AXScrollArea.live(from: hit),
+            webArea: AXScrollWebArea.live(from: hit),
+            now: { self.clock.now() }
+        )
+        guard result.handled else { return nil }
+        var observed: [String: String] = [
+            "role": hit.role,
+            "scroll_axes": result.movedAxes.map(\.rawValue).joined(separator: ","),
+        ]
+        if !result.skippedAxes.isEmpty {
+            observed["scroll_skipped_axes"] = result.skippedAxes.map(\.rawValue).joined(separator: ",")
+        }
+        return ExecOutcome(ok: true, via: "ax-scroll", postedAt: t, observed: observed, planned: planned, cursor: cursor)
     }
 
     // MARK: - open "name"
