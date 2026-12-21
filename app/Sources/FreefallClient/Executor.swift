@@ -93,6 +93,21 @@ public final class Executor {
         return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
     }
 
+    /// System-wide Accessibility hit-test: returns the PID of the app that
+    /// WindowServer routes a click at `point` to, skipping third-party
+    /// click-through overlays (`ignoresMouseEvents = true`). Fails closed
+    /// (`nil`) on any AX error. Replaceable in tests.
+    public var systemHitPID: (CGPoint) -> pid_t? = { point in
+        AXNode.systemWide.element(at: point)?.pid
+    }
+
+    /// The target app's PID for Private Drive hit-test verification.
+    /// Replaceable in tests.
+    public lazy var clickTargetPID: () -> pid_t? = { [unowned self] in
+        if let bound = self.boundTarget() { return bound.pid }
+        return self.targetApp.flatMap { Apps.find($0)?.processIdentifier }
+    }
+
     /// The windows a HID click can land on, front to back, from
     /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
     /// floating panels, banners, the Dock, menus and popovers count like any
@@ -104,7 +119,8 @@ public final class Executor {
     static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
                            ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
         var out = ownTakingClicks.map {
-            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "Freefall")
+            StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height),
+                          isTarget: false, owner: "Freefall", isOwnBlocking: true)
         }
         for w in info {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
@@ -115,6 +131,52 @@ public final class Executor {
                                      isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
         }
         return out
+    }
+
+    /// Checks every pointer/scroll point in `planned` against `stack`.
+    /// `CGWindowListCopyWindowInfo` does not expose `ignoresMouseEvents`, so
+    /// third-party click-through overlays (screen HUDs, Dock's desktop window,
+    /// other overlay apps) appear as opaque blockers in `stack`.
+    /// When a non-target window covers a point that also lies inside a target
+    /// window, cross-check `systemHitPID`: allow the point only when no
+    /// protected blocker (`isOwnBlocking` or `"Window Server"`) covers the
+    /// point above the target and WindowServer routes the hit directly to
+    /// `targetPID`. Any AX error (`nil`) fails closed.
+    static func firstOffTarget(
+        _ planned: [OSEvent],
+        stack: [StackedWindow],
+        pointer: (x: Double, y: Double),
+        targetPID: pid_t?,
+        systemHitPID: (CGPoint) -> pid_t?
+    ) -> (point: (x: Double, y: Double), blocker: StackedWindow?)? {
+        for e in planned {
+            let p: (x: Double, y: Double)
+            switch e.kind {
+            case .mouseDown, .mouseUp, .scroll:
+                if let x = e.x, let y = e.y { p = (x, y) } else if e.kind == .mouseDown { p = pointer } else { continue }
+            default:
+                continue
+            }
+            guard let top = stack.first(where: { $0.contains(p.x, p.y) }) else {
+                return (p, nil)
+            }
+            if top.isTarget { continue }
+            let aboveTarget = stack.prefix(while: { !($0.isTarget && $0.contains(p.x, p.y)) })
+            guard aboveTarget.count < stack.count else {
+                return (p, top)
+            }
+            let hasProtectedBlocker = aboveTarget.contains {
+                $0.contains(p.x, p.y) && ($0.isOwnBlocking || $0.owner == "Window Server")
+            }
+            if !hasProtectedBlocker,
+               let targetPID,
+               systemHitPID(CGPoint(x: p.x, y: p.y)) == targetPID
+            {
+                continue
+            }
+            return (p, top)
+        }
+        return nil
     }
     /// The `off_target_window` error line for the brain, plus a note for the
     /// user only. Another app's name never goes to the brain or a model: the
@@ -310,7 +372,8 @@ public final class Executor {
                 guard let stack = windowStack() else {
                     return ExecOutcome(ok: false, error: "no_target_app", via: "none", planned: planned, cursor: cursor)
                 }
-                if let off = CaptureSource.offTarget(planned, stack: stack, pointer: pointerLocation()) {
+                if let off = Self.firstOffTarget(planned, stack: stack, pointer: pointerLocation(),
+                                                 targetPID: clickTargetPID(), systemHitPID: systemHitPID) {
                     let msg = Self.offTarget(app: targetApp ?? "the target app", blocker: off.blocker)
                     var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
                     out.localNote = msg.localNote
