@@ -377,7 +377,7 @@ final class DrawPanel: NSPanel {
 }
 
 /// Hosting view that takes the first click (the panel is never key).
-final class FirstClickHostingView<V: View>: NSHostingView<V> {
+final class FirstClickHostingView<V: View>: OverlayHostingView<V> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
