@@ -90,19 +90,24 @@ public final class Executor {
             return []
         }
         let own = OwnWindows.snapshot()
-        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks)
+        return Self.clickStack(info, target: pid, own: self.ownPID, ownClickThrough: own.clickThrough, ownTakingClicks: own.takingClicks,
+                               dockPids: Self.dockPids, displays: Self.displayBounds)
     }
 
     /// The windows a HID click can land on, front to back, from
     /// CGWindowListCopyWindowInfo rows (already front to back, all layers):
-    /// floating panels, banners, the Dock, menus and popovers count like any
-    /// window, so another app's on top of the target blocks the point. Rows
-    /// with alpha 0 are dropped. Freefall's own windows are dropped only when
-    /// they ignore mouse events (`ownClickThrough`, by window number), and
-    /// the parts of those that still take clicks (`ownTakingClicks`, Quartz
-    /// global points) go on top as blocking.
+    /// floating panels, banners, menus and popovers count like any window, so
+    /// another app's on top of the target blocks the point. The Dock's
+    /// display-covering background window is skipped (`dockPids` +
+    /// `displays`): no click lands on it, a real click passes through to the
+    /// window behind (#2693). Rows with alpha 0 are dropped. Freefall's own
+    /// windows are dropped only when they ignore mouse events
+    /// (`ownClickThrough`, by window number), and the parts of those that
+    /// still take clicks (`ownTakingClicks`, Quartz global points) go on top
+    /// as blocking.
     static func clickStack(_ info: [[String: Any]], target pid: pid_t, own: pid_t,
-                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect]) -> [StackedWindow] {
+                           ownClickThrough: Set<Int>, ownTakingClicks: [CGRect],
+                           dockPids: Set<pid_t> = [], displays: [CGRect] = []) -> [StackedWindow] {
         var out = ownTakingClicks.map {
             StackedWindow(x: Double($0.minX), y: Double($0.minY), w: Double($0.width), h: Double($0.height), isTarget: false, owner: "Freefall")
         }
@@ -110,11 +115,32 @@ public final class Executor {
             guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
             if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
             let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+            if let owner, dockPids.contains(owner), displays.contains(where: { Self.coversDisplay(b, $0) }) { continue }
             if owner == own, let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
             out.append(StackedWindow(x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
                                      isTarget: owner == pid && owner != own, owner: w[kCGWindowOwnerName as String] as? String))
         }
         return out
+    }
+
+    /// A window's CGWindowList bounds cover a whole display.
+    static func coversDisplay(_ b: [String: CGFloat], _ d: CGRect) -> Bool {
+        let x = b["X"] ?? 0, y = b["Y"] ?? 0
+        return x <= d.minX && y <= d.minY && x + (b["Width"] ?? 0) >= d.maxX && y + (b["Height"] ?? 0) >= d.maxY
+    }
+
+    /// Pids of the Dock process: its per-display background window never
+    /// takes a click, the visible Dock strip and Dock menus do.
+    static var dockPids: Set<pid_t> {
+        Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").map(\.processIdentifier))
+    }
+
+    /// Global bounds of every active display.
+    static var displayBounds: [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return (0..<Int(count)).map { CGDisplayBounds(ids[$0]) }
     }
     /// The `off_target_window` error line for the brain, plus a note for the
     /// user only. Another app's name never goes to the brain or a model: the

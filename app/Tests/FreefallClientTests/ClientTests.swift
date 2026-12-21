@@ -501,6 +501,33 @@ import Testing
         #expect(refused([base], 50, 50))
     }
 
+    /// The Dock's full-screen window (layer 20, alpha 1, covering a display)
+    /// never blocks: a real click passes through it to the Finder window
+    /// behind (#2693). Small Dock windows and other apps' layer-20 windows
+    /// still block.
+    @Test func dockFullscreenWindowDoesNotBlock() {
+        let target: Int32 = 500, dock: Int32 = 600, other: Int32 = 601
+        let display = CGRect(x: 0, y: 0, width: 3008, height: 1692)
+        func refused(_ info: [[String: Any]], _ x: Double, _ y: Double) -> Bool {
+            let stack = Executor.clickStack(info, target: target, own: 700, ownClickThrough: [], ownTakingClicks: [],
+                                            dockPids: [dock], displays: [display])
+            return CaptureSource.offWindow([OSEvent(.mouseDown, x: x, y: y)], stack: stack, pointer: (0, 0)) != nil
+        }
+        let finder = row(target, layer: 0, 1044, 314, 920, 436)
+        // The Dock's display-covering window above the target: passes.
+        let dockWindow = [row(dock, layer: 20, 0, 0, 3008, 1692, name: "Dock"), finder]
+        #expect(!refused(dockWindow, 1504, 532))
+        #expect(!refused(dockWindow, 1100, 350))
+        // A display-covering window from another app still blocks: only the
+        // Dock process is passed through.
+        let spotlight = [row(other, layer: 20, 0, 0, 3008, 1692, name: "Spotlight"), finder]
+        #expect(refused(spotlight, 1504, 532))
+        // A normal-sized Dock window over the target still blocks.
+        #expect(refused([row(dock, layer: 20, 0, 1452, 3008, 240, name: "Dock"), finder], 1500, 1500))
+        // The Dock's window does not rescue a point outside the target.
+        #expect(refused(dockWindow, 100, 100))
+    }
+
     /// End to end through the executor: a floating panel from another pid
     /// on layer 3 over the target posts nothing.
     @Test func driveRefusesClicksUnderAnotherAppsFloatingPanel() {
