@@ -248,3 +248,98 @@ private func makeAskState(
     session.events.connected(SessionCreated(session: "offline"))
     #expect(deactivations() == 0)
 }
+
+@MainActor @Test func brainReportedDisclosureAfterDriveSubmitYieldsAgainAfterConsent() {
+    let (s, deactivations) = makeAskState(provider: "Local", disclosureAccepted: true, connected: false)
+    var showedDisclosure = 0
+    s.showDisclosure = { showedDisclosure += 1 }
+    s.ask("open Help menu")
+    #expect(deactivations() == 1)
+    #expect(!s.pendingFocusYield)
+
+    // First connection reports an unaccepted recipient; showing disclosure
+    // re-activates Freefall while the request stays queued.
+    let first = ClientSession(config: SessionConfig())
+    s.wire(first)
+    s.session = first
+    first.events.connected(SessionCreated(
+        session: "s-extra", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(showedDisclosure == 1)
+    #expect(!s.disclosureAccepted)
+    #expect(s.needsDisclosure)
+    #expect(s.pendingFocusYield)
+    #expect(s.pendingText.map(\.text) == ["open Help menu"])
+    #expect(deactivations() == 1)
+
+    // After consent, the next connection checks appIsActive() and yields again.
+    s.acceptDisclosure()
+    let second = ClientSession(config: SessionConfig())
+    s.wire(second)
+    s.session = second
+    second.events.connected(SessionCreated(
+        session: "s-extra-2", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(s.pendingText.isEmpty)
+    #expect(!s.pendingFocusYield)
+    #expect(deactivations() == 2)
+}
+
+@MainActor @Test func brainReportedDisclosureDoesNotYieldWhenInactiveOrReplayOnly() {
+    let (inactive, inactiveCount) = makeAskState(provider: "Local", disclosureAccepted: true, connected: false)
+    inactive.ask("open Help menu")
+    #expect(inactiveCount() == 1)
+    let first = ClientSession(config: SessionConfig())
+    inactive.wire(first)
+    inactive.session = first
+    first.events.connected(SessionCreated(
+        session: "s-extra", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(inactive.pendingFocusYield)
+    inactive.appIsActive = { false }
+    inactive.acceptDisclosure()
+    let second = ClientSession(config: SessionConfig())
+    inactive.wire(second)
+    inactive.session = second
+    second.events.connected(SessionCreated(
+        session: "s-extra-2", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(inactive.pendingText.isEmpty)
+    #expect(!inactive.pendingFocusYield)
+    #expect(inactiveCount() == 1)
+
+    // Replay-only request never arms pendingFocusYield on a brain-reported disclosure.
+    let (replay, replayCount) = makeAskState(provider: "Local", disclosureAccepted: true, connected: false)
+    replay.ask("open Help menu", replay: true)
+    let rs = ClientSession(config: SessionConfig())
+    replay.wire(rs)
+    replay.session = rs
+    rs.events.connected(SessionCreated(
+        session: "s-extra", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(!replay.pendingFocusYield)
+    #expect(replayCount() == 0)
+
+    // Stop after the second disclosure clears the queued request and deferred yield.
+    let (stopped, stoppedCount) = makeAskState(provider: "Local", disclosureAccepted: true, connected: false)
+    stopped.ask("open Help menu")
+    #expect(stoppedCount() == 1)
+    let ss = ClientSession(config: SessionConfig())
+    stopped.wire(ss)
+    stopped.session = ss
+    ss.events.connected(SessionCreated(
+        session: "s-extra", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(stopped.pendingFocusYield)
+    stopped.stop()
+    #expect(stopped.pendingText.isEmpty)
+    #expect(!stopped.pendingFocusYield)
+    stopped.acceptDisclosure()
+    let ss2 = ClientSession(config: SessionConfig())
+    stopped.wire(ss2)
+    stopped.session = ss2
+    ss2.events.connected(SessionCreated(
+        session: "s-extra-2", provider: "ollama:qwen2.5vl:7b", decider: "openai:gpt-6-luna",
+        stt: "openai:gpt-4o-mini-transcribe", voice_local: false))
+    #expect(stoppedCount() == 1)
+}
