@@ -82,6 +82,46 @@ struct BackgroundScrollTests {
         #expect(upStrict?.frame.minY == 40)
     }
 
+    @Test func webAreaBreaksClampedEdgeTiesInForwardDOMOrder() {
+        let viewport = CGRect(x: 0, y: 100, width: 800, height: 400) // top = 100, bottom = 500
+        var pickedDown: String?
+        var pickedUp: String?
+
+        // Chromium clamps all off-screen below-viewport nodes to minY == viewport.maxY,
+        // and above-viewport nodes can tie at maxY == viewport.minY.
+        let candidates = [
+            AXScrollCandidate(frame: CGRect(x: 0, y: 70, width: 100, height: 30), canScrollToVisible: true, scrollToVisible: { pickedUp = "top-of-doc"; return true }),
+            AXScrollCandidate(frame: CGRect(x: 0, y: 70, width: 100, height: 30), canScrollToVisible: true, scrollToVisible: { pickedUp = "just-above-viewport"; return true }),
+            AXScrollCandidate(frame: CGRect(x: 0, y: 200, width: 100, height: 30), canScrollToVisible: true, scrollToVisible: { true }),
+            AXScrollCandidate(frame: CGRect(x: 0, y: 500, width: 100, height: 30), canScrollToVisible: true, scrollToVisible: { pickedDown = "just-below-viewport"; return true }),
+            AXScrollCandidate(frame: CGRect(x: 0, y: 500, width: 100, height: 30), canScrollToVisible: true, scrollToVisible: { pickedDown = "page-footer"; return true }),
+        ]
+
+        let down = AXScrollWebArea.pickCandidate(from: candidates, viewport: viewport, axis: .y, deltaPx: 200)
+        #expect(down?.scrollToVisible() == true)
+        #expect(pickedDown == "just-below-viewport")
+
+        let up = AXScrollWebArea.pickCandidate(from: candidates, viewport: viewport, axis: .y, deltaPx: -200)
+        #expect(up?.scrollToVisible() == true)
+        #expect(pickedUp == "just-above-viewport")
+    }
+
+    @Test func traverseForwardVisitsTopToBottomDOMOrder() {
+        struct FakeNode {
+            let name: String
+            let kids: [FakeNode]
+        }
+        let tree = [
+            FakeNode(name: "lead", kids: [FakeNode(name: "p1", kids: []), FakeNode(name: "p2", kids: [])]),
+            FakeNode(name: "body", kids: [FakeNode(name: "p3", kids: [])]),
+            FakeNode(name: "footer", kids: []),
+        ]
+        let names = AXScrollWebArea.traverseForward(roots: tree, maxNodes: 10, children: \.kids).map(\.name)
+        #expect(names == ["lead", "p1", "p2", "body", "p3", "footer"])
+        let bounded = AXScrollWebArea.traverseForward(roots: tree, maxNodes: 3, children: \.kids).map(\.name)
+        #expect(bounded == ["lead", "p1", "p2"])
+    }
+
     @Test func webAreaRespectsStepLimitAndDeadline() {
         let viewport = CGRect(x: 0, y: 0, width: 800, height: 400)
         var calls = 0
