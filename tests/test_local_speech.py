@@ -80,6 +80,15 @@ def test_a_wrong_or_failed_download_never_looks_installed(files):
     assert not local_speech.installed(SPEC) and not list(local_speech.model_dir(SPEC).glob("*.part"))
 
 
+def test_a_404_at_the_pinned_revision_says_the_files_moved_upstream(files):
+    # Issue 2696: the pinned Parakeet and Canary revisions answered 404
+    # after the upstream history was rewritten. That is not a connection
+    # problem, so the message must not send the user to check it.
+    with pytest.raises(local_speech.LocalSpeechError, match="moved upstream"):
+        local_speech.install(SPEC, http=web({}))
+    assert not local_speech.installed(SPEC)
+
+
 def test_install_reuses_a_verified_copy(files, tmp_path):
     other = tmp_path / "other"
     (other / "tiny/onnx").mkdir(parents=True)
