@@ -809,6 +809,8 @@ class LiveAgent:
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        matched: list[str] = []
+        self._last_resolved_targets = matched
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -827,6 +829,7 @@ class LiveAgent:
                     f = self.refs.get(m.group(3))
                     if f is None:
                         return None, f"unknown ref {m.group(3)}"
+                matched.append(f"{f.label} ({f.x},{f.y})")
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -836,7 +839,12 @@ class LiveAgent:
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:
-            return None, f"not a command: {line!r}"
+            hint = (
+                ' (use @"description", a find ref like @t1, or open "App Name" to focus an app)'
+                if re.search(r"@\d", line)
+                else ""
+            )
+            return None, f"not a command: {line!r}{hint}"
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -848,7 +856,10 @@ class LiveAgent:
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
                 )
                 if not near:
-                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+                    return (
+                        None,
+                        f'{line!r}: use @"description", a find ref like @t1, or open "App Name" to focus an app — not raw coordinates',
+                    )
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
@@ -863,6 +874,7 @@ class LiveAgent:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
+        targets: list[str] = []
         denials = self.denials
         async with self.act_lock:
             if self.denials != denials:
@@ -878,9 +890,11 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in batch:
+                    self._last_resolved_targets = []
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    targets.extend(self._last_resolved_targets)
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -888,8 +902,14 @@ class LiveAgent:
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
-        return {"ok": True, "done": done}
+                        res: dict[str, Any] = {"ok": False, "done": done, "error": status}
+                        if targets:
+                            res["targets"] = targets
+                        return res
+        res = {"ok": True, "done": done}
+        if targets:
+            res["targets"] = targets
+        return res
 
     async def tool_draw(
         self,
