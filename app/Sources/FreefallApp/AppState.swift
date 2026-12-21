@@ -976,6 +976,13 @@ final class AppState: ObservableObject {
                 self.session = nil
                 self.status = .off
                 if self.live { self.endLive(notify: false) }
+                // A typed, non-replay Drive request queued before a
+                // brain-reported disclosure may have already yielded focus;
+                // showing the disclosure re-activates Freefall, so yield again
+                // after consent before draining pendingText.
+                if self.effectiveMode == .drive, self.pendingText.contains(where: { !$0.replay }) {
+                    self.pendingFocusYield = true
+                }
                 self.needsDisclosure = true
                 self.showDisclosure()
                 return
