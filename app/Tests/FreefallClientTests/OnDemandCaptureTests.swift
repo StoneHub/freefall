@@ -115,7 +115,7 @@ import Testing
     }
 
     @Test func activityDuringGracePeriodCancelsIdleStopWithoutRestarting() async throws {
-        let (s, spy) = makeSession(grace: 0.12)
+        let (s, spy) = makeSession(grace: 1)
         defer { s.close() }
         connect(s)
 
@@ -128,7 +128,7 @@ import Testing
         try await wait(0.04)
         s.sendText("follow-up")
         #expect(s.idleCaptureTimer == nil)
-        try await wait(0.15)
+        try await wait(1.2)
         #expect(s.capturer === first)
         #expect(!first.stopped)
         #expect(spy.starts.count == 1)

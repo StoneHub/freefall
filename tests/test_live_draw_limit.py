@@ -27,21 +27,22 @@ def recording_agent():
     return agent, act
 
 
-def test_the_limit_is_twelve_and_the_model_is_told():
-    assert DRAW_LINE_LIMIT == 12
+def test_the_limit_is_forty_eight_and_the_model_is_told():
+    assert DRAW_LINE_LIMIT == 48
     draw = next(t for t in TOOLS if t.name == "draw")
     assert f"at most {DRAW_LINE_LIMIT}" in draw.parameters["properties"]["lines"]["description"]
 
 
 @pytest.mark.parametrize("multiline", [False, True])
-@pytest.mark.parametrize("count", [13, 20])
+@pytest.mark.parametrize("count", [DRAW_LINE_LIMIT + 1, DRAW_LINE_LIMIT + 8])
 def test_oversized_draw_is_refused_before_anything_runs(count, multiline):
     # No target looked up, no turn taken, nothing reaches the screen.
     agent, act = recording_agent()
     lines = ['circle @"Search button" 30'] + [LINE] * (count - 1)
     result = asyncio.run(agent.tool_draw("\n\n".join(lines) if multiline else lines))
-    assert result == {"ok": False, "done": [], "error": f"draw accepts at most {DRAW_LINE_LIMIT} lines. No lines ran."}
-    assert str(count) not in result["error"]
+    assert not result["ok"] and result["done"] == [] and result["applied"] == 0 and not result["partial"]
+    assert result["error"] == f"draw accepts at most {DRAW_LINE_LIMIT} lines per call. No lines ran."
+    assert result["requested"] == count
     agent.resolver.find.assert_not_awaited()
     act.assert_not_awaited()
 
@@ -51,14 +52,15 @@ def test_a_batch_at_the_limit_draws_every_line(multiline):
     agent, act = recording_agent()
     lines = [LINE] * DRAW_LINE_LIMIT
     result = asyncio.run(agent.tool_draw("\n\n".join(lines) if multiline else lines))
-    assert result == {"ok": True, "done": [f"{LINE} (ok)"] * DRAW_LINE_LIMIT}
+    assert result["ok"] and not result["partial"] and result["applied"] == DRAW_LINE_LIMIT
+    assert result["done"] == [f"{LINE} (ok)"] * DRAW_LINE_LIMIT
     act.assert_awaited_once_with([LINE] * DRAW_LINE_LIMIT)
 
 
 def test_redelivered_oversized_call_never_draws_a_prefix():
     async def run():
         agent, act = recording_agent()
-        event = LiveEvent("tool_call", name="draw", call_id="d", args={"lines": [LINE] * 13})
+        event = LiveEvent("tool_call", name="draw", call_id="d", args={"lines": [LINE] * (DRAW_LINE_LIMIT + 1)})
         await agent._on_event(event)
         await asyncio.gather(*list(agent.tasks))
         await agent._on_event(event)
