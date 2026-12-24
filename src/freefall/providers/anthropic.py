@@ -15,14 +15,16 @@ API_VERSION = "2023-06-01"
 THINKING_HEADROOM = 2048
 # Low-effort adaptive thinking keeps click accuracy and recovery while cutting
 # turn latency; models that do not think by default are omitted.
-LOW_EFFORT_MODELS = frozenset({
-    "claude-haiku-5-5",
-    "claude-sonnet-5-5",
-    "claude-opus-5-5",
-    "claude-fable-5-2",
-    "claude-sonnet-5",
-    "claude-opus-5",
-})
+LOW_EFFORT_MODELS = frozenset(
+    {
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+        "claude-fable-5-2",
+        "claude-sonnet-5",
+        "claude-opus-5",
+    }
+)
 
 
 def build_payload(
