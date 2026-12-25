@@ -202,15 +202,29 @@ def _name_tightness(target_words: list[str], c: dict) -> float:
     return exact / max(len(name_words), len(target_words))
 
 
+def _named_hints(hints: set[str], c: dict) -> set[str]:
+    """The direction words that are part of this control's own name."""
+    return hints & set(words(candidate_name_text(c))) if hints else set()
+
+
+def _name_phrase(toks: list[str], c: dict) -> bool:
+    """The control's title or label is said word for word in the target."""
+    for k in ("title", "label"):
+        name = words(str(c.get(k) or ""))
+        if name and any(toks[i : i + len(name)] == name for i in range(len(toks))):
+            return True
+    return False
+
+
 def _spatial_rank(hints: set[str], c: dict) -> tuple[float, float]:
     """Higher tuple wins when scores tie. Defaults to higher on screen (-y)."""
     x = float(c.get("x", 0))
     y = float(c.get("y", 0))
     primary = 0.0
-    if "left" in hints or "sidebar" in hints:
-        primary -= x
-    elif "right" in hints:
+    if "right" in hints:
         primary += x
+    elif "left" in hints or "sidebar" in hints:  # a sidebar is on the left unless the target says right
+        primary -= x
     if "bottom" in hints or "lower" in hints or "footer" in hints:
         secondary = y
     else:
@@ -253,21 +267,29 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
         return None
     if ordinal is None:
         # Equal matches: open menu/popover/sheet/dialog wins, then tighter
-        # control-name match, then spatial hints (or higher on screen).
-        s, c = max(
-            scored,
-            key=lambda sc: (
-                round(sc[0], 4),
-                bool(sc[1].get("layer")),
-                round(_name_tightness(content, sc[1]), 4),
-                _spatial_rank(hints, sc[1]),
-            ),
-        )
+        # control-name match, then position (or higher on screen). A direction
+        # word in a control's own name counts as its name ("Move Left" next to
+        # "Move Right"); as a position only for controls not named with it.
+        def rank(sc):
+            s, c = sc
+            named = _named_hints(hints, c)
+            return (
+                round(s, 4),
+                bool(c.get("layer")),
+                round(_name_tightness(content + sorted(named), c), 4),
+                len(named),
+                bool(named) and _name_phrase(toks, c),
+                _spatial_rank(hints - named, c),
+            )
+
+        s, c = max(scored, key=rank)
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
     # in reading order.
     group = [(s, c) for s, c in scored if s >= best - 0.15]
+    if any(_named_hints(hints, c) and _name_phrase(toks, c) for _, c in group):
+        group = [(s, c) for s, c in group if _name_phrase(toks, c)]  # "second Move Right" skips "Move Left"
     counts: dict[str, int] = {}
     for _, c in group:
         counts[c.get("role", "")] = counts.get(c.get("role", ""), 0) + 1
