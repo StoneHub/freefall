@@ -125,8 +125,12 @@ def stale(cmd, frame, latest, now):
         return False
     x, y = point["x"], point["y"]
     u, v = cmd.args.get("x2", x), cmd.args.get("y2", y)
-    box = (min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)
-    return _region_changed(frame.jpeg, latest.jpeg, box)
+    boxes = [(min(x, u) - 8, min(y, v) - 8, max(x, u) + 9, max(y, v) + 9)]
+    if (u, v) != (x, y):
+        # What is picked up and where it is dropped each count alone: a dialog
+        # over the drop point is a small part of a long drag's whole box.
+        boxes += [(px - 8, py - 8, px + 9, py + 9) for px, py in ((x, y), (u, v))]
+    return any(_region_changed(frame.jpeg, latest.jpeg, box) for box in boxes)
 
 
 def _reported_name(name: str) -> str:
