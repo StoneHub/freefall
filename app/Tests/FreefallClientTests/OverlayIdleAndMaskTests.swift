@@ -158,7 +158,7 @@ import Testing
         #expect(model.pillRect == nil)
     }
 
-    // MARK: - 3. Unfocused web password field masking vs fail-closed holds
+    // MARK: - 3. A web password field that is not known to be focused holds the screen
 
     final class FakeAX: @unchecked Sendable {
         var role: [Int: Read<String>] = [:]
@@ -198,96 +198,28 @@ import Testing
         }
     }
 
-    @Test func unfocusedWebPasswordFieldsWithValidBoundsAreMaskedInsteadOfHeld() {
-        let pw1 = CGRect(x: 120, y: 240, width: 220, height: 32)
-        let pw2 = CGRect(x: 120, y: 300, width: 220, height: 32)
+    @Test func anUnfocusedWebPasswordFieldHoldsTheScreen() {
         let t = FakeAX()
         t.field(10, secure: false, frame: .value(CGRect(x: 120, y: 180, width: 220, height: 32)))
-        t.field(11, secure: true, frame: .value(pw1))
-        t.field(12, secure: true, frame: .value(pw2))
-        t.search[2] = .value([10, 11, 12])
-
-        // Search path returns both password rects for black-box masking.
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .masked([pw1, pw2]))
-
-        // Tree-walk fallback (no search support) returns both password rects too (LIFO stack order).
-        t.search[2] = .absent
-        t.kids[2] = .value([10, 11, 12])
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .masked([pw2, pw1]))
-
-        // End-to-end verdict returns .mask including the page password rects and app scan rects.
-        let m = SecureFieldMask()
-        var now = 0.0
-        var queued: [() -> Void] = []
-        let appField = CGRect(x: 10, y: 20, width: 30, height: 12)
-        m.now = { now }
-        m.trusted = { true }
-        m.background = { queued.append($0) }
-        m.focused = { _ in .webArea(page: 2) }
-        m.scan = { _ in .init(rects: [appField]) }
-        m.checkPage = { _ in SecureFieldMask.checkPage(2, t.ops) }
-
-        #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))
-        while !queued.isEmpty { queued.removeFirst()() }
-        #expect(m.verdict(.app(42)) == .mask([pw2, pw1, appField]))
-
-        // Cached for pageTTL (3.0 s): still masking at 2.5 s without re-check finishing, holds after 3.1 s.
-        now = 2.5
-        #expect(m.verdict(.app(42)) == .mask([pw2, pw1, appField]))
-        queued.removeAll()
-        now = 3.1
-        #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))
-    }
-
-    @Test(arguments: [
-        Read<CGRect>.absent,
-        .failed(.cannotComplete),
-        .value(CGRect(x: 10, y: 20, width: 0, height: 24)),
-        .value(CGRect(x: 10, y: 20, width: 100, height: -5)),
-        .value(CGRect(x: CGFloat.nan, y: 20, width: 100, height: 24)),
-        .value(CGRect(x: 10, y: CGFloat.infinity, width: 100, height: 24)),
-    ])
-    func unreadableOrInvalidWebPasswordBoundsFailClosed(badFrame: Read<CGRect>) {
-        let valid = CGRect(x: 120, y: 240, width: 220, height: 32)
-        let t = FakeAX()
-        t.field(11, secure: true, frame: .value(valid))
-        t.field(12, secure: true, frame: badFrame)
-        t.search[2] = .value([11, 12])
+        t.field(11, secure: true, frame: .value(CGRect(x: 120, y: 240, width: 220, height: 32)))
+        t.search[2] = .value([10, 11])
+        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
+        t.search[2] = .absent  // the tree walk, without search support
+        t.kids[2] = .value([10, 11])
         #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
 
-        // Same fail-closed behavior in the tree-walk path.
-        t.search[2] = .absent
-        t.kids[2] = .value([11, 12])
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
-    }
-
-    @Test func invalidCachedMaskedRectsHoldFailClosed() {
+        // Readable bounds are not enough: the page would not say where focus is.
         let m = SecureFieldMask()
         var queued: [() -> Void] = []
         m.now = { 0.0 }
         m.trusted = { true }
         m.background = { queued.append($0) }
-        m.focused = { _ in .webArea(page: 7) }
+        m.focused = { _ in .webArea(page: 2) }
         m.scan = { _ in .init(rects: []) }
-        m.checkPage = { _ in .masked([CGRect(x: 10, y: 10, width: 0, height: 20)]) }
-
-        _ = m.verdict(.app(42))
+        m.checkPage = { _ in SecureFieldMask.checkPage(2, t.ops) }
+        #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))
         while !queued.isEmpty { queued.removeFirst()() }
         #expect(m.verdict(.app(42)) == .hold(.webFieldUnknown))
-
-        // Empty masked list also fails closed.
-        m.checkPage = { _ in .masked([]) }
-        let m2 = SecureFieldMask()
-        var q2: [() -> Void] = []
-        m2.now = { 0.0 }
-        m2.trusted = { true }
-        m2.background = { q2.append($0) }
-        m2.focused = { _ in .webArea(page: 8) }
-        m2.scan = { _ in .init(rects: []) }
-        m2.checkPage = { _ in .masked([]) }
-        _ = m2.verdict(.app(42))
-        while !q2.isEmpty { q2.removeFirst()() }
-        #expect(m2.verdict(.app(42)) == .hold(.webFieldUnknown))
     }
 
     @Test func focusedWebPasswordFieldStillBypassesPageCheckAndMasksOrHolds() {
@@ -304,9 +236,9 @@ import Testing
         #expect(SecureFieldMask.focusedField(.app(42), t.ops) == .noBounds)
     }
 
-    @Test func scanCacheTTLIsTwoSecondsAndPageTTLIsThreeSeconds() {
+    @Test func scansAndPageChecksAreRedoneOften() {
         let m = SecureFieldMask()
-        #expect(m.ttl == 2.0)
-        #expect(m.pageTTL == 3.0)
+        #expect(m.ttl == 0.5)
+        #expect(m.pageTTL == 1.0)
     }
 }

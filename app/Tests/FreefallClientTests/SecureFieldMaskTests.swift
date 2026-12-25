@@ -218,7 +218,7 @@ import Testing
         box.t = 0.2
         guard case .mask(let two) = m.verdict(.screen(front: 42)) else { Issue.record("held"); return }
         #expect(two.count == 2 && box.queued.isEmpty)
-        box.t = 2.1
+        box.t = 0.6
         _ = m.verdict(.screen(front: 42))
         #expect(box.queued.count == 1)  // stale: rescans in the background, old result meanwhile
         box.queued.removeAll()
@@ -314,7 +314,7 @@ import Testing
         m.onLog = { logs.append($0) }
         _ = m.verdict(.screen(front: 42))
         box.queued.removeFirst()()
-        box.t = 2.1
+        box.t = 1
         _ = m.verdict(.screen(front: 42))
         box.queued.removeFirst()()
         #expect(logs.count == 1 && logs[0].contains("stopped at its limit"))

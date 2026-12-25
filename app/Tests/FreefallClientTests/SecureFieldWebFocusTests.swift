@@ -501,14 +501,14 @@ import FreefallCore
         #expect(c.checked == [2])
         runAll(c)
         #expect(c.checked == [2, 2])  // checked again in the background
-        // A check older than pageTTL (3.0 s) no longer counts (none came back).
+        // A check older than a second no longer counts (none came back).
         let (late, lc) = mask()
         _ = late.verdict(.app(42))
         runAll(lc)
         lc.t = 0.6
         _ = late.verdict(.app(42))
         lc.queued.removeAll()  // the re-check never comes back
-        lc.t = 3.1
+        lc.t = 1.1
         #expect(late.verdict(.app(42)) == .hold(.webFieldUnknown))
     }
 
@@ -555,7 +555,7 @@ import FreefallCore
         t.field(10, secure: false)
         t.field(11, secure: true)
         t.search[2] = .value([10, 11])
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .masked([Self.box]))
+        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
         t.search[2] = .value([10])
         #expect(SecureFieldMask.checkPage(2, t.ops) == .clean)
         t.search[2] = .value([])
@@ -587,7 +587,7 @@ import FreefallCore
         #expect(t.log.contains("search 2"))
         t.kids[4] = .value([11])
         t.field(11, secure: true)
-        #expect(SecureFieldMask.checkPage(2, t.ops) == .masked([Self.box]))
+        #expect(SecureFieldMask.checkPage(2, t.ops) == .found)
         t.kids[4] = .value([])
         t.kids[3] = .failed(.cannotComplete)  // a read that fails anywhere in the page
         #expect(SecureFieldMask.checkPage(2, t.ops) == .failed)

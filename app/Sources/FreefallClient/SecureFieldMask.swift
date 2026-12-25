@@ -79,10 +79,10 @@ public final class SecureFieldMask: @unchecked Sendable {
     private var cappedLogged = Set<pid_t>()
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
     var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }
-    let ttl = 2.0
+    let ttl = 0.5
     /// A page check counts for `pageTTL` seconds and is redone after
-    /// `pageRefresh`, so a clean or masked page keeps flowing while it is checked again.
-    let pageTTL = 3.0
+    /// `pageRefresh`, so a clean page keeps flowing while it is checked again.
+    let pageTTL = 1.0
     let pageRefresh = 0.5
 
     private let lock = NSLock()
@@ -114,17 +114,9 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .app(let p): pid = p
         }
         // A page that would not say where its focus is: only once a check of
-        // that page alone found no password field, or found all of them with
-        // valid bounds to black out. Keep the app scan warm even while held
-        // so the first unheld frame already has other fields' masks.
-        let pageDecision = webPage.map { self.pageDecision($0) }
-        guard let pid else {
-            switch pageDecision {
-            case .allow(let rects): return .mask(out + rects)
-            case .hold(let hold): return .hold(hold)
-            case nil: return .mask(out)
-            }
-        }
+        // that page alone found no password field in it.
+        let pageHold = webPage.flatMap { self.pageHold($0) }
+        guard let pid else { return pageHold.map { .hold($0) } ?? .mask(out) }
         lock.lock()
         let known = last?.pid == pid ? last?.rects ?? [] : []
         let due = !scanning && (last?.pid != pid || now() - (last?.at ?? 0) >= ttl)
@@ -154,30 +146,17 @@ public final class SecureFieldMask: @unchecked Sendable {
                 background(refresh)
             }
         }
-        let pageMask: [CGRect]
-        switch pageDecision {
-        case .allow(let rects): pageMask = rects
-        case .hold(let hold): return .hold(hold)
-        case nil: pageMask = []
-        }
-        out += pageMask
+        if let pageHold { return .hold(pageHold) }
         out += known
         return .mask(out)
     }
 
-    private enum PageDecision: Equatable {
-        case allow([CGRect])
-        case hold(Hold)
-    }
-
     /// Focus is somewhere in this page and the page would not say where. Held
-    /// unless a check of the page under `pageTTL` old found no password field,
-    /// or found password fields whose bounds are all valid to black out; a page
-    /// check is started when none is under `pageRefresh` old. Held on the first
-    /// frames of a page, when any found password field has invalid/unreadable
-    /// bounds, while a check fails or times out, and with its own reason when
-    /// even the page check stops at its limit.
-    private func pageDecision(_ page: Int) -> PageDecision {
+    /// unless a check of the page under `pageTTL` old found no password field;
+    /// a page check is started when none is under `pageRefresh` old. Held on
+    /// the first frames of a page, while a check fails or times out, and
+    /// with its own reason when even the page check stops at its limit.
+    private func pageHold(_ page: Int) -> Hold? {
         lock.lock()
         let cached = pageChecks[page]
         let age = cached.map { now() - $0.at } ?? .infinity
@@ -195,14 +174,11 @@ public final class SecureFieldMask: @unchecked Sendable {
                 lock.unlock()
             }
         }
-        guard let cached, age < pageTTL else { return .hold(.webFieldUnknown) }
+        guard let cached, age < pageTTL else { return .webFieldUnknown }
         switch cached.result {
-        case .clean: return .allow([])
-        case .masked(let rects):
-            guard !rects.isEmpty, rects.allSatisfy(Self.isValidMaskRect) else { return .hold(.webFieldUnknown) }
-            return .allow(rects)
-        case .capped: return .hold(.webPageTooLarge)
-        case .found, .failed: return .hold(.webFieldUnknown)
+        case .clean: return nil
+        case .capped: return .webPageTooLarge
+        case .found, .failed: return .webFieldUnknown
         }
     }
 
@@ -586,7 +562,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         onPage: { rememberPage($0) },
         emptyPage: { app in
             var pid: pid_t = 0
-            if AXUIElementGetPid(app, &pid) == .success { scheduleManualAccessibility(pid: pid, force: true) }
+            if AXUIElementGetPid(app, &pid) == .success { enableManualAccessibility(pid: pid, force: true) }
         },
         children: { el in
             var v: CFTypeRef?
@@ -603,28 +579,19 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// What a check of one page found.
     public enum PageCheck: Equatable, Sendable {
         case clean  // no password field in the page
-        case masked([CGRect])  // password field(s) found, all with valid bounds to black out
-        case found  // a password field with unreadable or invalid bounds: hold
+        case found  // a password field in the page
         case capped  // stopped at its limit: fields past it are not known
         case failed  // a read failed or timed out
-    }
-
-    static func isValidMaskRect(_ f: CGRect) -> Bool {
-        [f.origin.x, f.origin.y, f.size.width, f.size.height].allSatisfy(\.isFinite)
-            && f.size.width > 0 && f.size.height > 0
     }
 
     /// Text fields at most: a search that returns this many may have more.
     static let searchLimit = 1000
 
     /// Password fields in one page: one AXUIElementsForSearchPredicate call
-    /// for its text fields, then each one's role and subrole (and frame for
-    /// any password field). When the browser does not support the search, only
-    /// that page's subtree is walked, with its own budget. If all password
-    /// fields have valid bounds, returns `.masked(rects)` so capture blacks
-    /// them out instead of holding the whole screen. Any password field with
-    /// unreadable/invalid bounds returns `.found` (hold), and any failed read
-    /// or timeout returns `.failed` (hold).
+    /// for its text fields, then each one's role and subrole. When the
+    /// browser does not support the search, only that page's subtree is
+    /// walked, with its own budget. A failed read or a timeout is `failed`:
+    /// it never lets frames through.
     static func checkPage<E>(_ page: E, _ ax: AXOps<E>, maxNodes: Int = 3000, deadline: Double = 0.3) -> PageCheck {
         ax.setTimeout(page)
         // nil: a read failed.
@@ -642,22 +609,14 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .failed: return nil
             }
         }
-        func validFrame(_ e: E) -> CGRect? {
-            guard case .value(let f) = ax.frame(e), isValidMaskRect(f) else { return nil }
-            return f
-        }
         switch ax.search(page) {
         case .value(let fields):
             if fields.count >= searchLimit { return .capped }
-            var rects: [CGRect] = []
             for f in fields {
                 guard let s = secure(f) else { return .failed }
-                if s {
-                    guard let rect = validFrame(f) else { return .found }
-                    rects.append(rect)
-                }
+                if s { return .found }
             }
-            return rects.isEmpty ? .clean : .masked(rects)
+            return .clean
         case .failed:
             return .failed
         case .absent:
@@ -666,23 +625,18 @@ public final class SecureFieldMask: @unchecked Sendable {
         let end = ax.now() + deadline
         var stack = [page]
         var seen = 0
-        var rects: [CGRect] = []
         while let el = stack.popLast() {
             guard seen < maxNodes, ax.now() < end else { return .capped }
             seen += 1
             guard let s = secure(el) else { return .failed }
-            if s {
-                guard let rect = validFrame(el) else { return .found }
-                rects.append(rect)
-                continue  // nothing under a password field is read
-            }
+            if s { return .found }  // nothing under a password field is read
             switch ax.children(el) {
             case .value(let kids): stack += kids
             case .absent: break
             case .failed: return .failed
             }
         }
-        return rects.isEmpty ? .clean : .masked(rects)
+        return .clean
     }
 
     /// AXUIElementsForSearchPredicate with the text-field search key, from
@@ -730,15 +684,13 @@ public final class SecureFieldMask: @unchecked Sendable {
 
     /// The live probe: the focused application's focus on the whole screen,
     /// the shared app's focus in Private mode, at most `focusWait` seconds.
-    /// `AXManualAccessibility` is scheduled asynchronously once per frontmost
-    /// PID change so it never consumes the 100 ms focus-probe budget.
     static func probeFocused(_ scope: Scope) -> FocusedField {
-        switch scope {
-        case .screen(let front): if let front { scheduleManualAccessibility(pid: front) }
-        case .app(let pid): scheduleManualAccessibility(pid: pid)
-        }
-        return prober.run(limit: focusWait) {
-            focusedField(scope, liveAX)
+        prober.run(limit: focusWait) {
+            switch scope {
+            case .screen(let front): if let front { enableManualAccessibility(pid: front) }
+            case .app(let pid): enableManualAccessibility(pid: pid)
+            }
+            return focusedField(scope, liveAX)
         }
     }
 
@@ -802,7 +754,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     static func scanSecure(pid: pid_t, maxNodes: Int = 1500, deadline: Double = 0.3) -> Scan {
         // Our native windows need no Chromium flag, and main (where our own
         // scan runs, #1280) stays off the lock held while setting it.
-        if pid != getpid() { scheduleManualAccessibility(pid: pid) }
+        if pid != getpid() { enableManualAccessibility(pid: pid) }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, messagingTimeout)
         let end = ProcessInfo.processInfo.systemUptime + deadline
@@ -844,39 +796,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     // MARK: - Electron apps and Chromium browsers
 
     private static let manualLock = NSLock()
-    private static let manualDispatchLock = NSLock()
-    private static let manualQueue = DispatchQueue(label: "freefall.manual-accessibility", qos: .utility)
-    nonisolated(unsafe) private static var lastScheduledManualPID: pid_t?
-    nonisolated(unsafe) private static var lastScheduledManualAt: Double = -.infinity
-    nonisolated(unsafe) private static var lastScheduledForcePID: pid_t?
-    nonisolated(unsafe) private static var lastScheduledForceAt: Double = -.infinity
     nonisolated(unsafe) private static var manual = ManualLedger()
-
-    /// Runs `enableManualAccessibility` asynchronously once per PID change (or
-    /// again after `ManualLedger.retryAfter`), keeping the 100 ms focus probe
-    /// and background scans off `manualLock` and Chromium's AX setup path.
-    static func scheduleManualAccessibility(pid: pid_t, force: Bool = false) {
-        guard pid > 0, pid != getpid() else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        manualDispatchLock.lock()
-        let changed = lastScheduledManualPID != pid
-        let stale = now - lastScheduledManualAt >= ManualLedger.retryAfter
-        let forceNew = force && (lastScheduledForcePID != pid || now - lastScheduledForceAt >= ManualLedger.retryAfter)
-        let shouldRun = changed || stale || forceNew
-        if shouldRun {
-            lastScheduledManualPID = pid
-            lastScheduledManualAt = now
-            if force {
-                lastScheduledForcePID = pid
-                lastScheduledForceAt = now
-            }
-        }
-        manualDispatchLock.unlock()
-        guard shouldRun else { return }
-        manualQueue.async {
-            enableManualAccessibility(pid: pid, force: force)
-        }
-    }
     /// Writes the flipped list in order, off the probe's lock.
     private static let saveQueue = DispatchQueue(label: "freefall.manual-accessibility-save")
     /// Where the flipped list is kept, so a crash or a forced quit cannot
@@ -1001,12 +921,6 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
         manual = ManualLedger()
         manualLock.unlock()
-        manualDispatchLock.lock()
-        lastScheduledManualPID = nil
-        lastScheduledManualAt = -.infinity
-        lastScheduledForcePID = nil
-        lastScheduledForceAt = -.infinity
-        manualDispatchLock.unlock()
         // After any write still queued, and before returning: the app may be quitting.
         if let file = manualStateFile { saveQueue.sync { saveFlipped([], to: file) } }
     }
