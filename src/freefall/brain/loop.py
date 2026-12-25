@@ -2167,7 +2167,7 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=(hints := self.turn_hints()),
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
@@ -2178,7 +2178,7 @@ class Brain:
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "hints": [h for h in hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -2996,6 +2996,17 @@ class Brain:
         Guide); AgentActing when another run holds it."""
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
+    def turn_hints(self) -> list[str]:
+        """The context lines for the turn being planned."""
+        return self.hints
+
+    def no_frames(self) -> str:
+        """Why no frame came, for the user."""
+        return (
+            "no frames captured (Screen Recording permission? The Mac app also holds frames while "
+            "Accessibility is off or a focused password field cannot be hidden)"
+        )
+
     async def _run(self, task: str) -> RunResult:
         self.task = task
         start = self.clock.now()
@@ -3009,7 +3020,7 @@ class Brain:
         if first is None:
             return RunResult(
                 "error",
-                error="no frames captured (Screen Recording permission? The Mac app also holds frames while Accessibility is off or a focused password field cannot be hidden)",
+                error=self.no_frames(),
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)

@@ -192,6 +192,103 @@ public final class Executor {
         return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" } ?? "Blocked by another window")
     }
 
+    // MARK: - Freefall's own windows (whole-screen Drive)
+
+    static let ownWindowInTheWay = "own_window_in_the_way: a Freefall window covers that point and did not move away; "
+        + "nothing was clicked"
+    static let ownWindowHasKeyboard = "own_window_has_keyboard: Freefall itself has the keyboard; the keys would not reach the app"
+
+    /// Asks the app to close the command box and give the keyboard back.
+    /// Called on the input queue, so it must not wait for the main thread
+    /// (`ClientSession.halt` waits for this queue from there).
+    public var clearOwnWindows: () -> Void = {}
+    var overlayYield = OwnWindows.yield
+    /// How long a click or key waits for Freefall's windows to go away.
+    public var ownWindowWait: Double = 0.6
+    /// A click at this point would land on one of Freefall's own windows.
+    /// Replaceable in tests.
+    public lazy var ownWindowTakes: (CGPoint) -> Bool = { [unowned self] p in
+        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        return Self.ownWindowTakes(p, info: info, own: self.ownPID, ownClickThrough: OwnWindows.snapshot().clickThrough,
+                                   displays: Displays.all().map(OverlayGeometry.frame(of:)))
+    }
+    /// Freefall has the keyboard: it is the app in front, or one of its
+    /// panels took the keys while another app is. Replaceable in tests.
+    public lazy var ownWindowHasKeys: () -> Bool = { [unowned self] in
+        self.frontmostPID() == self.ownPID || self.overlayYield.holdsKeyboard
+    }
+
+    /// `info`: CGWindowListCopyWindowInfo rows, front to back. Another app's
+    /// window on top takes the click instead, except one above the normal
+    /// level that covers a whole display (a screen HUD): the list does not
+    /// say whether it lets clicks through, so what is below still counts.
+    static func ownWindowTakes(_ p: CGPoint, info: [[String: Any]], own: pid_t, ownClickThrough: Set<Int>, displays: [CGRect]) -> Bool {
+        for w in info {
+            guard let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            if let a = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, a <= 0 { continue }
+            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+            guard r.contains(p) else { continue }
+            if (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == own {
+                if let n = (w[kCGWindowNumber as String] as? NSNumber)?.intValue, ownClickThrough.contains(n) { continue }
+                return true
+            }
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            if layer > 0, displays.contains(where: { r.contains($0) }) { continue }
+            return false
+        }
+        return false
+    }
+
+    /// Where these events press, let go or scroll.
+    static func pressPoints(_ planned: [OSEvent], pointer: () -> (x: Double, y: Double)) -> [CGPoint] {
+        planned.compactMap { e in
+            guard e.kind == .mouseDown || e.kind == .mouseUp || e.kind == .scroll else { return nil }
+            if let x = e.x, let y = e.y { return CGPoint(x: x, y: y) }
+            guard e.kind != .mouseUp else { return nil }  // `release_mouse` always goes through
+            let p = pointer()
+            return CGPoint(x: p.x, y: p.y)
+        }
+    }
+
+    /// Polls every 10 ms for up to `limit` seconds.
+    static func poll(_ limit: Double, _ done: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(limit)
+        while true {
+            if done() { return true }
+            if !(Date() < deadline) { return false }
+            usleep(10_000)
+        }
+    }
+
+    /// Whole-screen Drive posts to the system: a click lands on whatever
+    /// window is on top and keys go to whatever has the keyboard, Freefall
+    /// included. Moves Freefall out of the way first; the error when it
+    /// stayed there, so a lost click or key is never reported as done.
+    func makeWay(for planned: [OSEvent]) -> String? {
+        let points = Self.pressPoints(planned, pointer: pointerLocation)
+        if !points.isEmpty {
+            overlayYield.begin()
+            _ = Self.poll(0.25) { self.overlayYield.done }
+            let covered = { [unowned self] in
+                // Overlays that did not yield (a question is waiting on its
+                // pill) take the click once the pointer gets there.
+                let taking = self.overlayYield.done ? [] : OwnWindows.snapshot().takingClicks
+                return points.contains { p in taking.contains { $0.contains(p) } || self.ownWindowTakes(p) }
+            }
+            if covered() {
+                clearOwnWindows()
+                guard Self.poll(ownWindowWait, { !covered() }) else { return Self.ownWindowInTheWay }
+            }
+        }
+        if planned.contains(where: { $0.kind == .keyDown || $0.kind == .unicode }), ownWindowHasKeys() {
+            clearOwnWindows()
+            guard Self.poll(ownWindowWait, { !self.ownWindowHasKeys() }) else { return Self.ownWindowHasKeyboard }
+        }
+        return nil
+    }
+
     /// The real pointer (Quartz points), where a press without a point lands.
     public var pointerLocation: () -> (x: Double, y: Double) = {
         let p = CGEvent(source: nil)?.location ?? .zero
@@ -421,9 +518,23 @@ public final class Executor {
                 // A release goes where its key went down.
                 keysTo = keyPID.map { .process($0) }
             }
+            let wholeScreen = !(targetApp != nil && restrictClicksToTarget)
+            // A button still held keeps the overlays away until it is let go.
+            defer { if wholeScreen, held.button == nil { overlayYield.end() } }
+            if wholeScreen {
+                if let why = makeWay(for: planned) {
+                    releaseAll()  // keys or a button an earlier `hold` line left down
+                    return ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor)
+                }
+                // Focus can come back to Freefall between the chunks of a long text.
+                keyGuard = { [unowned self] in !self.ownWindowHasKeys() }
+            }
             let t = clock.now()
             do {
                 try postAll(planned, to: .system, keysTo: keysTo, beforeKey: keyGuard)
+            } catch is TargetLeftFront where wholeScreen {
+                return ExecOutcome(ok: false, error: Self.ownWindowHasKeyboard, via: "hid-events",
+                                   postedAt: t, planned: planned, cursor: cursor)
             } catch is TargetLeftFront {
                 // Keys stop only on the pid path, so what went out went to the pid.
                 return ExecOutcome(ok: false, error: Self.targetChanged, via: keysTo != nil ? "pid-events" : "hid-events",
@@ -929,7 +1040,12 @@ public final class Executor {
             }
         }
         var observed = ["open": kind]
-        if mode == .drive, case .app(let path) = target, let pid = runningPID(path) {
+        if mode == .drive, case .app(let path) = target {
+            // An app still launching can be missing from the running list. One
+            // that never shows up there did not come forward either.
+            guard let pid = waitRunning(path) else {
+                return ExecOutcome(ok: false, error: "open_not_frontmost: \(name) did not come to front", via: "workspace")
+            }
             if !waitFrontmost(pid, timeout: openFrontmostWait) {
                 _ = activateAppAX(pid)
                 if !waitFrontmost(pid, timeout: min(openFrontmostWait, 0.4)) {
@@ -973,8 +1089,10 @@ public final class Executor {
 
     /// The running process for an app bundle path. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first { $0.bundleURL?.standardizedFileURL == url }?.processIdentifier
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+        return NSWorkspace.shared.runningApplications.first {
+            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url
+        }?.processIdentifier
     }
 
     /// The app a Background `open` launched that was not in the running list
@@ -1218,6 +1336,7 @@ public final class Executor {
     /// (for `computer.input.nack.released`).
     @discardableResult
     public func releaseAll() -> [String] {
+        defer { overlayYield.end() }  // a held button kept the overlays away
         selectedAll = nil
         let names = held.names
         guard !names.isEmpty else { return [] }

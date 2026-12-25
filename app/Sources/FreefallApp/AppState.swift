@@ -446,7 +446,7 @@ final class AppState: ObservableObject {
     /// Yields app focus back to the app underneath so Drive-mode HID input does
     /// not land on Freefall itself (matching `insertAnswer()`). Replaced in
     /// tests; optional-chained so headless `swift test` stays safe when `NSApp` is nil.
-    var deactivateApp: () -> Void = { (NSApp as NSApplication?)?.deactivate() }
+    var deactivateApp: () -> Void = { FocusReturn.shared.giveBack() }
     /// Whether Freefall currently owns focus. Replaced in tests; optional-chained
     /// so headless `swift test` stays safe when `NSApp` is nil.
     var appIsActive: () -> Bool = { (NSApp as NSApplication?)?.isActive ?? false }
@@ -1051,6 +1051,16 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        // Whole-screen Drive found Freefall itself under a click or holding
+        // the keyboard. Runs on the input queue, which main may be waiting for.
+        s.executor.clearOwnWindows = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.hideCommandBox()
+                self.overlay.releaseKeyboard()
+                if self.appIsActive() { self.deactivateApp() }
+            }
+        }
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
@@ -1630,7 +1640,7 @@ final class AppState: ObservableObject {
             answerNote = "Not connected to the brain."
             return
         }
-        NSApp.deactivate()
+        deactivateApp()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.session === session else { return }
             self.insertPending = session.insertAnswer(answer)
@@ -1675,6 +1685,7 @@ final class AppState: ObservableObject {
         if t.state == "active" && effectiveMode == .drive {
             pendingRevealForAnswer = false
             hideCommandBox()
+            deactivateApp()
         }
         TaskBook.update(t, session: brainSession, mode: effectiveMode.rawValue, in: &tasks)
         // Task ids restart with each brain session; this set is cleared on connect.

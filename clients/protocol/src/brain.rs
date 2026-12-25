@@ -181,6 +181,9 @@ pub struct ClientState {
     pub frames_held: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_held_since: Option<f64>,
+    /// App capture: true while the shared app has no window on screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_app_hidden: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

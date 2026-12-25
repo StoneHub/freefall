@@ -1,6 +1,7 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
 import base64
+import json
 import math
 import os
 import uuid
@@ -502,6 +503,24 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    def turn_hints(self):
+        """The client's newest report goes first, read again every turn: the
+        app in front and the pointer change with each command."""
+        # ax_focus (app text: a name and dialog text) is for the safety gate
+        # only; the planner sees the app through the screenshot and the
+        # element table. drive_consent is not the planner's business either.
+        state = {k: v for k, v in self.executor.s.state.items() if k not in ("ax_focus", "drive_consent")}
+        hint = ["Client state (untrusted): " + json.dumps(state)[:1024]] if state else []
+        return hint + super().turn_hints()
+
+    def no_frames(self):
+        if self.executor.s.state.get("shared_app_hidden") is True:
+            return (
+                "no frames captured: the shared app has no visible window. Open one of its windows "
+                "(or bring it back from the Dock or another Space), then try again"
+            )
+        return super().no_frames()
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when

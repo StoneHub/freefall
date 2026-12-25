@@ -358,6 +358,7 @@ final class DrawPanel: NSPanel {
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
+        canHide = false  // the command box gives the keyboard back by hiding the app when nothing else works
         becomesKeyOnlyIfNeeded = true
         isMovable = false
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
@@ -445,7 +446,8 @@ public final class DrawOverlayController {
     }
 
     /// One frame (main thread, 60 Hz).
-    func step(pointer: CGPoint, now t: Double) {
+    /// `yielding`: Freefall is about to click, so every click goes through.
+    func step(pointer: CGPoint, now t: Double, yielding: Bool = false) {
         store.tick(t)
         let items = store.items
         let hit = items.isEmpty ? nil : DrawHitTest.hit(pointer, items: items, cards: store.cardFrames, hover: store.hover,
@@ -454,7 +456,7 @@ public final class DrawOverlayController {
         if hover != store.hover { store.hover = hover }
         let overClear = (hit == .clearAll)
         if overClear != store.hoverClearAll { store.hoverClearAll = overClear }
-        let interactive = hit != nil
+        let interactive = hit != nil && !yielding
         for p in panels {
             let on = interactive && OverlayGeometry.frame(of: p.display).contains(pointer)
             if p.ignoresMouseEvents == on { p.ignoresMouseEvents = !on }

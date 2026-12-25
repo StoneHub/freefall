@@ -870,7 +870,14 @@ class Session:
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
-                for key in ("ax_focus", "frontmost_bundle", "frontmost_app", "frames_held", "frames_held_since"):
+                for key in (
+                    "ax_focus",
+                    "frontmost_bundle",
+                    "frontmost_app",
+                    "frames_held",
+                    "frames_held_since",
+                    "shared_app_hidden",
+                ):
                     self.state.pop(key, None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
@@ -1105,12 +1112,6 @@ class Session:
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
             self.draw_notes = []
-        # ax_focus (app text: a name and dialog text) is for the safety gate
-        # only; the planner sees the app through the screenshot and the
-        # element table. drive_consent is not the planner's business either.
-        state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
-        if state_hint:
-            b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.memory:
             hint = memory_hint(self.memory)
             b.hints.append(hint)

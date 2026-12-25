@@ -147,6 +147,8 @@ import Testing
         for mode in [InputMode.dryRun, .background, .drive] {
             for target in ["SharedApp", "example.sharedapp"] {
                 let (ex, opened) = executor(target: target, dir: dir, mode: mode)
+                ex.runningPID = { _ in 4242 }  // it runs and comes forward
+                ex.frontmostPID = { 4242 }
                 #expect(ex.open("Partagé").ok)
                 #expect(ex.open("Autre").error == "off_target_app")
                 #expect(ex.targetApp == target)
@@ -156,7 +158,8 @@ import Testing
             ex.resolveOpen = { ApplicationNames.installed($0, directories: [dir.path]) }
             var opened: [OpenTarget] = []
             ex.performOpen = { target, _ in opened.append(target); return nil }
-            ex.runningPID = { _ in nil }
+            ex.runningPID = { _ in 4242 }
+            ex.frontmostPID = { 4242 }
             #expect(ex.open("Autre").ok)
             #expect(ex.targetApp == nil)
             #expect(opened.map(path) == (mode == .dryRun ? [] : [real(other)]))

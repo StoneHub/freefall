@@ -34,6 +34,9 @@ public enum OwnWindows {
         return (clickThrough, takingClicks.keys.sorted().flatMap { takingClicks[$0] ?? [] })
     }
 
+    /// Shared by the overlays and the executor.
+    static let yield = OverlayYield()
+
     /// The drawing layer's windows and whether frames may show them
     /// (Settings > Drawings: "Let the model see its drawings"). Read by the
     /// capture filter.
@@ -52,4 +55,62 @@ public enum OwnWindows {
         defer { lock.unlock() }
         return (drawWindows, drawVisible)
     }
+}
+
+/// Keeps Freefall's overlays out of the way of a click Freefall posts itself.
+///
+/// The pill travels with the pointer and takes clicks as soon as the pointer
+/// reaches it, so a whole-screen Drive click could land on the pill's panel
+/// (it covers the display) instead of the app below. While asked to yield,
+/// the overlays let every click through. The input queue asks and the main
+/// thread answers from its 60 Hz step, so neither waits on the other.
+final class OverlayYield: @unchecked Sendable {
+    /// How long the overlays stay out of the way after the last posted event:
+    /// WindowServer routes a click a few milliseconds after it is posted.
+    static let tail = 0.15
+
+    private let lock = NSLock()
+    private var running = false
+    private var held = false
+    private var until = 0.0
+    private var yielded = false
+    private var keyboard = false
+    var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
+
+    /// The overlays step or stopped. Stopped ones are off screen.
+    func setRunning(_ on: Bool) {
+        lock.withLock {
+            running = on
+            yielded = false
+            if !on { keyboard = false }
+        }
+    }
+
+    /// Ask the overlays to let clicks through, until `end`.
+    func begin() { lock.withLock { held = true } }
+
+    func end() {
+        lock.withLock {
+            guard held else { return }
+            held = false
+            until = now() + Self.tail
+        }
+    }
+
+    /// Read by an overlay step before it decides who takes clicks.
+    var wanted: Bool { lock.withLock { held || now() < until } }
+
+    /// Published at the end of an overlay step: whether the whole step ran
+    /// yielding, and whether one of Freefall's windows holds the keyboard
+    /// (a pill's panel can without Freefall being the app in front).
+    func finishStep(yielding: Bool, holdsKeyboard: Bool) {
+        lock.withLock {
+            yielded = yielding
+            keyboard = holdsKeyboard
+        }
+    }
+
+    /// The overlays let clicks through now (or are not on screen).
+    var done: Bool { lock.withLock { !running || yielded } }
+    var holdsKeyboard: Bool { lock.withLock { keyboard } }
 }

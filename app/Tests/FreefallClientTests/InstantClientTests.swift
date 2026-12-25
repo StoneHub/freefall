@@ -239,6 +239,8 @@ import Testing
     @Test func aTargetAppSessionOpensOnlyItsTarget() {
         let opens = Opens()
         let e = executor(.drive, target: "FixtureApp", opens: opens)
+        e.runningPID = { _ in 4242 }  // it runs and comes forward
+        e.frontmostPID = { 4242 }
         #expect(e.execute(.open(target: "Safari"), mapping: nil).error == "off_target_app")
         #expect(e.execute(.open(target: "downloads"), mapping: nil).error == "off_target_app")
         #expect(e.execute(.open(target: "FixtureApp"), mapping: nil).ok)

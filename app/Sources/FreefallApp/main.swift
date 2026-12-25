@@ -33,8 +33,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// suppress a same-click reopen bounce.
     var lastTransientPopoverClose: TimeInterval?
     /// True while our own code is closing `popover`, so `popoverWillClose` does not
-    /// record a `.transient` close timestamp.
-    private var closingPopoverProgrammatically = false
+    /// record a `.transient` close timestamp and `keepPopoverOnScreen()` does not
+    /// promote a closing popover into a floating panel.
+    var closingPopoverProgrammatically = false
+    /// Set by `dismissCommandBox()` while a Drive task takes over, so late
+    /// resize, move or `popoverDidShow` callbacks cannot bring the command box
+    /// back as a floating panel. Cleared when it is opened again on purpose.
+    var suppressPopoverPromotion = false
     /// Injectable monotonic clock (defaults to `ProcessInfo.processInfo.systemUptime`) for tests.
     var clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
@@ -99,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
         state.overlay.show()
+        FocusReturn.shared.watch()
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
             .sink { [weak self] _ in
@@ -113,8 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.runOnboarding = { [weak self] in self?.rerunOnboarding() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         state.hideCommandBox = { [weak self] in
-            self?.closePopoverProgrammatically()
-            self?.commandPanel?.orderOut(nil)
+            self?.dismissCommandBox()
         }
         state.revealCommandBox = { [weak self] in
             self?.openCommandBox()
@@ -170,14 +175,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func closePopoverProgrammatically(animated: Bool = true) {
         lastTransientPopoverClose = nil
+        stopPopoverWatch()
         guard popover.isShown else { return }
         closingPopoverProgrammatically = true
+        popover.contentViewController?.view.window?.makeFirstResponder(nil)
         let wasAnimating = popover.animates
         if !animated { popover.animates = false }
         popover.close()
         if !animated { popover.animates = wasAnimating }
         closingPopoverProgrammatically = false
         lastTransientPopoverClose = nil
+    }
+
+    /// Closes both forms of the command box (popover and floating panel) at
+    /// once, without animation, so a Drive click never lands on it.
+    func dismissCommandBox() {
+        suppressPopoverPromotion = true
+        closePopoverProgrammatically(animated: false)
+        stopPanelWatch()
+        if let p = commandPanel {
+            p.makeFirstResponder(nil)
+            p.orderOut(nil)
+            p.close()
+            commandPanel = nil
+        }
     }
 
     /// The command box: the popover under the menu-bar icon when the icon is
@@ -193,6 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// (under the menu bar, behind the notch, past an edge), the floating
     /// window opens on that screen instead (public #1007, #854).
     func showCommandBox() {
+        suppressPopoverPromotion = false
+        FocusReturn.shared.cancel()
         NSApp.activate(ignoringOtherApps: true)
         if popover.isShown {
             if let pw = popover.contentViewController?.view.window,
@@ -229,10 +252,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     /// Watches the shown popover's window; AppKit can move or grow it after
     /// it opens (the opening animation, content that grows).
-    private var popoverWatch: [NSObjectProtocol] = []
+    var popoverWatch: [NSObjectProtocol] = []
+
+    func stopPopoverWatch() {
+        popoverWatch.forEach(NotificationCenter.default.removeObserver)
+        popoverWatch = []
+    }
 
     func popoverDidShow(_ notification: Notification) {
+        if closingPopoverProgrammatically || suppressPopoverPromotion {
+            closePopoverProgrammatically(animated: false)
+            return
+        }
         guard let w = popover.contentViewController?.view.window else { return }
+        stopPopoverWatch()
         let check: @Sendable (Notification) -> Void = { [weak self] _ in
             MainActor.assumeIsolated { self?.keepPopoverOnScreen() }
         }
@@ -249,19 +282,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverDidClose(_ notification: Notification) {
-        popoverWatch.forEach(NotificationCenter.default.removeObserver)
-        popoverWatch = []
+        stopPopoverWatch()
     }
 
     /// The popover's content (the box under its arrow) must lie inside the
     /// visible frame of its screen; otherwise it gives way to the floating
     /// window there, which is always placed inside it.
     func keepPopoverOnScreen() {
-        guard popover.isShown, let v = popover.contentViewController?.view, let w = v.window,
+        guard !closingPopoverProgrammatically, !suppressPopoverPromotion,
+              popover.isShown, let v = popover.contentViewController?.view, let w = v.window,
               let screen = w.screen ?? statusItem?.button?.window?.screen else { return }
         let content = w.convertToScreen(v.convert(v.bounds, to: nil))
         if CommandBox.fits(content, in: screen.visibleFrame) { return }
-        closePopoverProgrammatically()
+        closePopoverProgrammatically(animated: false)
         showCommandPanel(on: screen)
     }
 
@@ -292,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// another app is in front.
     func showCommandPanel(on screen: NSScreen? = nil) {
         NSApp.activate(ignoringOtherApps: true)
-        closePopoverProgrammatically()
+        closePopoverProgrammatically(animated: false)
         let screens = NSScreen.screens
         let pointer = CommandBox.visibleFrame(at: NSEvent.mouseLocation, screens: screens.map { ($0.frame, $0.visibleFrame) })
         guard let targetScreen = screen ?? screens.first(where: { $0.visibleFrame == pointer }) ?? NSScreen.main else { return }
@@ -490,6 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func show(_ name: String) {
+        FocusReturn.shared.cancel()
         closePopoverProgrammatically()
         if let w = windows[name] {
             w.makeKeyAndOrderFront(nil)

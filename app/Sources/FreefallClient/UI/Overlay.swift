@@ -19,6 +19,7 @@ final class OverlayPanel: NSPanel {
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
+        canHide = false  // the command box gives the keyboard back by hiding the app when nothing else works
         becomesKeyOnlyIfNeeded = true
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         sharingType = .none
@@ -250,6 +251,7 @@ public final class OverlayController {
     var observer: NSObjectProtocol?
     private var wasDrawingActive = false
     private var lastPillRect: CGRect?
+    var yield = OwnWindows.yield
 
     public init(model: BuddyModel = BuddyModel()) {
         self.model = model
@@ -262,6 +264,7 @@ public final class OverlayController {
         let t = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.step() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        yield.setRunning(true)
         if observer == nil {
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -277,7 +280,17 @@ public final class OverlayController {
         timer = nil
         panels.forEach { $0.orderOut(nil) }
         OwnWindows.setTakingClicks([])
+        yield.setRunning(false)
         drawing.hide()
+    }
+
+    /// Give the keyboard back when a pill or a drawing's panel holds it: a
+    /// panel ordered out loses it, and comes back without it.
+    public func releaseKeyboard() {
+        for p in panels as [NSPanel] + drawing.panels as [NSPanel] where p.isKeyWindow {
+            p.orderOut(nil)
+            p.orderFrontRegardless()
+        }
     }
 
     /// Let the model see Freefall: include the overlay in screen capture.
@@ -314,13 +327,15 @@ public final class OverlayController {
 
     func step() {
         let pointer = Displays.pointer
+        // A pending question keeps its pill: a click there is refused instead.
+        let yielding = yield.wanted && model.confirm == nil
         let modelActive = model.needsAnimationFrame
         if modelActive || model.needsPoseSettle {
             model.advance(pointer: pointer)
         }
         let drawingActive = !drawing.store.items.isEmpty || !drawing.store.lastMoved.isEmpty
         if drawingActive || wasDrawingActive {
-            drawing.step(pointer: pointer, now: modelActive ? model.pose.time : BuddyModel.now)
+            drawing.step(pointer: pointer, now: modelActive ? model.pose.time : BuddyModel.now, yielding: yielding)
             wasDrawingActive = drawingActive
         }
         // Clicks pass through except over a visible pill.
@@ -331,10 +346,11 @@ public final class OverlayController {
             // treats it as a window on top even while the panel lets clicks through.
             OwnWindows.setTakingClicks(pill.map { [$0] } ?? [])
         }
-        let overPill = pill?.contains(pointer) ?? false
+        let overPill = !yielding && (pill?.contains(pointer) ?? false)
         for p in panels where p.ignoresMouseEvents == overPill {
             p.ignoresMouseEvents = !overPill
         }
+        yield.finishStep(yielding: yielding, holdsKeyboard: (NSApp as NSApplication?)?.keyWindow != nil)
     }
 
     static func activePillRect(for model: BuddyModel) -> CGRect? {

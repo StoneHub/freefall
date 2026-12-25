@@ -126,6 +126,11 @@ final class FakeInputs: AudioInputListing {
         #expect(!out.planned.isEmpty)  // the keys it would type; dry run posts none
         let result = try #require(sent.last { $0.type == EventType.commandResults })
         #expect(result.data["results"]?.array?.first?["ok"]?.bool == true)
+        // The app in front and the pointer go out before the result, so the
+        // next turn is never planned on the ones from before the command.
+        let types = sent.map(\.type)
+        let state = try #require(types.lastIndex(of: EventType.clientState))
+        #expect(state < (try #require(types.firstIndex(of: EventType.commandResults))))
     }
 
     @Test func historyReplayIsSentAsAReplayAndNeverRemembered() throws {

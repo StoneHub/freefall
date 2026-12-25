@@ -1132,6 +1132,9 @@ public final class ClientSession {
         publishState(force: true)
     }
 
+    /// How many windows of the shared app are on screen. Replaceable in tests.
+    lazy var sharedAppWindows: (pid_t) -> Int = { ScreenCapturer.windowBounds(pid: $0).count }
+
     func publishState(force: Bool = false) {
         guard mayTalk else { return }
         if talking, let micOpen = microphoneOpen, !micOpen() {
@@ -1177,6 +1180,7 @@ public final class ClientSession {
             frontPID: front?.processIdentifier, keysPID: executor.targetPID(at: nil))
         s.frames_held = framesHeld?.why.rawValue
         s.frames_held_since = framesHeld?.since
+        if config.isPrivate, targetPID.map({ sharedAppWindows($0) == 0 }) ?? true { s.shared_app_hidden = true }
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
@@ -2016,6 +2020,9 @@ public final class ClientSession {
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
+        // The state goes out before the result, so the next turn never plans
+        // on the app that was in front before this command.
+        if !busy { publishState(force: true) }
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
@@ -2037,6 +2044,7 @@ public final class ClientSession {
         inFlightBatch.removeAll()
         busy = !queue.isEmpty
         lastRanCmd = pairs.last?.0.cmd_id
+        if !busy { publishState(force: true) }
         send(EventType.commandResults, CommandResults(results: pairs.map { commandResult($0.0, $0.1) }))
         for (cmd, out) in pairs {
             if let note = out.localNote {

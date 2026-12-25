@@ -434,6 +434,10 @@ public struct ClientState: Codable, Equatable, Sendable {
     /// or no Accessibility access): the reason, and since when (session clock).
     public var frames_held: String? = nil
     public var frames_held_since: Double? = nil
+    /// App capture: true while the shared app has no window on screen
+    /// (closed, minimised, on another Space, not running), so there is
+    /// nothing to send. Absent otherwise.
+    public var shared_app_hidden: Bool? = nil
     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
                 focusContext: String? = nil, focusAfterCmd: String? = nil) {
         self.held = held
