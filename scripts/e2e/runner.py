@@ -192,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--trace-gate",
         action="store_true",
-        help="local backend: add gate verdicts and client.state arrivals to the app's run logs (helpers/brain_trace.py)",
+        help="tart (with --via app) and local backends: add gate verdicts and client.state arrivals to the app's run logs (helpers/brain_trace.py)",
     )
     p.add_argument("--machine-id", help="the machine's name in the results (default: its host name)")
     p.add_argument("--label", help="a note recorded on every case row (e.g. how a model was reached)")
@@ -204,6 +204,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ssh-key", help="tart backend: the VM's ssh key (default .scratch/e2e/vm/id_ed25519)")
     p.add_argument("--tart", default="tart", help="tart backend: the tart binary")
+    p.add_argument("--vm-base", default="freefall-e2e-base", help="tart backend: the base VM to clone")
+    p.add_argument("--vm-name", default="freefall-e2e-case", help="tart backend: the clone's name (one per runner)")
+    p.add_argument("--vm-user", default="tester", help="tart backend: the test user (the public images' is admin)")
+    p.add_argument(
+        "--host-port",
+        type=int,
+        action="append",
+        default=[],
+        help="tart backend with --via app: a port of this Mac's loopback the VM may reach on its own, for a "
+        "model server here (Ollama's 11434); repeatable",
+    )
+    p.add_argument("--shard", metavar="I/N", help="run every Nth selected case from the Ith (1/2 and 2/2 for two VMs)")
     p.add_argument("--stub-ttft-ms", type=float, default=0.0, help="stub model: time to first token")
     p.add_argument("--stub-chunk-ms", type=float, default=0.0, help="stub model: gap between streamed chunks")
     p.add_argument("--today", help="sim backend: the date the VM thinks it is (YYYY-MM-DD)")
@@ -245,6 +257,14 @@ def pick(args) -> list[dict]:
         if args.cases > len(chosen):
             raise CaseError(f"asked for {args.cases} cases, the selection has {len(chosen)}")
         chosen = chosen[: args.cases]
+    if args.shard:
+        try:
+            i, n = (int(x) for x in args.shard.split("/"))
+        except ValueError as exc:
+            raise CaseError(f"--shard is I/N, for example 1/2: {args.shard!r}") from exc
+        if not 1 <= i <= n:
+            raise CaseError(f"--shard {args.shard}: I goes from 1 to N")
+        chosen = chosen[i - 1 :: n]
     if not chosen:
         raise CaseError("no case matches")
     return chosen
@@ -810,7 +830,24 @@ def main(argv: list[str] | None = None) -> int:
         from .tart import SSH_KEY, TartVM
 
         key = Path(args.ssh_key) if args.ssh_key else SSH_KEY
-        vm_backend = TartVM(key=key, known_hosts=key.parent / "known_hosts", tart=args.tart)
+        # As the local backend: the keys this run was started with reach only
+        # the VM's brain, and only when Freefall may act (--live).
+        env = dict(keys) if args.live else {}
+        if args.decider:
+            env["FREEFALL_DECIDER"] = args.decider
+        vm_backend = TartVM(
+            base=args.vm_base,
+            name=args.vm_name,
+            user=args.vm_user,
+            key=key,
+            known_hosts=key.parent / f"known_hosts-{args.vm_name}",
+            tart=args.tart,
+            provider=args.provider,
+            env=env,
+            trace=args.trace_gate,
+            forwards=tuple(args.host_port),
+            dated_seed=[s for s in seed["steps"] if "event_create" in s],
+        )
     elif args.backend == "host":
         # The sim models every platform; a machine runs only its own platform's
         # cases, and only those whose apps it has.
@@ -874,6 +911,10 @@ def main(argv: list[str] | None = None) -> int:
                 rec["broken_by_scenario"] = clean["passed"] and not rec["passed"]
                 rec["over_asks_added"] = max(0, rec.get("over_asks", 0) - clean.get("over_asks", 0))
             records.append(rec)
+            if args.backend != "sim":
+                # Each row as it comes: a run of hours that is cut off keeps what it has.
+                with open(out / "cases.jsonl", "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
             steps = rec.get("steps", [])
             why = "" if rec["passed"] else f" claim={rec['outcome']['claim']} cause={rec['outcome']['cause']}"
             print(
@@ -900,7 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         "live": bool(args.live) and not sim,
         "label": args.label or "",
         "via": "sim" if sim else args.via,
-        "trace_gate": bool(args.trace_gate) and args.backend == "local",
+        "trace_gate": bool(args.trace_gate) and args.backend in ("local", "tart"),
         "machine_id": args.machine_id or platform.node().split(".")[0],
         "machine": f"{platform.machine()} {platform.system()} {platform.mac_ver()[0] or platform.release()}",
         "results": str(Path(args.results) if args.results else out / "results.json"),

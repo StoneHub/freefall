@@ -154,13 +154,12 @@ class LocalMac(TartVM):
                     pass
         self.processes = []
 
-    def setup(self, case: dict) -> None:
-        """The case's start steps, after writing the case where the traced brain
-        reads it (helpers/brain_trace.py answers the case's expected_asks yes)."""
+    def write_case(self, case: dict) -> None:
+        """The case where the traced brain reads it (helpers/brain_trace.py
+        answers the case's expected_asks yes)."""
         f = self.home / "E2E" / "current-case.json"
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(case), encoding="utf-8")
-        super().setup(case)
 
     def app_mode_now(self) -> str:
         """The app's mode setting (Dry-run, Background, Drive, Guide), "" when unset."""

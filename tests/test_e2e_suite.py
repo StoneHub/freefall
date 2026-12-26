@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -429,15 +430,105 @@ def test_tart_reset_clones_the_base_boots_headless_and_waits_for_ssh(tmp_path):
     vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=fake, spawn=spawned.append)
     vm.reset()
     flat = [" ".join(a) for a in vm.commands]
-    assert flat[:3] == [
+    assert flat[:4] == [
         "tart stop freefall-e2e-case",
         "tart delete freefall-e2e-case",
         "tart clone freefall-e2e-base freefall-e2e-case",
+        f"tart set freefall-e2e-case --mac {tart.fixed_mac('freefall-e2e-case')}",
     ]
-    assert spawned == [["tart", "run", "freefall-e2e-case", "--no-graphics"]]
+    # Tart shares the clipboard with the host by default: never in a test VM.
+    assert spawned == [["tart", "run", "freefall-e2e-case", "--no-graphics", "--no-audio", "--no-clipboard"]]
     assert vm.ip == "192.168.64.7"
     ssh = vm.commands[-1]
     assert ssh[0] == "ssh" and "tester@" + vm.ip in ssh and "BatchMode=yes" in ssh
+
+
+def test_tart_clones_of_one_runner_share_one_hardware_address():
+    # A new address per clone uses up macOS's DHCP leases (about 250 a day).
+    a, b = tart.fixed_mac("vm-1"), tart.fixed_mac("vm-2")
+    assert a == tart.fixed_mac("vm-1") != b
+    first = int(a.split(":")[0], 16)
+    assert len(a.split(":")) == 6 and first & 0x02 and not first & 0x01  # locally administered, unicast
+
+
+def test_tart_via_app_starts_the_brain_with_the_key_on_stdin_only(tmp_path):
+    fake = FakeRunner({"ip freefall-e2e-case": tart.Completed(0, "192.168.64.7\n")})
+    fed, spawned = [], []
+
+    def feed(argv, timeout, data):
+        fed.append((argv, data))
+        return tart.Completed(0)
+
+    vm = tart.TartVM(
+        key=tmp_path / "k",
+        known_hosts=tmp_path / "kh",
+        run=fake,
+        feed=feed,
+        spawn=spawned.append,
+        via_app=True,
+        provider="ollama:some-model:4b",
+        env={"OLLAMA_API_KEY": "run-key", "FREEFALL_DECIDER": "local"},
+        trace=True,
+        forwards=(11434,),
+    )
+    vm.reset()
+    ((argv, data),) = fed
+    assert "start_app.sh Local some-model:4b trace" in " ".join(shlex.split(argv[-1]))
+    assert sorted(data.decode().splitlines()) == [
+        "FREEFALL_DECIDER=local",
+        "FREEFALL_PROVIDER=ollama:some-model:4b",
+        "OLLAMA_API_KEY=run-key",
+    ]
+    assert "run-key" not in json.dumps(vm.commands) and "run-key" not in repr(vm)
+    # The model server on this Mac is reached over ssh, loopback to loopback.
+    tunnel = spawned[1]
+    assert tunnel[0] == "ssh" and tunnel[tunnel.index("-R") + 1] == "127.0.0.1:11434:127.0.0.1:11434"
+    failed = tart.TartVM(
+        run=fake, feed=lambda *a: tart.Completed(1, "", "no session"), spawn=lambda a: None, via_app=True
+    )
+    with pytest.raises(RuntimeError, match="harness: the app did not start"):
+        failed.reset()
+
+
+def test_tart_puts_the_seeds_dated_events_back_when_the_image_is_from_another_day(tmp_path):
+    dated = [s for s in SEED["steps"] if "event_create" in s]
+    assert dated
+    for rc, wanted in ((0, 0), (1, len(dated))):
+        fake = FakeRunner({"seeded_on": tart.Completed(rc)})
+        vm = tart.TartVM(run=fake, ip="10.0.0.2", dated_seed=dated)
+        vm.refresh_dates()
+        sent = [shlex.split(a[-1])[2] for a in vm.commands]
+        assert sum("make new event" in c for c in sent) == wanted
+        assert sum("delete (every event" in c for c in sent) == wanted
+
+
+def test_shards_split_the_selection_without_overlap():
+    def ids(shard):
+        return [c["id"] for c in runner.pick(runner.build_parser().parse_args(["--cases", "100", "--shard", shard]))]
+
+    one, two = ids("1/2"), ids("2/2")
+    assert len(one) == len(two) == 50 and not set(one) & set(two)
+    for bad in ("0/2", "3/2", "x"):
+        with pytest.raises(CaseError):
+            ids(bad)
+
+
+@needs_bash
+@pytest.mark.skipif(sys.platform == "win32", reason="the VM's helpers are macOS shell scripts")
+@pytest.mark.parametrize("helper", ["start_app.sh", "image_setup.sh"])
+def test_the_image_and_app_helpers_refuse_a_machine_that_is_not_the_vm(helper, tmp_path):
+    if VM_MARKER.exists():
+        pytest.skip("this machine is the e2e VM")
+    r = subprocess.run(
+        ["bash", str(HELPER_DIR / helper), "system", "x"],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "HOME": str(tmp_path)},
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert r.returncode == 3 and "refusing to run" in r.stderr
+    assert not list(tmp_path.iterdir())
 
 
 def _requests_in(command: str) -> list[list[str]]:
