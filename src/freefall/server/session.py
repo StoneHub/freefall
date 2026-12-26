@@ -15,7 +15,7 @@ from io import BytesIO
 
 from PIL import Image
 
-from .. import draw, instant
+from .. import draw, headsup, instant
 from ..act.events import sync_held
 from ..app_notes import AppNotes
 from ..audio import local_speech
@@ -1846,6 +1846,27 @@ class Session:
                     await self.warming
             await self.stop(False)
 
+    def can_count_down(self) -> bool:
+        return "draw" in self.capabilities and not self.local
+
+    async def count_down(self, what, seconds):
+        """Draw the countdown (headsup.py), one number a second, then erase it.
+        Esc twice cancels it like any job; its drawings fade by themselves."""
+        async with self.wake_for_frame(restore=False):
+            self.mark_stale_frame()
+            if not await self.ring.wait_first():
+                raise ValueError("no screen frame")
+            await self.fresh()
+        f = self.ring.newest()
+        start = self.clock.now()
+        for i, n in enumerate(range(seconds, 0, -1)):
+            card = [headsup.card_line(what, f.width, f.height)] if i % 4 == 0 else []  # drawn again before it fades
+            done = await self.brain().raw(headsup.tick_lines(n, f.width, f.height) + card)
+            if i == 0 and not any(line.startswith("card") and line.endswith("(ok)") for line in done):
+                raise ValueError("the countdown could not be drawn")
+            await asyncio.sleep(max(0.0, start + i + 1 - self.clock.now()))
+        await self.brain().raw(headsup.end_lines())
+
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
@@ -1867,7 +1888,7 @@ class Session:
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")
-        if op in ("act", "observe", "decide") and self.frames_held is not None:
+        if op in ("act", "observe", "decide", "heads_up") and self.frames_held is not None:
             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
             raise ValueError(self.held_message())
         match op:
@@ -1915,7 +1936,31 @@ class Session:
                         except ValueError as exc:
                             log(f"refused run_task: {exc}")
                             raise
+                if self.can_count_down() and (args.get("mode") or self.mode) == "drive":
+                    # The user did not start this one: say so on screen before the pointer moves.
+                    self.idle()
+                    if not args["text"].strip():
+                        raise ValueError("empty task")
+                    self.validate_mode("drive")
+                    await self.call("heads_up", text=args["text"])
                 return await self.start(**args, user=False)  # an MCP client, not the user
+            case "heads_up":
+                self.idle()
+                seconds = args.get("seconds", headsup.SECONDS)
+                if type(seconds) is not int or not 1 <= seconds <= headsup.MAX_SECONDS:
+                    raise ValueError(f"seconds must be 1 to {headsup.MAX_SECONDS}")
+                if not self.can_count_down():
+                    raise ValueError("this app cannot draw on the screen")
+                self.job = asyncio.create_task(self.count_down(args["text"], seconds))
+                try:
+                    await self.job
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling():
+                        raise
+                    raise ValueError(
+                        "stopped during the countdown: do not start it again unless the user asks"
+                    ) from None
+                return dict(shown=True, seconds=seconds)
             case "act":
                 self.idle()
                 self.validate_mode(self.mode)

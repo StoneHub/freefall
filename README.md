@@ -377,7 +377,8 @@ Tools:
 | Tool | What it does |
 |---|---|
 | `freefall_observe` | Latest screen frame plus label, mode and tasks |
-| `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
+| `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id. In Drive, the screen counts down 5 seconds first |
+| `freefall_heads_up` | Draw that countdown before your own `freefall_act` lines; Esc twice stops it |
 | `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
 | `freefall_act` | Send command lines, validated and passed through the safety gate |
 | `freefall_decide` | Ask the decision model typed questions about the current frame |

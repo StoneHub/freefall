@@ -150,8 +150,17 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         decider: str | None = None,
     ) -> dict:
         """Start a task in `mode`, or in the app's current mode (Background by default; dry-run
-        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent."""
+        without the app). Poll freefall_task_status with task_id. Drive needs explicit app consent,
+        and counts down 5 seconds on the user's screen first; an error means they stopped it."""
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
+
+    @m.tool()
+    async def freefall_heads_up(text: str, seconds: int = 5) -> dict:
+        """Count down on the user's screen, and return when it ends. Call it right before you use their
+        mouse, keyboard or front window in any way other than a Drive freefall_run_task, which counts
+        down by itself. `text` says what is about to happen, in a few words. An error means they
+        stopped it, or it could not be shown: do not go on."""
+        return await bridge.call("heads_up", text=text, seconds=seconds)
 
     @m.tool()
     async def freefall_task_status(id: int) -> dict:
