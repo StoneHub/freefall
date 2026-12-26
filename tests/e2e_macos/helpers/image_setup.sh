@@ -3,8 +3,8 @@
 # the base image"). scripts/e2e/tart_image.py copies the files this needs to
 # ~/E2E and ~/freefall and runs it over ssh; it can run again on the same VM.
 #
-#   image_setup.sh system   as the test user, with sudo: marker, power, Python,
-#                           privacy grants, LaunchAgents, the app's settings
+#   image_setup.sh system   as the test user, with sudo: power, Python, privacy
+#                           grants, LaunchAgents, the app's settings
 #   image_setup.sh seed     the suite's start state (seed.sh), Safari's and the
 #                           apps' first-run state
 #   image_setup.sh finish   a clean desktop (no windows, banners or widgets),
@@ -12,9 +12,15 @@
 #
 # It grants the app its permissions by writing the VM's own privacy database,
 # which works only where System Integrity Protection is off, as in the public
-# test images. It must never run on a real Mac: it stops (exit 3) unless the
-# machine is a virtual one.
+# test images. It must never run on a real Mac, nor on a virtual one with
+# another job (a CI runner): it stops (exit 3) unless the machine is virtual
+# and has the marker tart_image.py writes into the VM it has just made.
 set -eu
+marker=/etc/freefall-e2e-vm  # fixed on purpose: no variable can point it elsewhere
+if ! { [ -f "$marker" ] && [ "$(cat "$marker" 2>/dev/null)" = "freefall-e2e-vm" ]; }; then
+  echo "image_setup.sh: refusing to run: $marker is missing, so this is not the Freefall e2e test VM" >&2
+  exit 3
+fi
 case "$(sysctl -n hw.model)" in
   VirtualMac*) ;;
   *) echo "image_setup.sh: refusing to run: this is not a virtual Mac" >&2; exit 3 ;;
@@ -37,7 +43,6 @@ user_db() {
 }
 
 system() {
-  echo freefall-e2e-vm | sudo tee /etc/freefall-e2e-vm >/dev/null
   # The screen never sleeps, locks or changes by itself, and nothing updates.
   sudo pmset -a sleep 0 displaysleep 0 disksleep 0
   defaults -currentHost write com.apple.screensaver idleTime -int 0

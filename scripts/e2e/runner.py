@@ -210,7 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tart", default="tart", help="tart backend: the tart binary")
     p.add_argument("--vm-base", default="freefall-e2e-base", help="tart backend: the base VM to clone")
     p.add_argument("--vm-name", default="freefall-e2e-case", help="tart backend: the clone's name (one per runner)")
-    p.add_argument("--vm-user", default="tester", help="tart backend: the test user (the public images' is admin)")
+    p.add_argument("--vm-user", default="admin", help="tart backend: the test user (the public images' is admin)")
     p.add_argument(
         "--host-port",
         type=int,
@@ -766,6 +766,30 @@ def clean_env(env=None, stash: dict | None = None) -> list[str]:
     return gone
 
 
+# The key a spec's vendor reads (config.DEFAULT_KEY_ENVS, which needs Python 3.11).
+VENDOR_KEYS = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "vercel": ("AI_GATEWAY_API_KEY",),
+    "ollama": ("OLLAMA_API_KEY",),
+    "typesafe": ("TYPESAFE_API_KEY",),
+}
+# Other names a spec has for them (freefall.decide.DECIDERS).
+VENDOR_NAMES = {"jev": "typesafe", "gemini-decision": "gemini", "openai-decisions": "openai", "decisions": "openai"}
+
+
+def spec_keys(keys: dict[str, str], specs: list[str]) -> dict[str, str]:
+    """Of the keys this run was started with, those the models it names read:
+    no other key of the caller's shell goes into the VM. A spec may hold
+    another one (jev:openrouter:..., structured:ollama:...)."""
+    parts = {VENDOR_NAMES.get(part, part) for spec in specs for part in spec.split(":")}
+    wanted = {name for part in parts for name in VENDOR_KEYS.get(part, ())}
+    return {k: v for k, v in keys.items() if k in wanted}
+
+
 def base_urls(env) -> dict[str, str]:
     """The model servers' addresses this run was started with
     (FREEFALL_<VENDOR>_BASE_URL), for the VM's brain: with --host-port, a
@@ -894,14 +918,16 @@ def main(argv: list[str] | None = None) -> int:
         from .tart import SSH_KEY, TartVM
 
         key = Path(args.ssh_key) if args.ssh_key else SSH_KEY
-        # As the local backend: the keys this run was started with reach only
-        # the VM's brain, and only when Freefall may act (--live).
-        env = {**keys, **base_urls(os.environ)} if args.live else {}
         try:
-            env.update(settings_env(args.settings))
+            settings = settings_env(args.settings)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        # As the local backend, the keys reach only the VM's brain, and only
+        # when Freefall may act (--live); here only those its models read.
+        specs = [args.provider, args.decider or "", *settings.values()]
+        env = {**spec_keys(keys, specs), **base_urls(os.environ)} if args.live else {}
+        env.update(settings)
         if args.decider:
             env["FREEFALL_DECIDER"] = args.decider
         vm_backend = TartVM(

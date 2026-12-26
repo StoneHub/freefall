@@ -61,8 +61,10 @@ def boot(vm: TartVM, public_key: str) -> None:
     vm.process = vm.spawn(argv)
     vm.ip = sh([vm.tart, "ip", vm.name, "--wait", "180"]).strip()
     # The guest agent, not a password: only the key made for this VM gets in.
+    # The marker too: image_setup.sh changes nothing on a machine without it.
     line = f'mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qF "{public_key}" ~/.ssh/authorized_keys 2>/dev/null'
     line += f' || echo "{public_key}" >> ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys'
+    line += " && echo freefall-e2e-vm | sudo -n tee /etc/freefall-e2e-vm >/dev/null"
     for _ in range(60):
         if subprocess.run([vm.tart, "exec", vm.name, "/bin/bash", "-c", line], capture_output=True).returncode == 0:
             break
@@ -113,9 +115,10 @@ def main(argv: list[str] | None = None) -> int:
         say(f"cloning {args.source}")
         sh([args.tart, "clone", args.source, args.base])
         sh([args.tart, "set", args.base, "--display", args.display, "--cpu", str(args.cpu)])
-    say("booting")
-    boot(vm, make_key(args.ssh_key))
+    public_key = make_key(args.ssh_key)
     try:
+        say("booting")
+        boot(vm, public_key)
         say(f"copying files to {vm.ip}")
         copy_in(vm, args.app)
         for stage in ("system",) if args.update else ("system", "seed"):

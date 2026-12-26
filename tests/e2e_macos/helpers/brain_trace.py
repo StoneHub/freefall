@@ -26,7 +26,7 @@ typed-text scrubbing) also gets:
   and list_done's summary) as the user saw it, as character codes: the log
   itself masks every typed word, also in an answer, and a check that the
   answer names what was typed could never pass. Test VM only: all its data is
-  the suite's own.
+  the suite's own. Keys, tokens and passwords in it are still redacted.
 
 Nothing changes what the brain decides, with one exception: a question the
 current case lists in `expected_asks` is answered yes (below). A trace error
@@ -45,6 +45,7 @@ from pathlib import Path
 
 from freefall import cli
 from freefall import telemetry as telemetry_mod
+from freefall.redact import redact
 from freefall.safety import gate as gate_mod
 from freefall.server import dispatch as dispatch_mod
 from freefall.server import session as session_mod
@@ -267,7 +268,7 @@ def log_event(self, type_, **fields):
     _log_event(self, type_, **fields)
     text = fields.get(SHOWN.get(type_, ""))
     if isinstance(text, str) and text:
-        _log_event(self, "trace_shown", of=type_, chars=[ord(c) for c in text])
+        _log_event(self, "trace_shown", of=type_, chars=[ord(c) for c in redact(text)])
 
 
 def install() -> None:
