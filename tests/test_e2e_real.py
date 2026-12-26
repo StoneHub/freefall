@@ -176,6 +176,18 @@ def test_a_reload_counted_three_times_still_passes(tmp_path):
     assert "-ge 2" in real_words.guest_command("windows", node, "check")
 
 
+def test_an_events_date_is_read_before_it_is_compared():
+    # macOS 27: `date string of (start date of e)` is an AppleScript error, so
+    # every event check failed, on the right event too.
+    command = vocab.guest_check({"event_exists": {"title": "Gym", "day_offset": 1, "start": "18:00"}})
+    assert "of (start date of e)" not in command
+    assert (
+        command.index("set d to start date of e")
+        < command.index("date string of d is")
+        < command.index("hours of d is 18")
+    )
+
+
 def test_screen_values_are_read_from_a_fetched_list():
     # macOS 27: `repeat with e in (entire contents of front window)` walks nothing,
     # so Calculator showing 7 and a scrolled document both failed their checks.
