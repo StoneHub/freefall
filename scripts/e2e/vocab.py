@@ -599,12 +599,10 @@ _word(CHECKS, "mail_read", ("subject", "read"))(
 def _event_guest(p):
     cond = []
     if p.get("day_offset") is not None:
-        cond.append(
-            f"date string of (start date of e) is date string of ((current date) + ({int(p['day_offset'])} * days))"
-        )
+        cond.append(f"date string of d is date string of ((current date) + ({int(p['day_offset'])} * days))")
     if p.get("start"):
         h, m = _hhmm(p["start"])
-        cond.append(f"hours of (start date of e) is {h} and minutes of (start date of e) is {m}")
+        cond.append(f"hours of d is {h} and minutes of d is {m}")
     test = " and ".join(cond) or "true"
     cals = f"(calendars whose name is {applescript_str(p['calendar'])})" if p.get("calendar") else "calendars"
     return is_true(
@@ -612,6 +610,8 @@ def _event_guest(p):
             'tell application "Calendar"',
             f"repeat with c in {cals}",
             f"repeat with e in (every event of c whose summary is {applescript_str(p['title'])})",
+            # Its own step: on macOS 27 `date string of (start date of e)` is an error.
+            "set d to start date of e",
             f"if {test} then return true",
             "end repeat",
             "end repeat",
