@@ -101,4 +101,16 @@ import Testing
         let small = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: -5), mapping: m, held: &held)
         #expect(small[1].dy == 1)
     }
+
+    /// A page asked for in picture pixels is a page on the screen too: the picture
+    /// of a 1512 point wide display is 1024 pixels wide.
+    @Test func scrollDistanceIsScaledFromPictureToScreen() throws {
+        var held = HeldState()
+        let m = Mapping(shotW: 1024, shotH: 665, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2))
+        let evs = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: -400, dy: 565), mapping: m, held: &held)
+        #expect(evs[1].dy == -21)  // 565 px is 834 points: 21 lines, not 14
+        #expect(evs[1].dx == 15)  // 591 points
+        let small = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: 5), mapping: m, held: &held)
+        #expect(small[1].dy == -1)
+    }
 }

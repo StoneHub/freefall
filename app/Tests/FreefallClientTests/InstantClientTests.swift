@@ -282,7 +282,7 @@ import Testing
         }
         // Dry-run plans the scroll as OS events without posting any.
         let e = Executor(mode: .dryRun)
-        let m = Mapping(shotW: 128, shotH: 96, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 64, heightPt: 48, scale: 2))
+        let m = Mapping(shotW: 128, shotH: 96, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 128, heightPt: 96, scale: 1))
         let t0 = Date()
         let out = e.execute(CommandParser.parse("scroll 64 48 0 360")!.command!, mapping: m)
         #expect(out.ok && out.planned.contains { $0.kind == .scroll && $0.dy == -9 })

@@ -157,8 +157,8 @@ def test_mapping_from_frame():
     assert m.to_global(250, 125) == (601.0, 301.0)
 
 
-def plan(line, held=None):
-    return plan_events(parse_line(line), RETINA, held or HeldState())
+def plan(line, held=None, mapping=None):
+    return plan_events(parse_line(line), mapping or RETINA, held or HeldState())
 
 
 def test_click_double_and_buttons():
@@ -203,6 +203,16 @@ def test_type_chunks_and_scroll_direction():
     sc = plan("scroll 10 10 0 400")[1]
     assert sc.kind == "scroll" and sc.dy < 0  # positive DY = scroll down = negative wheel
     assert plan("scroll 10 10 0 -5")[1].dy == 1
+
+
+def test_scroll_distance_is_scaled_from_picture_to_screen():
+    # A page asked for in picture pixels is a page on the screen too: the picture
+    # of a 1512 point wide display is 1024 pixels wide.
+    m = Mapping(1024, 665, 0, 0, 1512, 982)
+    sc = plan("scroll 5 5 -400 565", mapping=m)[1]
+    assert sc.dy == -21  # 565 px is 834 points: 21 lines, not 14
+    assert sc.dx == 15  # 591 points
+    assert plan("scroll 5 5 0 5", mapping=m)[1].dy == -1
 
 
 def test_drag_has_down_moves_up():
