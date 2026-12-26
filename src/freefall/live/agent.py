@@ -33,7 +33,7 @@ from ..redact import describe_error
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .echo import TranscriptEcho
-from .resolve import Found, Resolver
+from .resolve import Ambiguous, Found, Resolver
 
 _DEFAULT_TURN = "Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates."
 _SPOKEN_TURN = (
@@ -758,6 +758,8 @@ class LiveAgent:
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
+        if isinstance(f, Ambiguous):
+            return {"ok": False, "found": False, "error": f.message}
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -787,6 +789,8 @@ class LiveAgent:
                 desc = m.group(1) or m.group(2)
                 if desc:
                     f = await self.resolver.find(desc)
+                    if isinstance(f, Ambiguous):
+                        return None, f.message
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)
@@ -897,6 +901,8 @@ class LiveAgent:
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
                 f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                if isinstance(f, Ambiguous):
+                    return {"ok": False, "error": f.message}
                 if f is None:
                     return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
                 if desc:
