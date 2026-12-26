@@ -18,7 +18,9 @@ public struct FocusGuard<Container: Equatable> {
     public private(set) var reads: [Read] = []
     public let capacity: Int
 
-    public init(capacity: Int = 64) { self.capacity = capacity }
+    /// Reads come at most ten a second (`ClientSession.followFocus`), and the
+    /// ones before the model's frame must still be here after a long turn.
+    public init(capacity: Int = 1024) { self.capacity = capacity }
 
     /// A focus read the client applied at `t` (session clock).
     public mutating func record(_ container: Container?, at t: Double) {

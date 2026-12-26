@@ -248,6 +248,10 @@ public final class ClientSession {
     /// after the gate read it (`FocusGuard`). The reader is replaced in tests.
     var focusGuard = FocusGuard<AXContainer>()
     var readFocusContainer: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusContainer(of: $0) }
+    /// The focused element itself, and whether AX may be read at all.
+    /// Replaceable in tests.
+    var readFocus: (NSRunningApplication?) -> (role: String, title: String, context: String)? = { AXSearch.focus(of: $0) }
+    var axTrusted: () -> Bool = { AXPermission.trusted }
     /// The focused pop-up button's container while keys go to its open menu
     /// (`FocusGuard.allows(opener:)`). Replaceable in tests.
     var readFocusOpener: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusOpener(of: $0) }
@@ -263,7 +267,8 @@ public final class ClientSession {
     var readMenuSnapshot: (NSRunningApplication?) -> MenuSnapshot? = { AXSearch.menuSnapshot(of: $0) }
     /// Recent open-menu reads, newest last, at most `menuSnapshotsKept`.
     var menuSnapshots: [(t: Double, snapshot: MenuSnapshot)] = []
-    static let menuSnapshotsKept = 16
+    /// Enough for the reads of a long model turn (`followFocus`).
+    static let menuSnapshotsKept = 64
     /// The menu items each published element table listed, by the frame it
     /// was for: rects in that frame's pixels. At most `frameMenuItemsKept` frames.
     var frameMenuItems: [UInt32: [(rect: CGRect, title: String)]] = [:]
@@ -295,6 +300,8 @@ public final class ClientSession {
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
+    /// Follows focus after the last line that acted (`followFocus`).
+    var focusFollow: Timer?
     /// The brain answered session.created and, for the brain the app
     /// started, proved it holds the owner token. Until then nothing leaves
     /// this client but session.create, and nothing the brain sends runs.
@@ -471,6 +478,7 @@ public final class ClientSession {
         if hadCapturer { restoreAccessibility() }
         tap?.stop()
         stateTimer?.invalidate()
+        focusFollow?.invalidate()
         blankTimer?.invalidate()
         connection.close()
     }
@@ -1255,13 +1263,14 @@ public final class ClientSession {
             then()
             return
         }
-        let trusted = AXPermission.trusted
+        let trusted = axTrusted()
         let app = appForAX(config.targetApp, capturer?.bound)
         let after = lastRanCmd
         let bundle = app?.bundleIdentifier
         let readContainer = readFocusContainer
+        let readFocus = readFocus
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let f = trusted ? AXSearch.focus(of: app) : nil
+            let f = trusted ? readFocus(app) : nil
             let container = trusted ? readContainer(app) : nil
             DispatchQueue.main.async {
                 guard let self else { then(); return }
@@ -1278,6 +1287,45 @@ public final class ClientSession {
         }
     }
 
+    /// Focus after a line that acted, while no other line acts.
+    ///
+    /// A window, sheet or popover the line opened can take focus up to a
+    /// second later. The key check (`FocusGuard`) goes by the reads before the
+    /// model's next frame, so focus is read every `every` seconds until `soon`.
+    ///
+    /// The brain's safety gate counts a report only when it came 1.2 s after
+    /// the line that moved focus (dispatch.py, FOCUS_REPORT_LAG_S), and reports
+    /// go out only on a change. On a screen that stood still none ever counted,
+    /// so at `settled` focus is read and reported once more, changed or not.
+    enum FocusFollow {
+        static let every = 0.1
+        static let soon = 1.0
+        static let settled = 1.5
+    }
+
+    func followFocus() {
+        focusFollow?.invalidate()
+        let ran = clock.now()
+        focusFollow = Timer.scheduledTimer(withTimeInterval: FocusFollow.every, repeats: true) { [weak self] timer in
+            guard let self else { return timer.invalidate() }
+            let age = self.clock.now() - ran
+            if age >= FocusFollow.settled {
+                timer.invalidate()
+                if !self.busy || self.onlyWaiting { self.reportStateNow() }
+            } else if age <= FocusFollow.soon {
+                self.publishState()
+            }
+        }
+    }
+
+    /// The line in flight is a `wait`: nothing is posted until it ends.
+    private var onlyWaiting: Bool { inFlightBatch.isEmpty && inFlight.map(Self.isWait) ?? false }
+
+    private static func isWait(_ cmd: WireCommand) -> Bool {
+        if case .wait? = CommandParser.parse(cmd.line)?.command { return true }
+        return false
+    }
+
     func publishState(force: Bool = false) {
         guard mayTalk else { return }
         if talking, let micOpen = microphoneOpen, !micOpen() {
@@ -1286,7 +1334,7 @@ public final class ClientSession {
         }
         let front = Apps.frontmost
         let p = Displays.pointer
-        guard !busy || force else { return }
+        guard !busy || force || onlyWaiting else { return }
         let unbound = privateUnbound
         let byName = processByName
         let targetPID = unbound ? nil : config.targetApp.flatMap { t in capturer?.bound?.pid ?? byName(t) }
@@ -1303,15 +1351,16 @@ public final class ClientSession {
         // a new front app still carries this read of the app before.
         if unbound {
             lastFocus = nil  // the focus of a process no longer (or not yet) shared
-        } else if AXPermission.trusted, !readingFocus {
+        } else if axTrusted(), !readingFocus {
             readingFocus = true
             let app = appForAX(config.targetApp, capturer?.bound)
             let after = lastRanCmd
             let bundle = app?.bundleIdentifier
             let readContainer = readFocusContainer
             let readMenu = readMenuSnapshot
+            let readFocus = readFocus
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                let f = AXSearch.focus(of: app)
+                let f = readFocus(app)
                 let container = readContainer(app)
                 let menu = readMenu(app)
                 DispatchQueue.main.async {
@@ -2403,6 +2452,8 @@ public final class ClientSession {
         // The state goes out before the result, so the next turn never plans
         // on the app that was in front before this command.
         if !busy { publishState(force: true) }
+        // A wait moves nothing: the line before it is still the one to follow.
+        if !Self.isWait(cmd) { followFocus() }
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
