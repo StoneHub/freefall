@@ -435,11 +435,14 @@ def test_tart_reset_clones_the_base_boots_headless_and_waits_for_ssh(tmp_path):
     fake = FakeRunner({"ip freefall-e2e-case": tart.Completed(0, "192.168.64.7\n")})
     spawned = []
     vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=fake, spawn=spawned.append)
+    vm.mark.touch()  # a killed run left its clone behind
     vm.reset()
     flat = [" ".join(a) for a in vm.commands]
-    assert flat[:4] == [
+    assert flat[:6] == [
         "tart stop freefall-e2e-case",
         "tart delete freefall-e2e-case",
+        "tart list --quiet",
+        "tart list --quiet",
         "tart clone freefall-e2e-base freefall-e2e-case",
         f"tart set freefall-e2e-case --mac {tart.fixed_mac('freefall-e2e-case')}",
     ]
@@ -447,7 +450,78 @@ def test_tart_reset_clones_the_base_boots_headless_and_waits_for_ssh(tmp_path):
     assert spawned == [["tart", "run", "freefall-e2e-case", "--no-graphics", "--no-audio", "--no-clipboard"]]
     assert vm.ip == "192.168.64.7"
     ssh = vm.commands[-1]
-    assert ssh[0] == "ssh" and "tester@" + vm.ip in ssh and "BatchMode=yes" in ssh
+    assert ssh[0] == "ssh" and "admin@" + vm.ip in ssh and "BatchMode=yes" in ssh
+
+
+@pytest.mark.parametrize("name", ["freefall-e2e-base", "someone-elses-vm"])
+def test_tart_never_stops_or_deletes_a_vm_it_did_not_clone(tmp_path, name):
+    fake = FakeRunner({"list --quiet": tart.Completed(0, "freefall-e2e-base\nsomeone-elses-vm\n")})
+    vm = tart.TartVM(name=name, key=tmp_path / "k", known_hosts=tmp_path / "kh", run=fake, spawn=lambda a: None)
+    with pytest.raises(RuntimeError, match="this suite did not make it"):
+        vm.reset()
+    vm.stop()  # the runner's last step, also after an error
+    assert {a[1] for a in vm.commands} == {"list"}
+
+
+def test_tart_deletes_its_own_clone_and_forgets_it(tmp_path):
+    left = ["freefall-e2e-base"]
+
+    def run(argv, timeout):
+        if argv[1] == "clone":
+            left.append(argv[3])
+        if argv[1] == "delete":
+            left.remove(argv[2])
+        out = "\n".join(left) if argv[1] == "list" else "192.168.64.7" if argv[1] == "ip" else ""
+        return tart.Completed(0, out)
+
+    vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=run, spawn=lambda a: None)
+    vm.reset()
+    assert "freefall-e2e-case" in left and vm.mark.exists()
+    vm.stop()
+    assert left == ["freefall-e2e-base"] and not vm.mark.exists()
+
+
+def test_the_image_builder_and_the_runner_use_the_same_vm_user():
+    assert runner.build_parser().parse_args([]).vm_user == tart.TartVM().user == "admin"
+
+
+@pytest.mark.parametrize("fails_at", ["ip", "exec"])
+def test_a_base_image_that_does_not_come_up_is_shut_down(tmp_path, monkeypatch, fails_at):
+    from e2e import tart_image
+
+    halted = []
+
+    def sh(argv, **kw):
+        if argv[1] == fails_at:
+            raise subprocess.CalledProcessError(1, argv)
+        return "freefall-e2e-base\n" if argv[1] == "list" else "192.168.64.7\n"
+
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tart_image, "sh", sh)
+    monkeypatch.setattr(tart_image, "make_key", lambda key: "ssh-ed25519 AAAA test")
+    monkeypatch.setattr(tart_image.subprocess, "run", interrupted)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: None)
+    monkeypatch.setattr(tart.TartVM, "halt", lambda self: halted.append(self.name))
+    with pytest.raises((subprocess.CalledProcessError, KeyboardInterrupt)):
+        tart_image.main(["--app", str(tmp_path), "--ssh-key", str(tmp_path / "k")])
+    assert halted == ["freefall-e2e-base"]
+
+
+def test_the_vm_gets_only_the_keys_its_models_read():
+    from freefall.config import DEFAULT_KEY_ENVS
+
+    assert all(list(names) == DEFAULT_KEY_ENVS[v] for v, names in runner.VENDOR_KEYS.items())
+    shell = {f"{n}_API_KEY": n for n in ("GEMINI", "OPENROUTER", "TYPESAFE", "OLLAMA", "APP_STORE", "SOMETHING_ELSE")}
+
+    def sent(*specs):
+        return sorted(runner.spec_keys(shell, list(specs)))
+
+    assert sent("gemini:gemini-4-helium", "local") == ["GEMINI_API_KEY"]
+    assert sent("fake:scripted", "") == []
+    assert sent("ollama:gemini-like:4b", "gemini-decision") == ["GEMINI_API_KEY", "OLLAMA_API_KEY"]
+    assert sent("openrouter:typesafe/x", "jev:openrouter:typesafe/jev") == ["OPENROUTER_API_KEY", "TYPESAFE_API_KEY"]
 
 
 def test_tart_clones_of_one_runner_share_one_hardware_address():
@@ -507,7 +581,11 @@ def test_tart_via_app_starts_the_brain_with_the_key_on_stdin_only(tmp_path):
     tunnel = spawned[1]
     assert tunnel[0] == "ssh" and tunnel[tunnel.index("-R") + 1] == "127.0.0.1:11434:127.0.0.1:11434"
     failed = tart.TartVM(
-        run=fake, feed=lambda *a: tart.Completed(1, "", "no session"), spawn=lambda a: None, via_app=True
+        key=tmp_path / "k",
+        run=fake,
+        feed=lambda *a: tart.Completed(1, "", "no session"),
+        spawn=lambda a: None,
+        via_app=True,
     )
     with pytest.raises(RuntimeError, match="harness: the app did not start"):
         failed.reset()
@@ -540,8 +618,13 @@ def test_shards_split_the_selection_without_overlap():
 @pytest.mark.skipif(sys.platform == "win32", reason="the VM's helpers are macOS shell scripts")
 @pytest.mark.parametrize("helper", ["start_app.sh", "image_setup.sh"])
 def test_the_image_and_app_helpers_refuse_a_machine_that_is_not_the_vm(helper, tmp_path):
+    # On a virtual Mac too (a macOS CI runner is one): nothing in the test may
+    # get past the first lines there.
     if VM_MARKER.exists():
         pytest.skip("this machine is the e2e VM")
+    code = [ln for ln in (HELPER_DIR / helper).read_text().splitlines() if not ln.startswith("#")]
+    first = next(i for i, ln in enumerate(code) if "sudo" in ln or "defaults write" in ln or "mkdir" in ln)
+    assert any('[ -f "$marker" ]' in ln for ln in code[:first]) and "exit 3" in "\n".join(code[:first])
     r = subprocess.run(
         ["bash", str(HELPER_DIR / helper), "system", "x"],
         capture_output=True,
@@ -1147,6 +1230,16 @@ def test_only_the_final_answer_counts():
     assert "8000" not in p["answer"]
 
 
+def test_a_later_turns_correction_replaces_the_answer_card():
+    events = [
+        {"t": 0.0, "type": "task"},
+        {"t": 0.1, "type": "turn_done", "turn": 1, "text": 'answer "The port is 8000."'},
+        {"t": 0.2, "type": "turn_done", "turn": 2, "text": 'done "The port is 9000."'},
+        {"t": 0.3, "type": "run_done", "status": "done", "summary": "The port is 9000."},
+    ]
+    assert record.parse(events)["answer"] == "The port is 9000."
+
+
 def test_the_answer_card_counts_when_done_follows_it():
     text = 'answer "Your dentist appointment is on Monday at 3:00 PM."\ndone "Answered."'
     events = [
@@ -1166,15 +1259,18 @@ def test_a_typed_word_in_the_answer_is_read_from_the_trace(tmp_path, monkeypatch
     bt = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bt)
     monkeypatch.setattr(telemetry.Telemetry, "event", bt.log_event)
+    monkeypatch.setenv("SOME_API_KEY", "not-a-real-key-0123456789")
     typed_text.remember("renew passport")
     tel = telemetry.Telemetry(tmp_path, SessionClock(), session_id="s")
     tel.event("turn_done", turn=1, text='answer "1. renew passport"\ndone "Added renew passport."')
     tel.event("run_done", status="done", summary="Added renew passport.")
+    tel.event("list_done", summary="The key is not-a-real-key-0123456789")
     tel.close()
     typed_text.forget_all()
     log = (tmp_path / "s.jsonl").read_text()
     assert "renew passport" not in log  # the log itself stays masked
-    assert record.parse(record.read_jsonl(log))["answer"] == "1. renew passport Added renew passport."
+    answer = "1. renew passport Added renew passport. The key is [redacted]"
+    assert record.parse(record.read_jsonl(log))["answer"] == answer
 
 
 # ------------------------------------------------------------------ the CLI

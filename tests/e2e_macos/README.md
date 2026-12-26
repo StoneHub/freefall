@@ -464,12 +464,12 @@ automatic login, System Integrity Protection off), boots it without a window
 or a shared clipboard, copies in this checkout's **committed** files, the
 helpers, the test site and the app, and runs `helpers/image_setup.sh` there:
 
-- the VM marker (`/etc/freefall-e2e-vm`) that `agent_service.sh` checks before
-  it types or clicks anything, so it never runs on a real Mac (exit 3);
+- the VM marker (`/etc/freefall-e2e-vm`), which `tart_image.py` writes before
+  anything else: every script that changes settings, types or clicks stops
+  without it (exit 3), so none runs on a real Mac or a CI runner;
 - Freefall and a Python for its brain, in Drive, with the `local` decider;
 - the permissions a user would grant, written to the VM's own privacy
-  database (possible only with System Integrity Protection off, and the
-  script stops on any machine that is not a virtual Mac);
+  database (possible only with System Integrity Protection off);
 - LaunchAgents for the test site (loopback, port 8080) and the agent service;
 - the seed (`seed.json`), then a clean desktop.
 
@@ -494,7 +494,8 @@ python3 scripts/e2e_suite.py --backend tart --via app --live \
 ```
 
 - The key goes to the VM's brain through ssh's standard input: never into the
-  image, a file or an argument. The runner takes every `*_API_KEY` and
+  image, a file or an argument. Only the keys that the `--provider` and
+  `--decider` models read go in. The runner takes every `*_API_KEY` and
   `FREEFALL_FAKE_*` variable out of its own environment first.
 - `--set max_edge=1024` sets one of the brain's settings, `--set
   confirmations=false` also turns the app's switch off, and `--set
@@ -503,7 +504,8 @@ python3 scripts/e2e_suite.py --backend tart --via app --live \
 - A model server on this Mac: `--host-port 11434` lets the VM reach that one
   loopback port.
 - Two at a time: `--shard 1/2 --vm-name freefall-e2e-w1` and `--shard 2/2
-  --vm-name freefall-e2e-w2` (Apple allows two macOS guests per Mac).
+  --vm-name freefall-e2e-w2` (Apple allows two macOS guests per Mac). The
+  runner deletes only clones it made; the name of any other VM is an error.
 - Each result has `host_idle`, this Mac's idle CPU at the start and the end of
   the case. The runner waits for 30% before it starts one; `starved_ids` in
   the summary names those that ran short. Run them again before you count them.

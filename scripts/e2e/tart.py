@@ -9,6 +9,9 @@ user over ssh with a key of its own (no host ssh config, keys or agent):
   ssh <user>@<ip> -- <start steps, the agent, the pass check>
   tart stop <vm>; tart delete <vm>
 
+It stops and deletes only a VM it cloned itself: a file beside the ssh key
+says so (`clone-<vm>`), and a name some other VM has is an error.
+
 Nothing is shared with the host: no folder, no sound and no clipboard (Tart
 shares the clipboard by default, and cases copy and paste).
 
@@ -161,7 +164,7 @@ def split_files(text: str) -> dict[str, str]:
 class TartVM:
     base: str = "freefall-e2e-base"
     name: str = "freefall-e2e-case"
-    user: str = "tester"
+    user: str = "admin"  # the public images' own user
     key: Path = SSH_KEY
     known_hosts: Path = KNOWN_HOSTS
     tart: str = "tart"
@@ -196,6 +199,10 @@ class TartVM:
         """A fresh clone of the base image, booted, with ssh answering (and,
         via_app, the brain and the app up)."""
         self.stop()
+        if self.name in self._names():
+            raise RuntimeError(f"harness: a VM named {self.name} exists and this suite did not make it: use --vm-name")
+        self.mark.parent.mkdir(parents=True, exist_ok=True)
+        self.mark.touch()
         self._do([self.tart, "clone", self.base, self.name])
         self._do([self.tart, "set", self.name, "--mac", fixed_mac(self.name)])
         argv = [self.tart, "run", self.name, *RUN_FLAGS]
@@ -251,9 +258,23 @@ class TartVM:
         if res.returncode != 0:
             raise RuntimeError(f"harness: the app did not start ({res.returncode}): {res.stderr.strip()[:300]}")
 
+    @property
+    def mark(self) -> Path:
+        """There while a VM of this name is a clone the suite made (also one a
+        killed run left behind)."""
+        return self.key.parent / f"clone-{self.name}"
+
+    def _names(self) -> list[str]:
+        return self._do([self.tart, "list", "--quiet"]).stdout.split()
+
     def stop(self) -> None:
+        """Ends and deletes the clone; a VM the suite did not make is left alone."""
+        if not self.mark.exists():
+            return
         self.halt()
         self._do([self.tart, "delete", self.name], check=False)
+        if self.name not in self._names():
+            self.mark.unlink()
 
     def screenshot(self) -> bytes | None:
         """The VM's screen as a PNG, or None when it cannot be read. Never the host's."""
