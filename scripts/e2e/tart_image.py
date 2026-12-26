@@ -46,8 +46,14 @@ def make_key(key: Path) -> str:
 
 
 def seed_script() -> str:
-    steps = "\n".join(vocab.guest_step(s) for s in suite.load_seed()["steps"])
-    return "#!/bin/bash\nset -eu\n" + steps + "\n"
+    """The seed's steps, stopping at the first that fails. Each is a group, so
+    its last command decides, as when the runner sends a step on its own."""
+    out = ["#!/bin/bash"]
+    for i, step in enumerate(suite.load_seed()["steps"], 1):
+        out.append(
+            f"{{\n{vocab.guest_step(step)}\n}} || {{ echo 'seed step {i} ({next(iter(step))}) failed' >&2; exit 1; }}"
+        )
+    return "\n".join(out) + "\n"
 
 
 def boot(vm: TartVM, public_key: str) -> None:
@@ -77,8 +83,10 @@ def copy_in(vm: TartVM, app: Path) -> None:
     ):
         sh(["rsync", "-a", "--delete", "-e", rsh, f"{src}/", f"{dest}:{to}/"])
     tree = subprocess.run(["git", "-C", str(ROOT), "archive", "HEAD"], check=True, capture_output=True).stdout
-    vm.feed(vm.ssh_argv("tar -x -C ~/freefall"), 300, tree)
-    vm.feed(vm.ssh_argv("cat > ~/E2E/seed.sh"), 60, seed_script().encode())
+    for command, data in (("tar -x -C ~/freefall", tree), ("cat > ~/E2E/seed.sh", seed_script().encode())):
+        res = vm.feed(vm.ssh_argv(command), 300, data)
+        if res.returncode != 0:
+            raise RuntimeError(f"{command} failed in the VM: {res.stderr.strip()[:300]}")
 
 
 def main(argv: list[str] | None = None) -> int:

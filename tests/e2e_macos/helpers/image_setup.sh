@@ -18,10 +18,10 @@ case "$(sysctl -n hw.model)" in
   *) echo "image_setup.sh: refusing to run: this is not a virtual Mac" >&2; exit 3 ;;
 esac
 
-grant() {  # grant <db> <service> <client type: 0 bundle id, 1 path> <client> [target bundle id]
+grant() {  # grant <service> <client type: 0 bundle id, 1 path> <client> [target bundle id]: its SQL
   local target="'UNUSED'" kind=NULL
-  if [ -n "${5:-}" ]; then target="'$5'"; kind=0; fi
-  sudo sqlite3 "$1" "INSERT OR REPLACE INTO access (service, client_type, client, auth_value, auth_reason, auth_version, indirect_object_identifier_type, indirect_object_identifier) VALUES ('$2', $3, '$4', 2, 0, 1, $kind, $target);"
+  if [ -n "${4:-}" ]; then target="'$4'"; kind=0; fi
+  printf '%s\n' "INSERT OR REPLACE INTO access (service, client_type, client, auth_value, auth_reason, auth_version, indirect_object_identifier_type, indirect_object_identifier) VALUES ('$1', $2, '$3', 2, 0, 1, $kind, $target);"
 }
 
 user_db() {
@@ -65,23 +65,46 @@ system() {
   local all="/Library/Application Support/com.apple.TCC/TCC.db" mine db s a
   mine="$(user_db)"
   for db in "$all" "$mine"; do
+    {
     # The app itself: what a user turns on in System Settings.
-    for s in Accessibility ScreenCapture PostEvent ListenEvent; do grant "$db" "kTCCService$s" 0 ai.freefall.app; done
+    for s in Accessibility ScreenCapture PostEvent ListenEvent; do grant "kTCCService$s" 0 ai.freefall.app; done
     # The harness: ssh commands and the agent service's shell.
     for a in /usr/libexec/sshd-keygen-wrapper /bin/bash /usr/bin/osascript; do
-      for s in Accessibility ScreenCapture PostEvent SystemPolicyAllFiles; do grant "$db" "kTCCService$s" 1 "$a"; done
+      for s in Accessibility ScreenCapture PostEvent SystemPolicyAllFiles; do grant "kTCCService$s" 1 "$a"; done
       for s in com.apple.systemevents com.apple.finder com.apple.Safari com.apple.mail com.apple.Notes \
         com.apple.iCal com.apple.TextEdit com.apple.systempreferences com.apple.calculator com.apple.Terminal; do
-        grant "$db" kTCCServiceAppleEvents 1 "$a" "$s"
+        grant kTCCServiceAppleEvents 1 "$a" "$s"
       done
-      grant "$db" kTCCServiceCalendar 1 "$a"
+      grant kTCCServiceCalendar 1 "$a"
     done
+    } | sudo sqlite3 -bail -cmd '.timeout 20000' "$db"  # tccd may hold the database
   done
   sudo killall tccd 2>/dev/null || true
+  capture_approvals
 
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/E2E/logs"
   agent ai.freefall.e2e.site "$HOME/freefall/.venv/bin/python" "$HOME/E2E/helpers/site_server.py" "$HOME/E2E/site"
   agent ai.freefall.e2e.service /bin/bash "$HOME/E2E/helpers/agent_service.sh"
+}
+
+capture_approvals() {
+  # macOS also asks again every month whether an allowed app may record the
+  # screen ("bypass the system private window picker"); that sheet would sit
+  # on top of a case. Answered here, for this VM only, for years ahead.
+  local dir="$HOME/Library/Group Containers/group.com.apple.replayd"
+  mkdir -p "$dir"
+  /usr/bin/python3 - "$dir/ScreenCaptureApprovals.plist" \
+    "$HOME/Applications/Freefall.app/Contents/MacOS/Freefall" /usr/libexec/sshd-keygen-wrapper /bin/bash <<'PY'
+import datetime, plistlib, sys
+path, *clients = sys.argv[1:]
+later = datetime.datetime(2099, 1, 1)
+row = {"kScreenCaptureAlertableUsageCount": 1, "kScreenCaptureApprovalLastAlerted": later,
+       "kScreenCaptureApprovalLastUsed": later, "kScreenCapturePrivacyHintDate": later,
+       "kScreenCapturePrivacyHintPolicy": 2592000}
+with open(path, "wb") as fh:
+    plistlib.dump({c: row for c in clients}, fh)
+PY
+  killall replayd 2>/dev/null || true
 }
 
 agent() {  # agent <label> <program> <args...>: a LaunchAgent that stays up
