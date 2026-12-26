@@ -936,9 +936,11 @@ public final class Executor {
         let app = AXNode.application(pid: pid)
         let t = clock.now()
 
+        var focusedNode = false
         func focus() -> Bool {
             guard node.set(kAXFocusedAttribute, kCFBooleanTrue) else { return false }
             lastFocused = node
+            focusedNode = true
             return true
         }
         // The pixel path at the element's centre, for elements without the AX action.
@@ -972,8 +974,17 @@ public final class Executor {
                 return out
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
-                                      axInsert: { self.axType(text, app: app, planned: []) },
-                                      clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
+                                      axInsert: {
+                                          // The field took AX focus: insert into it first. What the
+                                          // app reports focused (a combo box's inner field) only
+                                          // while that sits with the field, never a dialog's own field.
+                                          if focusedNode, node.isText,
+                                             let inserted = self.axType(text, field: AXTextField(node), planned: []) { return inserted }
+                                          guard AXSearch.fieldFocus(node, app: app) == .inField else { return nil }
+                                          return self.axType(text, app: app, planned: [])
+                                      },
+                                      clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) },
+                                      fieldFocus: { AXSearch.fieldFocus(node, app: app) })
             if out.ok { out.cursor = center }
             return out
         default:
@@ -1073,8 +1084,19 @@ public final class Executor {
     static let axFocusFailed = ExecOutcome(ok: false, error: "ax_focus_failed", via: "none",
                                            observed: ["detail": "the field refused AX focus; nothing was clicked or typed"])
 
+    static let focusLeftFieldRefusal = ExecOutcome(
+        ok: false, error: "stale_target", via: "none",
+        observed: ["detail": "focus is in a sheet, dialog or menu outside the field; nothing was typed"])
+
+    /// Key events go to whatever has focus. `fieldFocus` says where that is
+    /// (`FocusGuard.fieldFocus`). In a sheet, dialog or menu outside the
+    /// field (a modal dialog that kept focus on its default button while AX
+    /// focus on the field behind it was accepted) nothing is typed
+    /// (`stale_target`). In another ordinary window of the app the field is
+    /// clicked once to bring its window forward, then checked again.
     func typeIntoElement(_ text: String, pid: pid_t, mapping: Mapping?, focus: () -> Bool, axOnly: Bool = false,
-                         axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome) -> ExecOutcome {
+                         axInsert: () -> ExecOutcome?, clickCenter: () -> ExecOutcome,
+                         fieldFocus: () -> FocusGuard<AXContainer>.FieldFocus = { .inField }) -> ExecOutcome {
         var clicked = false
         if !focus() {
             if axOnly { return Self.axFocusFailed }
@@ -1093,6 +1115,15 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: "off_target_element", via: "none",
                                    observed: ["detail": "target app is not frontmost; keys would reach another app"])
             }
+        }
+        switch fieldFocus() {
+        case .inField: break
+        case .blocked: return Self.focusLeftFieldRefusal
+        case .otherWindow:
+            if clicked || axOnly { return Self.focusLeftFieldRefusal }
+            let c = clickCenter()
+            guard c.ok else { return c }
+            guard fieldFocus() == .inField else { return Self.focusLeftFieldRefusal }
         }
         let prevPreferAX = preferAX
         preferAX = false

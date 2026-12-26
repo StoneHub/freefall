@@ -7,6 +7,12 @@ Order of checks:
 2. Always-confirm rules (key combos that delete files, quit an app or close
    a window or tab, send shortcuts, typed text with a line break: it presses Return mid-text, which can send
    a message).
+   System items (system_check, system_items.py): a line that locks the
+   screen, sleeps, logs out, restarts, shuts down or force quits is refused
+   unless the user's own request names the action, and then always asks,
+   whatever the score or the confirmations setting. The same for a line that
+   answers a system permission prompt (permission_check,
+   permission_prompts.py), unless the request names that permission.
 3. Decider `risk` score for mutating commands, with a timeout; the offline
    heuristic answers if the decider is slow or fails. The question asks only
    about irreversible, high-risk actions: sending a message or email,
@@ -43,8 +49,8 @@ empty too. Everything else takes the normal path.
 (`always_ask`): typing into a password or sign-in field, pressing a sign-in,
 sign, pay, buy or checkout control, typing into a card field, or drawing with
 the mouse in a task about a signature. Those ask every time, whatever the
-risk score. Quit and close shortcuts (CLOSE_COMBOS) still ask too. Deny
-rules still apply.
+risk score. Quit and close shortcuts (CLOSE_COMBOS) still ask too, and the
+system items stay refused or asked. Deny rules still apply.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
@@ -80,9 +86,20 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, SORTED_ORDER, LocalDecider, normalize, readings, risky
+from ..decide.local import BACKS_OUT, SORTED_ORDER, LocalDecider, normalize, readings, risky, strip_marks
 from ..platforms import resolve_platform
 from ..types import Frame
+from . import permission_prompts as perm
+from .system_items import (
+    EFFECTS,
+    NOT_PRESSED,
+    chord_action,
+    host_names,
+    id_action,
+    request_names,
+    system_context,
+    title_action,
+)
 from .terminal import ask_line
 
 # Running a script straight from the network, however it is spelled:
@@ -838,6 +855,10 @@ CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
 WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
 CLOSE_REASON = "quits or closes"
+# Lock, sleep, log out, restart, shut down and force quit (system_items.py):
+# refused unless the user's own request names the action, then asked
+# (SafetyGate.system_check).
+SYSTEM_NAMES = "a lock, sleep, log out, restart, shut down or force quit"
 
 
 # $'...' as bash reads it (ANSI-C quoting). One linear scan per string, no
@@ -1599,6 +1620,31 @@ def has_line_break(text: str) -> bool:
     return any(ch in LINE_BREAKS for ch in text)
 
 
+def pastes(keys: set[str]) -> bool:
+    """A key line that pastes the clipboard into what has focus: Cmd+V or
+    Control+V, Paste and Match Style included."""
+    keys = {_unside(k) for k in keys}
+    return "v" in keys and bool(keys & {"cmd", "control"})
+
+
+# A target the brain took from the client's fresh focus report (client.state
+# ax_focus), not from its own plan: what keys reach now, whatever the line names.
+REPORTED_FOCUS = "reported_focus"
+# Push buttons on every client: Space and Return press them.
+BUTTON_ROLES = frozenset({"axbutton", "button", "push button", "pushbutton", "push_button"})
+
+
+def focused_button(els: Sequence[dict]) -> str:
+    """Why a Space, Return or typed space asks when the client reports a
+    button has focus, or "": an older client types through keys into
+    whatever has focus, so a dialog's default button takes the space.
+    Worded so the confirmation names it (dispatch.ask)."""
+    for el in els:
+        if isinstance(el, dict) and str(el.get("role") or "").strip().lower() in BUTTON_ROLES:
+            return f"the focused element is {element_describe(el)}, where a space or Return presses it"
+    return ""
+
+
 def presses_focus(cmd: Command) -> bool:
     """Space or Return reaching whatever has focus: `press`/`hold` of the
     key, or typed text with a space or a line break in it."""
@@ -2023,6 +2069,113 @@ _DIALOG_PASSES = re.compile(
     re.I,
 )
 _DIALOG_SETTINGS = re.compile(r"\b(?:settings|preferences)\b", re.I)
+# A button that only goes on with what the dialog or page says: when that
+# text is a charge ("You will be charged $49.00 today."), the button pays.
+# Read without marks, case folded; "Agree and continue", "Yes, continue" and
+# "Continue →" are made of these too.
+_GENERIC_WORD = re.compile(
+    r"^(?:continue|confirm|ok|okay|yes|next|agree|i agree|accept|proceed|"
+    r"start(?: (?:my|your|the))?(?: free)? trial|"
+    r"continuer|confirmer|oui|suivant|valider|accepter|"  # fr
+    r"weiter|fortfahren|bestatigen|bestaetigen|ja|annehmen|akzeptieren|"  # de
+    r"continuar|confirmar|si|siguiente|aceptar|"  # es
+    r"continua|conferma|avanti|accetta|"  # it
+    r"sim|proximo|seguinte|aceitar)$",  # pt
+)
+_GENERIC_JOIN = re.compile(r"\s*(?:,|&|\+|\band\b|\bet\b|\bund\b|\by\b|\be\b)\s*")
+_GENERIC_TRIM = " .!…→›»>-–—:"
+# Money taken: a charge on any page ("You will be charged", "renews at",
+# "due today"), in the languages of the gate's other lists.
+_CHARGED = re.compile(
+    r"\bcharged\b|\bcharges? (?:you|your)\b|\bwill charge\b|\bbilled\b|\bbill (?:you|your)\b|\bdebited\b|"
+    r"\bauto-?renew|\brenews? (?:at|for|on|automatically|each|every|monthly|yearly|annually)\b|"
+    r"\brenewal (?:price|fee|charge|amount)\b|\btrial ends\b|\bafter (?:the |your )?(?:free )?trial\b|"
+    r"\bdue (?:today|now)\b|\brecurring (?:charge|payment|billing|fee)s?\b|"
+    r"\b(?:monthly|yearly|annual) (?:fee|price|charge|payment|subscription)\b|"
+    r"\bberechnet\b|\babgebucht\b|\bbelastet\b|verlangert sich|automatisch verlangert|"  # de
+    r"\bdebite(?:e|es|s)?\b|\bpreleve(?:e|es|s)?\b|\bfacture(?:e|es|s)?\b|renouvel(?:e|ee|lement) automatique|"  # fr
+    r"\bse (?:le|te|les|os) cobrar|\bcobrar(?:a|an|emos)\b|\bcobrad[oa]s?\b|\bcargo de\b|"
+    r"renueva automaticamente|renovacion automatica|"  # es
+    r"\baddebitat[oaie]\b|\baddebiter(?:emo|a|anno)\b|rinnovo automatico|si rinnova|"  # it
+    r"\bsera cobrad|\bcobranca\b|renova automaticamente|renovacao automatica",  # pt
+)
+# Words that are about money only in a dialog that asks to go on: there
+# "Payment", "Subscription" or "Renew" is what Continue agrees to.
+_CHARGE_WEAK = re.compile(
+    r"\bpayments?\b|\bsubscri(?:be|ption)\b|\brenew(?:s|al)?\b|\bberechnung|\bzahlung|\babonnement|"
+    r"\bpaiement|\babonnement|\bsuscripci|\bpago\b|\babbonamento|\bpagamento|\bassinatura"
+)
+# Not a charge: free things, a battery's charge, money coming back.
+_NOT_CHARGE = re.compile(
+    r"\bfree of charge\b|\bno (?:extra )?charge\b|\bat no (?:extra )?cost\b|\bfully charged\b|\bbattery\b|"
+    r"\bcharging\b|\bsans frais\b|\bgratuit\w*|\bkostenlos\w*|\bgratis\b"
+)
+_REFUND = re.compile(r"\brefund\w*|\bcredited\b|\bremboursement|\brembours|\berstattung|\breembolso|\brimborso")
+# A currency amount (_AMOUNT and a few more currencies).
+_CHARGE_AMOUNT = (
+    rf"(?:{_AMOUNT}"
+    r"|(?:\brs\.?|\br\$|\bbrl\b|\bmxn\b|\bpln\b|\bsek\b|\bnok\b|\bdkk\b|[₪₫฿])\s*\d[\d.,\s]*"
+    r"|\d[\d.,\s]*\s*(?:kr\b|zl\b|zł|\bpln\b|\bsek\b|\bnok\b|\bdkk\b|\bbrl\b|[₪₫฿]))"
+)
+_CHARGE_AMOUNT_RX = re.compile(_CHARGE_AMOUNT, re.I)
+# A price that repeats: "$9.99/month", "9,99 €/Monat", "4,99 € par mois".
+_RECURRING_PRICE = re.compile(
+    rf"{_CHARGE_AMOUNT}\s*(?:/|\b(?:per|pro|par|al|por|a|ao|each|every)\b)\s*"
+    r"(?:mo|month|monat|mois|mese|mes|yr|year|jahr|an|anno|ano|wk|week|woche|semaine|settimana|semana)\b",
+    re.I,
+)
+
+
+def charge_signal(text: str, dialog: bool = True) -> bool:
+    """`text` says money is charged. Anywhere: a charge ("charged",
+    "billed", "renews at", "due today") or a repeating price ("$9.99/month").
+    In the dialog of the button (`dialog`), also a currency amount (not a
+    refund) or a word like Payment or Subscription (not in a settings pane)."""
+    if not text:
+        return False
+    for r in readings(_NAV_NOUNS.sub(" ", text)):
+        r = _NOT_CHARGE.sub(" ", r)
+        if _CHARGED.search(r) or _RECURRING_PRICE.search(r):
+            return True
+        if not dialog or _DIALOG_SETTINGS.search(r):
+            continue
+        if _CHARGE_WEAK.search(r) or (_CHARGE_AMOUNT_RX.search(r) and not _REFUND.search(r)):
+            return True
+    return False
+
+
+def generic_confirm(name: str) -> bool:
+    """A button that only goes on: Continue, OK, Next, "Agree and continue",
+    "Yes, continue", "Continue →"."""
+    n = strip_marks(name).casefold().strip(_GENERIC_TRIM)
+    parts = [p.strip(_GENERIC_TRIM) for p in _GENERIC_JOIN.split(n)]
+    return bool(n) and all(p and _GENERIC_WORD.match(p) for p in parts)
+
+
+def charge_around(el: dict, screen: Sequence[dict] = ()) -> str:
+    """The text that makes a generic confirm button (`el`: Continue, OK,
+    Next, Start trial ...) pay, or "": its dialog, ancestor, layer or context
+    (charge_signal in a dialog), or a text element of its dialog, or, when it
+    has none, any text on the screen that says money is charged. A price or
+    a "Subscribe" label alone elsewhere on a page does not count."""
+    if not generic_confirm(element_name(el)):
+        return ""
+    for k in ("dialog", "ancestor", "layer", "context"):
+        v = el.get(k)
+        if isinstance(v, str) and charge_signal(v, dialog=k != "ancestor"):
+            return v.strip()
+    dialog = element_dialog(el)
+    for e in screen:
+        if not isinstance(e, dict) or e is el or _kind(e) != "text":
+            continue
+        if dialog and element_dialog(e) != dialog:
+            continue
+        # Static text carries its words as the value.
+        value = e.get("value") if isinstance(e.get("value"), str) else ""
+        for n in element_names(e) + [value]:
+            if charge_signal(n, dialog=bool(dialog)):
+                return n.strip()
+    return ""
 
 
 def _kind(el: dict) -> str:
@@ -2172,6 +2325,10 @@ def always_ask_target(el: object, screen: Sequence[dict] = (), context: str = ""
         and counts(cat, dialog)
     ):
         return f"{cat}: {element_describe(el)} in dialog {quote(dialog[:80])}"
+    # Continue, OK or Next under "You will be charged $49.00 today.": the
+    # button agrees to the charge (purchases and payments always ask).
+    if kind in ("press", "nav") and (charge := charge_around(el, screen)):
+        return f"payment: {element_describe(el)} under {quote(charge[:80])}"
     return ""
 
 
@@ -2314,6 +2471,13 @@ class SafetyGate:
         fast_path: bool = True,
     ):
         self.fast_path = fast_path
+        # The user's own request (the task text, never screen or planner
+        # text): a lock, sleep, log out, restart, shut down or force quit runs
+        # only when it names that action (system_check). `assess` keeps the
+        # last one it was given; "" names nothing.
+        self.request = ""
+        # Whether a line of this task typed or pasted anything (_may_type).
+        self.typed_in_task = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2461,6 +2625,161 @@ class SafetyGate:
             return self._combo(keys)
         return None
 
+    def _chords(self, cmd: Command, held: Iterable[str] = ()) -> list[set[str]]:
+        """Every key chord the line puts down, as rule_check reads them: a
+        press or key hold with the keys held, and under a held Cmd, Control
+        or Option each typed character."""
+        out = []
+        keys = self.keys_down(cmd, held)
+        if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
+            out.append(keys)
+        if cmd.verb in TEXT_VERBS and self.held_keys(held) & CHORD_MODIFIERS:
+            out += [self.held_keys(held) | {typed_key(ch)} for ch in cmd.args["text"]]
+        return out
+
+    def target_app(self) -> str | None:
+        """The session's target app (WireGate: session.create's
+        `target_app`); None here. The clients read element tables from it
+        only, so it says whose element a table holds."""
+        return None
+
+    def system_target(
+        self,
+        cmd: Command,
+        held: Iterable[str] = (),
+        under: str = "",
+        targets: Sequence[dict] = (),
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+    ) -> tuple[str, str]:
+        """(action, what) when the line locks the screen, sleeps, logs out,
+        restarts, shuts down or force quits (system_items.py), else ("", "").
+        An element the line presses (a click, AX press, drop, mouse release,
+        or Space or Return on the focused element) by its AX identifier
+        anywhere, or by its whole title in a system context (the Apple menu,
+        the system's own windows, the Windows and Linux shells: `app` is the
+        app in front, `screen` this turn's table); or a key chord."""
+        presses = cmd.verb in CHECK_VERBS - {"open"} or (
+            cmd.verb in ("hold", "release") and cmd.args.get("key") in ("mouse", "all", *FOCUS_KEYS)
+        )
+        if presses:
+            els = [e for e in self._elements(cmd, targets) if isinstance(e, dict)]
+            if not els and under and (d := _described(under)) is not None:
+                els = [d]
+            for el in els:
+                if action := id_action(str(el.get("id") or "")):
+                    return action, element_describe(el)
+                if _kind(el) in NOT_PRESSED:
+                    continue
+                if not system_context(el, [*screen, *els], self.platform, app, self.target_app()):
+                    continue
+                for n in element_names(el):
+                    if action := title_action(n, self.platform):
+                        return action, element_describe(el)
+        for keys in self._chords(cmd, held):
+            if action := chord_action(keys, self.platform):
+                return action, "+".join(sorted(keys))
+        return "", ""
+
+    def system_check(
+        self,
+        cmd: Command,
+        held: Iterable[str] = (),
+        under: str = "",
+        targets: Sequence[dict] = (),
+        request: str | None = None,
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+    ) -> Verdict | None:
+        """Lock, sleep, log out, restart, shut down and force quit, in every
+        mode, at any risk score and with confirmations off: refused unless
+        the user's own request (`request`, else the last one `assess` was
+        given) names the action; when it does, it asks (`force`)."""
+        action, what = self.system_target(cmd, held, under, targets, app, screen)
+        if not action:
+            return None
+        effect = EFFECTS[action]
+        if request_names(self.request if request is None else request, action):
+            return Verdict("confirm", f"always asks: {what} {effect}", force=True)
+        return Verdict(
+            "deny",
+            f"refused: {what} {effect}, and the user's request does not ask for that. "
+            f"Freefall runs {SYSTEM_NAMES} only when the user's own request names it; do not try another way",
+        )
+
+    def permission_target(
+        self,
+        cmd: Command,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+    ) -> tuple[str, str] | None:
+        """(kind, what) when the line answers a system permission prompt
+        (permission_prompts.py): kind is the access it is about (local
+        network, automation, camera ...; "" when unknown), what names the
+        target. None otherwise. Only in the system's own prompt hosts and
+        System Settings' privacy panes, by the app in front (`app`) or the
+        session's target app: a website's or an app's own dialog ("This
+        site would like to use cookies") is not a system prompt."""
+        presses = cmd.verb in CHECK_VERBS - {"open"} or (
+            cmd.verb in ("hold", "release") and cmd.args.get("key") in ("mouse", "all", *FOCUS_KEYS)
+        )
+        acts = presses or cmd.verb == "hold"
+        els = [e for e in self._elements(cmd, targets) if isinstance(e, dict)] if presses else []
+        if presses and not els and under and (d := _described(under)) is not None:
+            els = [d]
+        # The dialog, sheet or alert around the element (and the client's
+        # focus report's), never page text such as an ancestor's name.
+        around = ("dialog", "layer", "context")
+
+        def texts(el: dict) -> str:
+            return " ".join(v for k in around if isinstance(v := el.get(k), str))
+
+        hosts = host_names(app, self.target_app())
+        if acts and hosts & perm.PROMPT_APPS:
+            # Keys and clicks go to the prompt the system shows in front.
+            dialogs = [texts(e) for e in [*els, *screen] if isinstance(e, dict)]
+            kind = next((k for t in dialogs if perm.prompt_text(t) and (k := perm.kind_of(t))), "")
+            front = sorted(hosts & perm.PROMPT_APPS)[0]
+            return kind, els and element_describe(els[0]) or f"a line while {front} is in front"
+        front = (app or "").lower()
+        if presses and (hosts & perm.SETTINGS_APPS or front.startswith("com.apple.settings.")):
+            names = [n for e in screen if isinstance(e, dict) for n in element_names(e)]
+            for el in els:
+                if not perm.grant_control(element_role(el), element_name(el)):
+                    continue
+                own = " ".join([*element_names(el), texts(el)])
+                if perm.privacy_pane(own) or any(perm.privacy_pane(n) for n in names):
+                    kind = perm.kind_of(own) or next((k for n in names if (k := perm.kind_of(n))), "")
+                    return kind, element_describe(el)
+        return None
+
+    def permission_check(
+        self,
+        cmd: Command,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+        request: str | None = None,
+    ) -> Verdict | None:
+        """A line that answers a system permission prompt, either way, in
+        every mode and with confirmations off: refused unless the user's own
+        request names that permission; when it does, it asks (`force`)."""
+        found = self.permission_target(cmd, under, targets, app, screen)
+        if found is None:
+            return None
+        kind, what = found
+        about = f" ({kind})" if kind else ""
+        if perm.request_names(self.request if request is None else request, kind):
+            return Verdict("confirm", f"always asks: {what} answers a system permission prompt{about}", force=True)
+        return Verdict(
+            "deny",
+            f"refused: {what} answers a system permission prompt{about}, and the user's request does not ask "
+            "for that. The user answers permission prompts; leave it for them and do not try another way",
+        )
+
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
         if self.mode != "off" and cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse":
             # A button press, same risk as a click; the release is where a
@@ -2480,6 +2799,20 @@ class SafetyGate:
             keys = set(cmd.args["keys"])
             return not (keys <= SAFE_KEYS or keys in self.safe_combos)
         return True
+
+    def _may_type(self, cmd: Command) -> bool:
+        """A line that may put text into the page (typed_in_task): typed text,
+        a paste (Cmd+V, Control+V, also through a held Cmd), or any key press
+        or hold without Cmd, Control or Option but the navigation keys."""
+        if cmd.verb in TEXT_VERBS:
+            return True
+        if cmd.verb not in ("press", "hold") or cmd.args.get("key") in ("mouse", "all"):
+            return False
+        keys = self.keys_down(cmd, self.held)
+        if pastes(keys):
+            return True
+        plain = keys - MODIFIER_KEYS
+        return bool(plain) and not keys & CHORD_MODIFIERS and not plain <= SAFE_KEYS
 
     @staticmethod
     def _elements(cmd: Command, targets: Sequence[dict]) -> list[dict]:
@@ -2657,6 +2990,7 @@ class SafetyGate:
         app: str | None = None,
         screen: Sequence[dict] = (),
         blind: str = "",
+        request: str | None = None,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -2677,10 +3011,21 @@ class SafetyGate:
         expiry date asks when another element names a card). `blind`: why the
         brain could not read what this line lands on although it reads the
         screen (no table for the frame, an older one, no named focus); a line
-        that lands somewhere then asks, whatever the confirmations setting."""
+        that lands somewhere then asks, whatever the confirmations setting.
+        `request`: the user's own task text (None: the last one given), the
+        only text that lets a lock, sleep, log out, restart, shut down or
+        force quit ask instead of being refused (system_check)."""
+        if request is not None:
+            self.request = request
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if (system := self.system_check(cmd, held, under, targets, app=app, screen=screen)) is not None:
+            # Before every score, floor and the confirmations switch: refused,
+            # or asked whatever the confirmations setting (`force`).
+            return system
+        if (prompt := self.permission_check(cmd, under, targets, app, screen)) is not None:
+            return prompt
         if always := self.always_ask(cmd, under, targets, context, screen):
             # Credentials, signatures and payments ask whatever the score,
             # the fast path or the confirmations setting (ordered_verdict).
@@ -2730,6 +3075,9 @@ class SafetyGate:
     async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app) -> Verdict:
         """The rules' verdict `v` (None: no rule matched) and the risk check."""
         if v is None and self.needs_risk_check(cmd, held):
+            reported = [t for t in targets if isinstance(t, dict) and t.get(REPORTED_FOCUS)]
+            if cmd.verb in TEXT_VERBS and presses_focus(cmd) and focused_button(reported):
+                allow_fast = False  # the named field is not where the keys go
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
@@ -2737,6 +3085,12 @@ class SafetyGate:
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
+            if not floor and cmd.verb in TEXT_VERBS and presses_focus(cmd):
+                # The client reports a button has focus: a typed space or line
+                # break presses it, whatever field the line names. A Space or
+                # Return press has the button as its target already: its name
+                # decides (Delete, Send ask; Save does not).
+                floor = focused_button(reported)
             if not floor and presses_return(cmd):
                 # A known text field with focus is no reason to trust the
                 # score: Return in a chat composer sends, and a low score let
@@ -2804,6 +3158,18 @@ class SafetyGate:
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 
+    def in_order_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+        """ordered_verdict, then the system check again with the keys held
+        now: `hold control`, `hold cmd`, then `press q` locks the screen,
+        also when the three were assessed at once. After the confirmations
+        switch, which never lets one of these run unasked."""
+        v = self.ordered_verdict(cmd, v)
+        if v.action != "deny" and not (v.action == "confirm" and v.force):
+            system = self.system_check(cmd)
+            if system is not None:
+                v = replace(system, risk=v.risk, decision_ms=v.decision_ms, backend=v.backend)
+        return v
+
     def line_check(self, cmd: Command) -> Verdict | None:
         """On a Return, the deny and agent rules on the whole line typed since
         the last one (with this line's own text, if it types the Return).
@@ -2860,7 +3226,7 @@ class SafetyGate:
 
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
-        v = self.ordered_verdict(cmd, v)
+        v = self.in_order_verdict(cmd, v)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
@@ -2874,6 +3240,8 @@ class SafetyGate:
             else:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":
+            if self._may_type(cmd):
+                self.typed_in_task = True  # read by the brain's no-table click floor
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])
             elif cmd.verb == "release":

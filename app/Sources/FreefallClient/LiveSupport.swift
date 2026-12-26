@@ -4,6 +4,14 @@ import FreefallCore
 
 extension AXNode: ContextNode {}
 
+/// One AX element compared by identity (CFEqual): the container a focus
+/// read found, for `FocusGuard`.
+public struct AXContainer: Equatable, @unchecked Sendable {
+    public let element: AXUIElement
+    public init(_ element: AXUIElement) { self.element = element }
+    public static func == (a: AXContainer, b: AXContainer) -> Bool { CFEqual(a.element, b.element) }
+}
+
 /// Answers `ax.query`: the actionable elements of the target app (or, only
 /// in a session without a target, the frontmost app) with their frames in
 /// screenshot pixels. The brain matches spoken targets ("the search field",
@@ -196,6 +204,45 @@ public enum AXSearch {
             p = n.parent
         }
         return (role, title, context)
+    }
+
+    /// The sheet, dialog, menu, popover or window around the focused element
+    /// of the app AX may read (`FocusGuard`): what Return or Space would land
+    /// in. Off the main thread, like `focus(of:)`.
+    public static func focusContainer(of a: NSRunningApplication?) -> AXContainer? {
+        guard let a else { return nil }
+        let root = AXNode.application(pid: a.processIdentifier)
+        AXUIElementSetMessagingTimeout(root.element, 0.1)
+        guard let f = timed(root.focused) else { return nil }
+        return container(of: f).map { AXContainer($0.element) }
+    }
+
+    /// Each AX read here answers within 0.1 s: these run on the input queue,
+    /// and an app that hangs must not hold it (and Stop) for seconds.
+    static func timed(_ n: AXNode?) -> AXNode? {
+        if let n { AXUIElementSetMessagingTimeout(n.element, 0.1) }
+        return n
+    }
+
+    /// The nearest sheet, dialog, menu, popover or window that is or holds
+    /// `n` (`FocusGuard.container`), without the window fallback.
+    static func walkContainer(of n: AXNode) -> AXNode? {
+        FocusGuard<AXContainer>.container(of: n, parent: { timed($0.parent) }, role: { $0.role }, subrole: { $0.subrole })
+    }
+
+    /// `walkContainer`, else the element's window (a web field can sit
+    /// deeper than the walk goes).
+    static func container(of n: AXNode) -> AXNode? {
+        walkContainer(of: n) ?? timed(n.node(kAXWindowAttribute))
+    }
+
+    /// Where key events typed for `field` would land (`FocusGuard.fieldFocus`).
+    static func fieldFocus(_ field: AXNode, app: AXNode) -> FocusGuard<AXContainer>.FieldFocus {
+        AXUIElementSetMessagingTimeout(app.element, 0.1)
+        return FocusGuard<AXContainer>.fieldFocus(
+            focused: timed(app.focused), field: field, container: { walkContainer(of: $0) },
+            window: { timed($0.node(kAXWindowAttribute)) }, role: { $0.role }, subrole: { $0.subrole },
+            same: { CFEqual($0.element, $1.element) })
     }
 
     /// The app's on-screen window rectangles in frame pixels (the same

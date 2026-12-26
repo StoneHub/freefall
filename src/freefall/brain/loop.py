@@ -44,6 +44,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..instant import is_browser
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
@@ -52,13 +53,17 @@ from ..safety.gate import (
     CHORD_MODIFIERS,
     FOCUS_KEYS,
     MODIFIER_KEYS,
+    REPORTED_FOCUS,
     SECURE_FIELD,
     SafetyGate,
     Verdict,
     always_ask_target,
+    focused_button,
     has_line_break,
     leaves_field_at,
+    pastes,
     presses_focus,
+    text_field,
 )
 from ..safety.acting import acting
 from ..safety.killswitch import KillSwitch
@@ -391,6 +396,23 @@ SEND_TASK = re.compile(
     re.IGNORECASE,
 )
 SEND_TARGET = re.compile(r"\b(send|submit|post|reply|envoyer|enviar|senden|invia)\b", re.IGNORECASE)
+# A task that asks to commit something a click on an unnamed control may do:
+# send, submit, reply, forward, post, pay, buy, order, sign up (`Brain._blind_commit_verdict`).
+COMMIT_TASK = re.compile(
+    r"\b(send|sends|submit|submits|reply|replies|respond|forward|post|publish|tweet|pay|pays|buy|purchase|"
+    r"order|checkout|check out|book|reserve|donate|subscribe|sign up|register|apply|"
+    r"envoyer|envoie|envoyez|répondre|réponds|transférer|payer|acheter|commander|"
+    r"enviar|envía|envia|responder|reenviar|pagar|comprar|pedir|"
+    r"senden|schick|schicke|absenden|antworte|weiterleiten|bezahlen|kaufen|bestellen)\b",
+    re.IGNORECASE,
+)
+# The money part of it: a click there may be a Pay or Buy button, which asks
+# even with confirmations off (as a named one does, `always_ask`).
+PAY_TASK = re.compile(
+    r"\b(pay|pays|buy|purchase|order|checkout|check out|donate|subscribe|payer|acheter|commander|"
+    r"pagar|comprar|pedir|bezahlen|kaufen|bestellen)\b",
+    re.IGNORECASE,
+)
 SEARCH_FIELD = re.compile(r"search|find|filter|look ?up|recherche|buscar|suche", re.IGNORECASE)
 # A field for writing a message: Return there may send it, in any app.
 MESSAGE_FIELD = re.compile(r"\b(messag\w*|repl(?:y|ies)|compos\w*|comments?|post)\b", re.IGNORECASE)
@@ -1146,11 +1168,23 @@ class Brain:
             out.append(self._hit(*self._pointer_at))
         elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
             out += self._focused()
-        elif v == "type":
+        elif v == "type" or (v == "press" and pastes(set(a["keys"]))):
             # One word typed into a password, sign-in, signature or card
             # field always asks (SafetyGate.always_ask), so that field is
-            # the target even without a space to press anything.
-            out += [f for f in self._focused() if always_ask_target(f, screen, weak=True)]
+            # the target even without a space to press anything. A paste
+            # (cmd+v, control+v) puts text there the same way.
+            focused = self._focused()
+            out += [f for f in focused if always_ask_target(f, screen, weak=True)]
+            if v == "press" and not focused:
+                # Focus unknown: the paste may land in any card or password
+                # field on the screen.
+                out += [e for e in screen if text_field(e) and always_ask_target(e, screen, weak=True)]
+        if v in ("type", "el_type") and any(c in a["text"] for c in " \n\r") and not self._client_stale:
+            # The client says a button has focus (a dialog's default button):
+            # a typed space or line break reaches it, also when the line names
+            # a field (an older client types through keys into whatever has focus).
+            if (f := self.client_focus()) and focused_button([f]):
+                out.append({**f, REPORTED_FOCUS: True})
         targets = [e for e in out if e]
         blind = ""
         if self.reads_tables():
@@ -1205,7 +1239,18 @@ class Brain:
             hit = None
         if not keeps_app(cmd, hit, focus_before, held, self.clicks_keep_app()):
             self._plan_app = None
-        return {"targets": targets, "held": held, "app": app, "screen": screen, "blind": blind}
+        # The user's own request, never screen or planner text: only it can
+        # let a lock, sleep, log out, restart, shut down or force quit ask
+        # instead of being refused (gate.system_check).
+        request = getattr(self, "task", "") or ""
+        return {
+            "targets": targets,
+            "held": held,
+            "app": app,
+            "screen": screen,
+            "blind": blind,
+            "request": request,
+        }
 
     def _secure_focus_asks(self, cmd: Command, v: Verdict) -> Verdict:
         """Space or Return into a password field the client found (it
@@ -1669,7 +1714,10 @@ class Brain:
             )
         else:
             verdict = await self._finalize(
-                cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, await assessment), sends)
+                cmd,
+                self._blind_commit_verdict(
+                    cmd, self._resend_verdict(cmd, self._secure_focus_asks(cmd, await assessment), sends)
+                ),
             )
         timing.extra["verdict"] = verdict.action
         if cmd.verb in ("type", "el_type"):
@@ -1760,7 +1808,7 @@ class Brain:
             self._log("fast_path_fallback", line=cmd.raw)
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
             again = await self.gate.assess(cmd, frame, context, allow_fast=False, **(plan or {}))
-            verdict = await self._finalize(cmd, again)
+            verdict = await self._finalize(cmd, self._blind_commit_verdict(cmd, again))
             timing.extra["verdict"] = verdict.action
             timing.extra["risk_backend"] = verdict.backend
             if verdict.risk is not None:
@@ -2497,6 +2545,39 @@ class Brain:
             # keep that reason first, it is the stronger one.
             return replace(v, action="confirm", reason=f"{v.reason}; {reason}")
         return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, force=True)
+
+    def _blind_commit_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+        """A pixel click the gate cannot name asks when it may send, submit
+        or pay. With no element table (Drive, Background with an empty one)
+        nothing names what lands under the click, so a decider that scores
+        it 0 let a click on Mail's Send arrow or a form's Submit button
+        through unasked (prd4; the same on v0.3.1). In a task about paying
+        it asks at every such click, as a named Pay button does, even with
+        confirmations off. Otherwise it asks once something was typed in this
+        task (a message composed, a form filled) and the task commits
+        something (COMMIT_TASK) or the app is a chat or mail app or a
+        browser; the clicks that open a compose window or a field before
+        that run as before. Stricter only: it never lowers a verdict, and it
+        stays as a floor once these modes have a table. Apart from paying it
+        follows the confirmations switch like a named Send."""
+        if v.action != "allow" or cmd.verb not in ("click", "double") or "x" not in cmd.args:
+            return v
+        table = self.table
+        if table is not None and table.elements:
+            return v  # a table names the targets; the gate judged the click by them
+        task = getattr(self, "task", "") or ""
+        pays = bool(PAY_TASK.search(task))
+        if not pays:
+            typed_here = getattr(self.gate, "typed_in_task", False) or bool(self._typed_since_click.strip())
+            apps = (self.notes_app(), self.frontmost_app(), self._opened)
+            in_app = any(isinstance(a, str) and (CHAT_APPS.search(a) or is_browser(a)) for a in apps)
+            if not (typed_here and (COMMIT_TASK.search(task) or in_app)):
+                return v
+        if not pays and getattr(self.gate, "confirmations", True) is False:
+            return v
+        reason = "no element table: this click may press Send, Submit or Pay"
+        self.print(f"  {cmd.raw}: {reason}, asking")
+        return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, force=pays)
 
     @staticmethod
     def _resends(verdict: Verdict) -> bool:

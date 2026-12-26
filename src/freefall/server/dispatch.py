@@ -1,8 +1,10 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
+import time
 import uuid
 from contextlib import suppress
 from io import BytesIO
@@ -143,6 +145,11 @@ class WireGate(SafetyGate):
         self.held = session.held
         self.line = session.typed_line
 
+    def target_app(self):
+        """The session's target app: element tables come from it only."""
+        target = getattr(self.s, "target_app", None)
+        return target if isinstance(target, str) else None
+
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
         gate names them (mouse_left is the mouse). The Windows and Linux
@@ -195,7 +202,7 @@ class WireGate(SafetyGate):
         return approved is True
 
     async def finalize(self, cmd, v):
-        v = self.ordered_verdict(cmd, v)
+        v = self.in_order_verdict(cmd, v)
         s = self.s
         await s.emit(
             "computer.safety.finished",
@@ -274,6 +281,10 @@ class WireSink(Executor):
         # last await before a line is posted.
         self.stopping = lambda: False
         self.releasing = lambda: False
+        # Drive: True when a key line would go to an app other than the one
+        # its task types into (SessionBrain.keys_elsewhere); an open's result.
+        self.keys_elsewhere = None
+        self.opened = lambda result: None
 
     async def execute(self, cmd, frame):
         s = self.s
@@ -294,6 +305,11 @@ class WireSink(Executor):
             return res
         s.validate_mode(s.mode)
         if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+            return ExecResult(cmd, error="stale_target")
+        if self.keys_elsewhere is not None and await self.keys_elsewhere(cmd):
+            # Drive: another app is in front of the one this task types into
+            # (it took focus, or the app opened is still launching). Never
+            # posted: the keys would land in that app.
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -369,6 +385,8 @@ class WireSink(Executor):
             display = observed.get("opened_app")
             if isinstance(display, str) and display.isprintable() and len(display) <= 256:
                 result.opened_app = display
+        if cmd.verb == "open":
+            self.opened(result)
         return result
 
 
@@ -431,6 +449,8 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+            self.executor.keys_elsewhere = self.keys_elsewhere
+            self.executor.opened = self._key_app_opened
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -470,6 +490,11 @@ class SessionBrain(Brain):
         return bundle
 
     def _note_focus_moved(self):
+        if self._keys_refused:
+            # keys_elsewhere refused the line: it was never posted, so focus
+            # did not move, and no client report will ever name its id.
+            self._keys_refused = False
+            return
         # Kept on the session, not this brain: each task (and each Insert)
         # gets a new brain, and the client's report may predate any of them.
         super()._note_focus_moved()
@@ -653,7 +678,114 @@ class SessionBrain(Brain):
                 await self.report(t)
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
+    # Drive: the app this task's key lines go to. The session's target app
+    # when it has one; else the app in front when the task's first turn
+    # started, then the app each open line brought up (opened_app). None: the
+    # next fresh report names it (a link or a folder opened, no report yet).
+    _key_app: str | None = None
+    _key_anchored = False
+    _keys_refused = False  # the last key line was refused here (_note_focus_moved)
+
+    def fresh_front(self):
+        """The front app the client reported after the last line that moved
+        focus ran, else None. A report's `ax_focus.after_cmd` names the last
+        line the client had run when it read the screen: at or past that
+        line, the report is fresh (it can arrive just before that line's
+        result). A report without one counts only when it arrived after that
+        line's result. With a target app the client names only the target,
+        and None means another app is in front."""
+        s = self.executor.s
+        name = s.state.get("frontmost_app")
+        if not isinstance(name, str):
+            return None
+        focus = s.state.get("ax_focus")
+        after = focus.get("after_cmd") if isinstance(focus, dict) else None
+        if after is not None:
+            serial = _cmd_serial(after)
+            if serial < getattr(s, "focus_moved_serial", 0) or serial > s.serial:
+                return None
+        elif getattr(s, "state_t", 0.0) <= getattr(s, "focus_moved_t", 0.0):
+            return None
+        return name
+
+    def _key_app_opened(self, result):
+        if self.executor.s.mode != "drive":
+            return
+        if result.opened_app:
+            self._key_app = result.opened_app
+        elif result.opened_kind == "app":
+            # A cold launch: the client names the opened app only once it is
+            # in the running list, which lags just after a launch. Expect the
+            # name asked for (a case-blind match); the first fresh report
+            # that names it gives its real name.
+            self._key_app = _clean_text(result.command.args.get("text", ""))[:80] or None
+        else:
+            self._key_app = None  # a link or a folder: the next fresh report names the app
+
+    async def keys_elsewhere(self, cmd) -> bool:
+        """Drive: a press, type or key hold goes to the app in front. True
+        (refuse the line, as a stale target) unless a fresh client report names
+        the app this task types into. A late report is waited for, up to
+        FOCUS_REPORT_LAG_S, as a stale element press waits for its frame.
+        Only clients that report the front app (the Mac app): Windows and
+        Linux send no front app, and their lines run as before. A release
+        always runs."""
+        s = self.executor.s
+        self._keys_refused = False  # asked for every line sent: only this line's refusal counts
+        keys = cmd.verb in ("type", "press") or (cmd.verb == "hold" and cmd.args.get("key") != "mouse")
+        if (
+            not keys
+            or s.mode != "drive"
+            or getattr(s, "platform", None) in ("windows", "linux")
+            or "frontmost_app" not in s.state
+        ):
+            return False
+        expected = s.target_app or self._key_app
+        t0 = time.monotonic()
+        deadline = t0 + FOCUS_REPORT_LAG_S
+        while True:
+            front = self.fresh_front()
+            if front is not None and (expected is None or front.casefold() == expected.casefold()):
+                if not s.target_app:
+                    self._key_app = front
+                # App names and the verb only: never the line (typed text).
+                self._log(
+                    "keys_front",
+                    verb=cmd.verb,
+                    expected=expected,
+                    front=front,
+                    waited_s=round(time.monotonic() - t0, 3),
+                )
+                return False
+            if time.monotonic() >= deadline or self._stopping():
+                break
+            await asyncio.sleep(0.05)
+        name = s.state.get("frontmost_app")
+        shown = _clean_text(name)[:80] if isinstance(name, str) else ""  # the client's text, for the planner only
+        self._log("keys_front", verb=cmd.verb, expected=expected, front=front, reported=shown, refused=True)
+        self._keys_refused = True
+        expected = _clean_text(expected)[:80] if expected else ""
+        if expected and shown and shown.casefold() != expected.casefold():
+            self.feedback.append(
+                f"{cmd.raw} did not run: {shown} is in front, not {expected}, so its keys would have gone to "
+                f'{shown}. Write open "{expected}" to go back first, or open "{shown}" if that is the app you need.'
+            )
+        else:
+            self.feedback.append(
+                f"{cmd.raw} did not run: the app in front is not known yet. Look at the screen, and open the "
+                "app you mean before typing."
+            )
+        return True
+
     async def _turn(self, turn):
+        if not self._key_anchored:
+            # The app the first turn plans for: the fresh report, else the
+            # last one the client sent (what the planner's screen shows).
+            # Never left to the first report after the task's own input, which
+            # may already name an app that took focus meanwhile.
+            self._key_anchored = True
+            name = self.executor.s.state.get("frontmost_app")
+            self._key_app = self.fresh_front() or (name if isinstance(name, str) else None)
         result = await super()._turn(turn)
         await self.report_updates()
         return result
