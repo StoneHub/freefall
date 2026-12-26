@@ -115,7 +115,7 @@ import Testing
 
     /// A read of an app that answers late must not undo a newer one: the gate
     /// would judge the next Return on the field that had focus before.
-    @MainActor @Test func aReadThatEndsAfterANewerOneIsDropped() async {
+    @MainActor @Test func aReadThatEndsAfterANewerOneIsDropped() async throws {
         let (s, _) = session()
         let slow = SlowReads()
         s.readFocus = { _ in slow.read() }
@@ -123,7 +123,7 @@ import Testing
         await until { slow.started == 1 }
         s.reportStateNow()
         await until { slow.started == 2 }
-        #expect(slow.started == 2)
+        try #require(slow.started == 2)
         slow.end(1, Self.read("Delete"))  // the newer read ends first
         await until { s.lastFocus != nil }
         slow.end(0, Self.read("Name", in: Self.sheet))
@@ -136,7 +136,7 @@ import Testing
 
     /// The settled read started while nothing ran and ends in the middle of a
     /// line: no report then, forced or not.
-    @MainActor @Test func aSettledReadThatEndsWhileALineRunsSaysNothing() async {
+    @MainActor @Test func aSettledReadThatEndsWhileALineRunsSaysNothing() async throws {
         for (line, says) in [("click 10 10", false), ("wait 1000", true)] {
             let (s, states) = session()
             let slow = SlowReads()
@@ -145,7 +145,7 @@ import Testing
             let ran = clock.now()
             s.readFocus = { _ in clock.now() < ran + 1.3 ? Self.read("Name") : slow.read() }  // the quick reads are over by then
             await until { slow.started == 1 }
-            #expect(slow.started == 1)
+            try #require(slow.started == 1)
             s.inFlight = WireCommand(cmdID: "c_2", line: line, frameSeq: 7, mode: "drive")
             s.busy = true
             let from = states.value.count
