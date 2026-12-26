@@ -286,3 +286,29 @@ def test_keys_never_go_to_freefall_itself(monkeypatch):
             return await b.keys_elsewhere(parse_line('type "hello"', width=128, height=96))
 
     assert asyncio.run(run()) is True
+
+
+def test_a_click_refused_as_stale_did_not_move_focus(monkeypatch):
+    # The client refuses a stale click before posting it and, with nothing
+    # changed, sends no new report. The next type must not wait for one.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ['type "hello"'], ['done "end"']], seen)
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 3
+            await send(ws, "client.state", held=[], frontmost_app="Notes")
+            await send(ws, "input.text.append", text="type hello in Notes")
+            c = await next_line(ws)
+            result = dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")
+            await send(ws, "computer.command.results", results=[result])
+            await ws.send(frame(seq=18, color="gray"))
+            await send(ws, "media.frame.meta", seq=18, display=7)
+            await asyncio.sleep(1.4)
+            await ws.send(frame(seq=19, color="white"))
+            await send(ws, "media.frame.meta", seq=19, display=7)
+            return (await next_line(ws))["line"]
+
+    assert asyncio.run(run()) == 'type "hello"'
