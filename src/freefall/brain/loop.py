@@ -2910,7 +2910,10 @@ class Brain:
                     self._skip_stopped(cmd, timing, held, typed_state)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
-        if moves_focus(cmd):
+        # A pixel click refused as stale was never posted, so focus stayed where
+        # it was and the client has nothing new to report. (An element line may
+        # have clicked its field before it was refused.)
+        if moves_focus(cmd) and not (cmd.verb in ("click", "double") and res.error == "stale_target"):
             self._note_focus_moved()
             if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
                 # Focus may have left the password field (or Return sent it).
