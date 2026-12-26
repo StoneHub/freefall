@@ -479,6 +479,7 @@ RECOVERY_HINTS = {
 # was posted, so the next turn starts from a fresh screen.
 DRIVE_RECOVERABLE = frozenset({"open_not_frontmost"})
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+OWN_APP = "Freefall"  # what the Mac app calls itself in client.state
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -842,6 +843,8 @@ class SessionBrain(Brain):
         deadline = t0 + FOCUS_REPORT_LAG_S
         while True:
             front = self.fresh_front()
+            if front == OWN_APP and not s.target_app:
+                front = None  # its command box is still closing
             if front is not None and (expected is None or front.casefold() == expected.casefold()):
                 if not s.target_app:
                     self._key_app = front
@@ -882,7 +885,11 @@ class SessionBrain(Brain):
             # may already name an app that took focus meanwhile.
             self._key_anchored = True
             name = self.executor.s.state.get("frontmost_app")
-            self._key_app = self.fresh_front() or (name if isinstance(name, str) else None)
+            front = self.fresh_front() or (name if isinstance(name, str) else None)
+            # Sent from the command box, a task starts with Freefall still in
+            # front. It is never the app the task types into: the report after
+            # the box has closed names that one.
+            self._key_app = None if front == OWN_APP else front
         result = await super()._turn(turn)
         await self.report_updates()
         return result

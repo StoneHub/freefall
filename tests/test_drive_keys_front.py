@@ -241,3 +241,48 @@ def test_a_refused_key_line_does_not_block_the_next_one(monkeypatch):
 
     lines = asyncio.run(run())
     assert lines == ["click 10 10", 'type "b"', 'done "typed"'], lines
+
+
+def test_a_task_sent_from_the_command_box_types_into_the_app_behind_it(monkeypatch):
+    # The box is still in front when the task starts, so the first report names
+    # Freefall. Freefall is never the app the task types into: the type after
+    # the click waits for the app behind the box and then goes to it.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 10 10", 'type "hello"', 'done "typed"']], seen)
+
+    async def run():
+        lines = []
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "client.state", held=[], frontmost_app="Freefall")
+            await send(ws, "input.text.append", text="type hello in the document")
+            c = await next_line(ws)
+            lines.append(c["line"])
+            await ack(ws, c)
+            await front(ws, "Freefall")  # the box is still closing
+            await asyncio.sleep(0.2)
+            assert len(lines) == 1
+            await front(ws, "TextEdit")
+            for _ in range(2):
+                c = await next_line(ws)
+                lines.append(c["line"])
+                await ack(ws, c)
+            return lines
+
+    assert asyncio.run(run()) == ["click 10 10", 'type "hello"', 'done "typed"']
+
+
+def test_keys_never_go_to_freefall_itself(monkeypatch):
+    from freefall.commands import parse_line
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+            await send(ws, "client.state", held=[], frontmost_app="Freefall")
+            await asyncio.sleep(0.05)
+            b = s.brain(planning=True)
+            return await b.keys_elsewhere(parse_line('type "hello"', width=128, height=96))
+
+    assert asyncio.run(run()) is True
