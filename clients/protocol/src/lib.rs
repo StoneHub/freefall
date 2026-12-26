@@ -54,6 +54,9 @@ pub mod ev {
     pub const SAY_PARTIAL: &str = "say.partial";
     pub const TASK_UPDATED: &str = "task.updated";
     pub const CLOCK_REPORT: &str = "clock.report";
+    /// One model request is over (activity log). Sent only to clients with
+    /// the `activity.log` capability, so this client ignores it.
+    pub const MODEL_CALL: &str = "model.call";
     pub const ERROR: &str = "error";
     pub const LIVE_STATE: &str = "live.state";
     pub const LIVE_TRANSCRIPT: &str = "live.transcript";
@@ -82,7 +85,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::ANSWER_INSERT,
     ev::DRAW_EVENT,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 16] = [
+pub const BRAIN_TO_CLIENT: [&str; 17] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -94,6 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 16] = [
     ev::SAY_PARTIAL,
     ev::TASK_UPDATED,
     ev::CLOCK_REPORT,
+    ev::MODEL_CALL,
     ev::ERROR,
     ev::LIVE_STATE,
     ev::LIVE_TRANSCRIPT,
@@ -277,6 +281,10 @@ pub struct ClientState {
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,
+    /// The bound target's focused element: role, name and `after_cmd`, never
+    /// a value, never another app's. Absent: nothing focused, or unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<brain::AxFocus>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -319,6 +327,10 @@ pub struct AxElements {
     pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unchanged: Option<bool>,
+    /// Elements out of view, unnumbered: for the brain's safety gate only
+    /// (`privacy::gate_table`), never a target. Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offscreen: Option<Vec<AxElement>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -537,6 +549,11 @@ mod tests {
         assert_eq!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
             BrainEvent::Other("clock.report".into())
+        );
+        // Known and ignored: a brain that sends it anyway never ends the session.
+        assert_eq!(
+            BrainEvent::parse(r#"{"type":"model.call","data":{"source":"planner","images":1}}"#).unwrap(),
+            BrainEvent::Other("model.call".into())
         );
     }
 }
