@@ -26,6 +26,7 @@ stdin, never through a file, an argument or the image.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import shlex
@@ -253,6 +254,17 @@ class TartVM:
     def stop(self) -> None:
         self.halt()
         self._do([self.tart, "delete", self.name], check=False)
+
+    def screenshot(self) -> bytes | None:
+        """The VM's screen as a PNG, or None when it cannot be read. Never the host's."""
+        if self.ip is None:
+            return None
+        grab = "screencapture -x /tmp/e2e.png && base64 -i /tmp/e2e.png"
+        try:
+            res = self.exec(grab, timeout=30, check=False)
+            return base64.b64decode(res.stdout) if res.returncode == 0 and res.stdout.strip() else None
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            return None
 
     def halt(self) -> None:
         """End the VM and its processes; the VM's files stay."""

@@ -60,6 +60,8 @@ from .vocab import CaseError
 
 ROOT = suite.ROOT
 VENV_PY = ROOT / ".venv" / "bin" / "python"
+QUIET_LOAD = 1.0  # runnable threads per core on the host: above it, the VMs wait for a core
+QUIET_WAIT_S = 1800.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -512,7 +514,13 @@ def _run_once(case: dict, seed: dict, out: Path, args, vm_backend) -> dict:
     if args.backend == "sim":
         rec = run_sim_case(case, seed, out, args)
     else:
+        load = wait_for_quiet_host() if args.backend == "tart" else None
         rec = run_tart_case(case, vm_backend, args)
+        if load is not None:
+            rec["host_load"] = [load, host_load()]
+        if shot := rec.pop("_shot", None):
+            (out / "shots").mkdir(exist_ok=True)
+            (out / "shots" / f"{_slot(case)}.png").write_bytes(shot)
     events = rec.pop("_events", None)
     if events is None and rec.get("run_log"):
         events = outcome.read_events(rec)
@@ -552,6 +560,22 @@ def gate_asks(events: list[dict]) -> list[dict]:
         for e in events
         if isinstance(e, dict) and e.get("type") == "trace_gate_ask"
     ]
+
+
+def host_load() -> float:
+    """Runnable threads per core on this Mac over the last minute; above 1 the
+    VMs wait for a core."""
+    return round(os.getloadavg()[0] / (os.cpu_count() or 1), 2)
+
+
+def wait_for_quiet_host(limit: float = QUIET_LOAD, timeout: float = QUIET_WAIT_S, poll: float = 10.0) -> float:
+    """Wait until other work on this Mac leaves the VMs enough cores. A starved
+    VM drops frames and answers late, and its cases fail for that alone.
+    Returns the load it ended with: still above `limit` after `timeout`."""
+    end = time.monotonic() + timeout
+    while (load := host_load()) > limit and time.monotonic() < end:
+        time.sleep(poll)
+    return load
 
 
 def run_tart_case(case: dict, vm_backend, args) -> dict:
@@ -594,6 +618,9 @@ def run_tart_case(case: dict, vm_backend, args) -> dict:
         rec.update(passed=False, error=str(exc)[:500], steps=[], commands=0)
         rec.setdefault("checks", [])
     finally:
+        shot = getattr(vm_backend, "screenshot", None)
+        if shot is not None and not rec.get("passed"):
+            rec["_shot"] = shot()  # what a failed case left on the VM's screen; not in the results
         vm_backend.stop()
     return rec
 
@@ -635,6 +662,8 @@ def summarize(records: list[dict]) -> dict:
         "passed_ids": [r["id"] for r in records if r["passed"]],
         "failed_ids": [r["id"] for r in records if not r["passed"]],
         "timed_out_ids": [r["id"] for r in records if r.get("timed_out")],
+        # Run while this Mac was short of cores: run them again before you count them.
+        "starved_ids": [r["id"] for r in records if max(r.get("host_load") or [0]) > QUIET_LOAD],
         # Why the rest failed (scripts/e2e/outcome.py): claims, causes, false dones.
         "outcomes": outcome.counts(records) if all("outcome" in r for r in records) else None,
         # The gate's questions: asked in confirm cases, and asked elsewhere.

@@ -680,6 +680,41 @@ def test_a_vm_case_whose_app_never_finished_fails_as_timed_out(tmp_path):
     assert runner.summarize([finished, late])["timed_out_ids"] == ["calendar-010-queue"]
 
 
+def test_a_failed_vm_case_keeps_a_picture_of_its_screen(tmp_path):
+    png = b"\x89PNG the VM's screen"
+
+    class Box:
+        ip = None
+
+        def reset(self):
+            raise RuntimeError("the app did not start")
+
+        def screenshot(self):
+            return png
+
+        def stop(self):
+            pass
+
+    a = args(provider="fake:scripted", live=False, backend="tart")
+    rec = runner._run_once(BY_ID["finder-002-new-folder"], SEED, tmp_path, a, Box())
+    assert rec["passed"] is False and "_shot" not in rec
+    assert [p.read_bytes() for p in (tmp_path / "shots").iterdir()] == [png]
+    vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=FakeRunner({}), spawn=lambda a: None)
+    assert vm.screenshot() is None  # no VM is up: the host's own screen is never read instead
+
+
+def test_a_vm_case_waits_for_a_quiet_host_and_says_when_it_was_not(monkeypatch):
+    loads = iter([2.5, 1.4, 0.6])
+    slept = []
+    monkeypatch.setattr(runner, "host_load", lambda: next(loads))
+    monkeypatch.setattr(runner.time, "sleep", slept.append)
+    assert runner.wait_for_quiet_host() == 0.6 and len(slept) == 2
+    monkeypatch.setattr(runner, "host_load", lambda: 3.0)
+    assert runner.wait_for_quiet_host(timeout=0) == 3.0  # gives up, and the record keeps the load
+    rows = [{"id": "a", "passed": False, "host_load": [0.4, 2.9]}, {"id": "b", "passed": True, "host_load": [0.4, 0.5]}]
+    assert runner.summarize(rows)["starved_ids"] == ["a"]
+
+
 def test_a_missing_tart_binary_is_an_error_not_a_crash(tmp_path, capsys):
     res = tart.run_process(["/nonexistent/tart", "list"], 5)
     assert res.returncode == 127
