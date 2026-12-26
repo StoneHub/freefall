@@ -112,5 +112,9 @@ import Testing
         #expect(evs[1].dx == 15)  // 591 points
         let small = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: 5), mapping: m, held: &held)
         #expect(small[1].dy == -1)
+        // Half a line rounds as in the Python and Rust planners: 100 points is 2 lines.
+        let half = Mapping(shotW: 1024, shotH: 640, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 2))
+        let tie = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: 80), mapping: half, held: &held)
+        #expect(tie[1].dy == -2)
     }
 }

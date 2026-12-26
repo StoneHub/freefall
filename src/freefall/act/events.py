@@ -186,16 +186,13 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
     if v == "scroll":
         x, y = mapping.to_global(a["x"], a["y"])
         # Model gives pixel deltas in screenshot space (positive dy = content moves
-        # down the page, i.e. scroll down), and the shot is smaller than the screen:
-        # scale them like the pointer, or a "page" stops short of one.
-        # CGEvent line units: negative = down.
-        dx, dy = mapping.scale_delta(a["dx"], a["dy"])
-        lines_y = -round(dy / SCROLL_PX_PER_LINE) if dy else 0
-        lines_x = -round(dx / SCROLL_PX_PER_LINE) if dx else 0
-        if dy and lines_y == 0:
-            lines_y = -1 if dy > 0 else 1
-        if dx and lines_x == 0:
-            lines_x = -1 if dx > 0 else 1
+        # down the page, i.e. scroll down). CGEvent line units: negative = down.
+        lines_y = -round(a["dy"] / SCROLL_PX_PER_LINE) if a["dy"] else 0
+        lines_x = -round(a["dx"] / SCROLL_PX_PER_LINE) if a["dx"] else 0
+        if a["dy"] and lines_y == 0:
+            lines_y = -1 if a["dy"] > 0 else 1
+        if a["dx"] and lines_x == 0:
+            lines_x = -1 if a["dx"] > 0 else 1
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":

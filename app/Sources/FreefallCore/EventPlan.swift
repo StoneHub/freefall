@@ -119,10 +119,12 @@ public enum EventPlanner {
             let (gx, gy) = try g(x, y)
             // The distance is in picture pixels, and the picture is smaller than
             // the screen: scale it like the point, or a "page" stops short of one.
+            // Only here: the Python and Rust planners (the CLI, Windows, Linux) do
+            // not scale it, and what a line covers there was not measured.
             let d = mapping?.scaleDelta(Double(dx), Double(dy)) ?? (Double(dx), Double(dy))
             func lines(_ d: Double) -> Int {
                 guard d != 0 else { return 0 }
-                let l = -Int((d / Double(scrollPxPerLine)).rounded())
+                let l = -Int((d / Double(scrollPxPerLine)).rounded(.toNearestOrEven))  // the other planners' rounding
                 return l != 0 ? l : (d > 0 ? -1 : 1)
             }
             return [OSEvent(.mouseMove, x: gx, y: gy, flags: f), OSEvent(.scroll, x: gx, y: gy, flags: f, dx: lines(d.0), dy: lines(d.1))]
