@@ -451,6 +451,16 @@ def test_tart_clones_of_one_runner_share_one_hardware_address():
     assert len(a.split(":")) == 6 and first & 0x02 and not first & 0x01  # locally administered, unicast
 
 
+def test_set_names_a_setting_of_the_vms_brain():
+    assert runner.settings_env(["max_edge=1024", "confirmations=false"]) == {
+        "FREEFALL_MAX_EDGE": "1024",
+        "FREEFALL_CONFIRMATIONS": "false",
+    }
+    for bad in ("max_edge", "PATH=/x", "a=b\nOPENAI_API_KEY=x"):
+        with pytest.raises(ValueError):
+            runner.settings_env([bad])
+
+
 def test_the_vms_brain_gets_only_the_model_servers_address_from_the_environment():
     env = {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:1/v1", "FREEFALL_HOST": "x", "HOME": "/h"}
     assert runner.base_urls(env) == {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:1/v1"}

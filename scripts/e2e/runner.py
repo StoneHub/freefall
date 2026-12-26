@@ -46,6 +46,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -214,6 +215,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="tart backend with --via app: a port of this Mac's loopback the VM may reach on its own, for a "
         "model server here (Ollama's 11434); repeatable",
+    )
+    p.add_argument(
+        "--set",
+        dest="settings",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="tart backend with --via app: a Freefall setting for the VM's brain, by its config name "
+        "(max_edge=1024; confirmations=false also turns the app's switch off); repeatable",
     )
     p.add_argument("--shard", metavar="I/N", help="run every Nth selected case from the Ith (1/2 and 2/2 for two VMs)")
     p.add_argument("--stub-ttft-ms", type=float, default=0.0, help="stub model: time to first token")
@@ -731,6 +741,17 @@ def base_urls(env) -> dict[str, str]:
     return {k: v for k, v in env.items() if k.startswith("FREEFALL_") and k.endswith("_BASE_URL")}
 
 
+def settings_env(pairs: list[str]) -> dict[str, str]:
+    """--set NAME=VALUE as the FREEFALL_<NAME> variables config.py reads."""
+    out = {}
+    for pair in pairs:
+        name, eq, value = pair.partition("=")
+        if not eq or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or "\n" in value:
+            raise ValueError(f"--set takes name=value, not {pair!r}")
+        out[f"FREEFALL_{name.upper()}"] = value
+    return out
+
+
 ROW_FIELDS = ("id", "passed", "checks", "planner", "decider", "machine_id", "via", "commit", "command")
 
 
@@ -840,6 +861,11 @@ def main(argv: list[str] | None = None) -> int:
         # As the local backend: the keys this run was started with reach only
         # the VM's brain, and only when Freefall may act (--live).
         env = {**keys, **base_urls(os.environ)} if args.live else {}
+        try:
+            env.update(settings_env(args.settings))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.decider:
             env["FREEFALL_DECIDER"] = args.decider
         vm_backend = TartVM(

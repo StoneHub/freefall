@@ -36,6 +36,9 @@ if answers; then
 fi
 defaults write ai.freefall.app provider "$provider"
 defaults write ai.freefall.app model "$model"
+# The brain asks before risky steps unless both it and the app are told not to.
+ask=true; [ "${FREEFALL_CONFIRMATIONS:-true}" = false ] && ask=false
+defaults write ai.freefall.app confirmRisky -bool "$ask"
 if [ "$trace" = trace ]; then
   set -- "$HOME/E2E/helpers/brain_trace.py"
 else
