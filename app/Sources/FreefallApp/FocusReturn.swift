@@ -34,7 +34,9 @@ final class FocusReturn {
     }
 
     func note(_ app: NSRunningApplication?) {
-        guard let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        // A process macOS has not registered as an app reports -1: nothing to go back to.
+        guard let app, app.processIdentifier > 0,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         previous = app
     }
 

@@ -1163,6 +1163,14 @@ final class AppState: ObservableObject {
         s.events.log = { NSLog("Freefall: %@", $0) }
     }
 
+    /// The command box opened but macOS did not give Freefall the keyboard
+    /// (another app kept it), so typing would go to that app: say so.
+    func keyboardMissed() {
+        notify(CompanionNotice(short: "Typing is not reaching Freefall",
+                               full: "The app in front kept the keyboard. Click the Freefall box, then type."),
+               state: .error)
+    }
+
     /// `replay`: History's "Replay in Dry-run". The title may have been written
     /// by the model or the Live model, so the brain starts it as a model task
     /// (origin "model") and it never becomes a remembered task or preference.

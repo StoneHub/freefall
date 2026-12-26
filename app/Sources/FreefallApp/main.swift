@@ -221,6 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             if let pw = popover.contentViewController?.view.window,
                pw.isOnActiveSpace, pw.occlusionState.contains(.visible) {
                 pw.makeKeyAndOrderFront(nil)
+                focusAskField(in: pw)
                 return
             }
             // Stale popover stuck on another Space or occluded: close and reopen here.
@@ -238,7 +239,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = commandView(on: screen).makeController()
         popover.show(relativeTo: b.bounds, of: b, preferredEdge: .minY)
         if popover.isShown {
-            popover.contentViewController?.view.window?.makeKey()
+            if let w = popover.contentViewController?.view.window {
+                w.makeKey()
+                focusAskField(in: w)
+            }
         } else {
             showCommandPanel(on: screen)
         }
@@ -338,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let inside = CommandBox.clamped(p.frame, to: targetScreen.visibleFrame)
             if inside != p.frame { p.setFrame(inside, display: true) }
             p.makeKeyAndOrderFront(nil)
+            focusAskField(in: p)
             return
         }
         commandPanel?.close()
@@ -376,6 +381,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ]
         commandPanel = p
         p.makeKeyAndOrderFront(nil)
+        focusAskField(in: p)
+    }
+
+    /// The open box takes typing at once: without this a button in it had the
+    /// focus over a full-screen app, so typing was lost and a space pressed it.
+    func focusAskField(in window: NSWindow) {
+        CommandBoxFocus.focusWhenReady(window, missed: { [weak self] in self?.state.keyboardMissed() })
     }
 
     func stopPanelWatch() {
