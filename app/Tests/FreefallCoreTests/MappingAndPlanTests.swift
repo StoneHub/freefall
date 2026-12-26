@@ -103,13 +103,13 @@ import Testing
     }
 
     /// A page asked for in picture pixels is a page on the screen too: the picture
-    /// of a 1512 point wide display is 1024 pixels wide.
+    /// of a 2560 point wide display is 1280 pixels wide.
     @Test func scrollDistanceIsScaledFromPictureToScreen() throws {
         var held = HeldState()
-        let m = Mapping(shotW: 1024, shotH: 665, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2))
-        let evs = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: -400, dy: 565), mapping: m, held: &held)
-        #expect(evs[1].dy == -21)  // 565 px is 834 points: 21 lines, not 14
-        #expect(evs[1].dx == 15)  // 591 points
+        let m = Mapping(shotW: 1280, shotH: 720, display: DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 2560, heightPt: 1440, scale: 1))
+        let evs = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: -400, dy: 600), mapping: m, held: &held)
+        #expect(evs[1].dy == -30)  // 600 px is 1200 points: 30 lines, not 15
+        #expect(evs[1].dx == 20)  // 800 points
         let small = try EventPlanner.plan(.scroll(x: 5, y: 5, dx: 0, dy: 5), mapping: m, held: &held)
         #expect(small[1].dy == -1)
         // Half a line rounds as in the Python and Rust planners: 100 points is 2 lines.
