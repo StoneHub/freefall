@@ -72,6 +72,14 @@ public enum OwnWindows {
         defer { lock.unlock() }
         return (drawWindows, drawVisible)
     }
+
+    /// The panels with the buddy and its pills. Read by the capture filter,
+    /// which keeps them out of the model's frames.
+    private static var overlays: [UInt32] = []
+
+    public static func setOverlayWindows(_ ids: [UInt32]) { lock.withLock { overlays = ids } }
+
+    public static func overlayWindows() -> [UInt32] { lock.withLock { overlays } }
 }
 
 /// Keeps Freefall's overlays out of the way of a click Freefall posts itself.

@@ -175,6 +175,13 @@ RETARGET_POLL_S = 0.05
 # cannot change and more turns only repeat the refusal.
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
+# Turns the client may refuse whole, because the screen changed around the
+# target while the model thought, without using up one of the task's turns:
+# nothing was posted, so the task is where it was. Real Drive runs that ended
+# out of turns had lost two to four of their ten to these. Past this many in a
+# run they count, so a place that never holds still ends the task; max_seconds
+# ends it anyway.
+REFUSED_TURNS_FREE = 5
 # Turns in a row after which the screen showed no change at all (no changed
 # frame from the turn's start to the end of its settle wait) before a run
 # stops as stuck. The same-batch guard misses a model that takes turns between
@@ -1004,6 +1011,7 @@ class Brain:
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
         self._turn_commands = 0  # command lines of the current turn handed to the dispatcher
+        self._turn_limit = 0  # max_turns, plus the refused turns that did not count (_run)
         self._blip_sleep = asyncio.sleep  # the wait before asking a model again after a blip; tests replace it
         # Act or wait (brain/settle.py): who judges whether the screen is
         # ready after each step and for `wait MS` lines. LocalJudge by
@@ -3030,7 +3038,7 @@ class Brain:
             task=self.task,
             frame=frame,
             turn=turn,
-            max_turns=self.cfg.max_turns,
+            max_turns=self._turn_limit or self.cfg.max_turns,
             held=self.executor.held.describe(),
             confirmed=self._planner_history(),
             confirmed_names=self._names_in_history(),
@@ -4618,6 +4626,11 @@ class Brain:
             "Accessibility is off or a focused password field cannot be hidden)"
         )
 
+    def _refused_unrun(self) -> bool:
+        """Whether this turn's only outcome was the client's refusal of a line
+        whose place on screen had changed. Only a client refuses that way."""
+        return False
+
     async def _run(self, task: str) -> RunResult:
         self.task = task
         self._commits_allowed = set()
@@ -4639,11 +4652,12 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
+        self._turn_limit = self.cfg.max_turns
         self._retry_zoom = None
         reread = False  # this turn was already planned again after an unreadable reply (#1060)
         blip_retried = False  # this turn was already planned again after a model blip
         early_waits = 0  # this step was planned again because the screen was not ready
-        while turn < self.cfg.max_turns:
+        while turn < self._turn_limit:
             if self.killswitch.stopped:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
@@ -4837,6 +4851,8 @@ class Brain:
                 break
             reread = blip_retried = False
             result.commands += n
+            if self._turn_limit < self.cfg.max_turns + REFUSED_TURNS_FREE and self._refused_unrun():
+                self._turn_limit += 1
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
@@ -4870,7 +4886,7 @@ class Brain:
                 )
                 if self._after_repeat(changes0, result):
                     break
-                if turn < self.cfg.max_turns:
+                if turn < self._turn_limit:
                     self._done_summary = None
                     continue
                 result.status, result.summary = "unverified", summary
@@ -4890,7 +4906,7 @@ class Brain:
                     "progress: a field that keeps its text may now hold it twice. Check the field and fix it, "
                     "or say what is blocking you. Do not type the same text again."
                 )
-                if turn < self.cfg.max_turns:
+                if turn < self._turn_limit:
                     self._done_summary = None
                     continue
                 result.status, result.summary = "unverified", summary
@@ -4915,7 +4931,7 @@ class Brain:
                     )
                     if self._after_repeat(changes0, result):
                         break
-                    if turn < self.cfg.max_turns:
+                    if turn < self._turn_limit:
                         self._done_summary = None
                         continue
                     result.status, result.summary = "unverified", summary
@@ -4946,7 +4962,7 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if not self.cfg.dry_run and self._after_repeat(changes0, result):
                         break
-                    if not self.cfg.dry_run and turn < self.cfg.max_turns:
+                    if not self.cfg.dry_run and turn < self._turn_limit:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
                             f"Verifier thinks the task is not done yet (p={p:.2f}). Check the screen and continue."

@@ -899,6 +899,7 @@ class SessionBrain(Brain):
     # refusal every turn (type, then open a folder that is not there).
     _refused_turn_no = 0
     _ran_turn_no: int | None = None
+    _stale_turn_no = 0  # the planner turn of the last line refused as stale_target (_refused_unrun)
     # Drive: the planner turn and the name of an `open` that found no app,
     # until a line runs (one recovery turn, refuses_link_after_not_found).
     _not_found: tuple[int, str] | None = None
@@ -1082,6 +1083,9 @@ class SessionBrain(Brain):
                 await self._release_held_keys(timing, frame)
         except BaseException:
             pass  # best effort, like the mouse: the client releases its own keys as it stops
+
+    def _refused_unrun(self) -> bool:
+        return self._stale_turn_no == self._turn_no and self._ran_turn_no != self._turn_no
 
     def _ended_unrefused(self):
         """The refusals in a row start over once an earlier planner turn ran
@@ -1426,6 +1430,7 @@ class SessionBrain(Brain):
             if held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
+                self._stale_turn_no = self._turn_no
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:

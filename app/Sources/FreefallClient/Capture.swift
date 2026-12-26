@@ -450,9 +450,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The whole display, with Freefall's own windows left out except the
     /// drawing layer while the model may see its drawings (OwnWindowFilter).
+    /// With "Let the model see Freefall" on, only the buddy and its pills are.
     static func displayFilter(_ d: SCDisplay, content: SCShareableContent, includeOwn: Bool, me: pid_t) -> SCContentFilter {
         let layer = OwnWindows.drawLayer()
-        let choice = OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: layer.visible, drawWindows: layer.ids)
+        let choice = OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: layer.visible, drawWindows: layer.ids,
+                                            overlayWindows: OwnWindows.overlayWindows())
         switch choice {
         case .excludeApp(let except):
             let own = content.applications.filter { $0.processID == me }
@@ -465,8 +467,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     var drawObserver: NSObjectProtocol?
 
-    /// The drawing panels were rebuilt or the user hid or showed them to the
-    /// model: rebuild the filter of a running full-display capture.
+    /// The drawing or buddy panels were rebuilt, or the user hid or showed the
+    /// drawings to the model: rebuild the filter of a running full-display capture.
     func followDrawLayer(_ d: SCDisplay) {
         guard drawObserver == nil else { return }
         let includeOwn = options.includeOwnWindows

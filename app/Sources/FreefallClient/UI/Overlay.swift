@@ -6,7 +6,7 @@ import SwiftUI
 /// everywhere except over a pill (stop, cancel, now): `OverlayController`
 /// turns mouse events on only while the pointer is over one. Never activates
 /// Freefall. `sharingType = .none` keeps it out of ScreenCaptureKit unless the
-/// user lets the model see Freefall.
+/// user lets the model see Freefall; the model's frames leave it out even then.
 final class OverlayPanel: NSPanel {
     let displayID: CGDirectDisplayID
 
@@ -389,7 +389,9 @@ public final class OverlayController {
         }
     }
 
-    /// Let the model see Freefall: include the overlay in screen capture.
+    /// Let the model see Freefall: include the overlay in screen capture, so
+    /// the user's own recordings show it. Frames sent to the model leave it
+    /// out (`OwnWindowFilter`).
     public func setVisibleToCapture(_ on: Bool) {
         visibleToCapture = on
         panels.forEach { $0.sharingType = on ? .readOnly : .none }
@@ -425,6 +427,8 @@ public final class OverlayController {
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: p.ignoresMouseEvents)
             return p
         }
+        OwnWindows.setOverlayWindows(windowNumbers.compactMap(UInt32.init(exactly:)))
+        NotificationCenter.default.post(name: DrawOverlayController.windowsChanged, object: nil)
     }
 
     func startStepping() {
