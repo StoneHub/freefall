@@ -1,6 +1,6 @@
 #!/bin/bash
 # The agent service in the VM's GUI session (a LaunchAgent of the test user,
-# README "The agent in the VM"). Takes requests from ~/E2E/spool:
+# README "The macOS VM"). Takes requests from ~/E2E/spool:
 #
 #   live, dry-run  Freefall's CLI on the VM's own screen, one at a time. A
 #                  confirmation is never answered (stdin is closed), so the
@@ -11,7 +11,7 @@
 #                  the app decides whether to queue it or refuse it as busy.
 #
 # It types and clicks as the logged-in user, so it runs only inside the test
-# VM: the image setup writes /etc/freefall-e2e-vm (README, step 6), and on
+# VM: the image setup writes /etc/freefall-e2e-vm (README, "Building the base image"), and on
 # any machine without that file it stops before doing anything (exit 3).
 set -u
 marker=/etc/freefall-e2e-vm  # fixed on purpose: no variable can point it elsewhere

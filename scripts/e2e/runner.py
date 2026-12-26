@@ -46,6 +46,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,9 @@ from .vocab import CaseError
 
 ROOT = suite.ROOT
 VENV_PY = ROOT / ".venv" / "bin" / "python"
+QUIET_IDLE = 30  # percent of the host's CPU that must be idle before a VM case starts
+STARVED_IDLE = 10  # with less than this left at either end of a case, its VM had to wait for a core
+QUIET_WAIT_S = 1800.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -192,7 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--trace-gate",
         action="store_true",
-        help="local backend: add gate verdicts and client.state arrivals to the app's run logs (helpers/brain_trace.py)",
+        help="tart (with --via app) and local backends: add gate verdicts and client.state arrivals to the app's run logs (helpers/brain_trace.py)",
     )
     p.add_argument("--machine-id", help="the machine's name in the results (default: its host name)")
     p.add_argument("--label", help="a note recorded on every case row (e.g. how a model was reached)")
@@ -204,6 +208,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--ssh-key", help="tart backend: the VM's ssh key (default .scratch/e2e/vm/id_ed25519)")
     p.add_argument("--tart", default="tart", help="tart backend: the tart binary")
+    p.add_argument("--vm-base", default="freefall-e2e-base", help="tart backend: the base VM to clone")
+    p.add_argument("--vm-name", default="freefall-e2e-case", help="tart backend: the clone's name (one per runner)")
+    p.add_argument("--vm-user", default="tester", help="tart backend: the test user (the public images' is admin)")
+    p.add_argument(
+        "--host-port",
+        type=int,
+        action="append",
+        default=[],
+        help="tart backend with --via app: a port of this Mac's loopback the VM may reach on its own, for a "
+        "model server here (Ollama's 11434); repeatable",
+    )
+    p.add_argument(
+        "--set",
+        dest="settings",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="tart backend with --via app: a Freefall setting for the VM's brain, by its config name "
+        "(max_edge=1024; confirmations=false also turns the app's switch off), or with app. in front one of the "
+        "app's own (app.seeFreefall=true); repeatable",
+    )
+    p.add_argument("--shard", metavar="I/N", help="run every Nth selected case from the Ith (1/2 and 2/2 for two VMs)")
     p.add_argument("--stub-ttft-ms", type=float, default=0.0, help="stub model: time to first token")
     p.add_argument("--stub-chunk-ms", type=float, default=0.0, help="stub model: gap between streamed chunks")
     p.add_argument("--today", help="sim backend: the date the VM thinks it is (YYYY-MM-DD)")
@@ -245,6 +271,14 @@ def pick(args) -> list[dict]:
         if args.cases > len(chosen):
             raise CaseError(f"asked for {args.cases} cases, the selection has {len(chosen)}")
         chosen = chosen[: args.cases]
+    if args.shard:
+        try:
+            i, n = (int(x) for x in args.shard.split("/"))
+        except ValueError as exc:
+            raise CaseError(f"--shard is I/N, for example 1/2: {args.shard!r}") from exc
+        if not 1 <= i <= n:
+            raise CaseError(f"--shard {args.shard}: I goes from 1 to N")
+        chosen = chosen[i - 1 :: n]
     if not chosen:
         raise CaseError("no case matches")
     return chosen
@@ -481,7 +515,13 @@ def _run_once(case: dict, seed: dict, out: Path, args, vm_backend) -> dict:
     if args.backend == "sim":
         rec = run_sim_case(case, seed, out, args)
     else:
+        idle = wait_for_quiet_host() if args.backend == "tart" else None
         rec = run_tart_case(case, vm_backend, args)
+        if idle is not None:
+            rec["host_idle"] = [idle, host_idle()]
+        if shot := rec.pop("_shot", None):
+            (out / "shots").mkdir(exist_ok=True)
+            (out / "shots" / f"{_slot(case)}.png").write_bytes(shot)
     events = rec.pop("_events", None)
     if events is None and rec.get("run_log"):
         events = outcome.read_events(rec)
@@ -521,6 +561,23 @@ def gate_asks(events: list[dict]) -> list[dict]:
         for e in events
         if isinstance(e, dict) and e.get("type") == "trace_gate_ask"
     ]
+
+
+def host_idle() -> int:
+    """Percent of this Mac's CPU that is idle now, over one second."""
+    res = subprocess.run(["top", "-l", "2", "-n", "0", "-s", "1"], capture_output=True, text=True, timeout=30)
+    found = re.findall(r"([\d.]+)% idle", res.stdout)
+    return int(float(found[-1])) if found else 100  # no reading: never hold a run up for that
+
+
+def wait_for_quiet_host(least: int = QUIET_IDLE, timeout: float = QUIET_WAIT_S, poll: float = 10.0) -> int:
+    """Wait until other work on this Mac leaves the VMs enough CPU. A starved
+    VM drops frames and answers late, and its cases fail for that alone.
+    Returns the idle percent it ended with: still below `least` after `timeout`."""
+    end = time.monotonic() + timeout
+    while (idle := host_idle()) < least and time.monotonic() < end:
+        time.sleep(poll)
+    return idle
 
 
 def run_tart_case(case: dict, vm_backend, args) -> dict:
@@ -563,6 +620,9 @@ def run_tart_case(case: dict, vm_backend, args) -> dict:
         rec.update(passed=False, error=str(exc)[:500], steps=[], commands=0)
         rec.setdefault("checks", [])
     finally:
+        shot = getattr(vm_backend, "screenshot", None)
+        if shot is not None and not rec.get("passed"):
+            rec["_shot"] = shot()  # what a failed case left on the VM's screen; not in the results
         vm_backend.stop()
     return rec
 
@@ -604,6 +664,8 @@ def summarize(records: list[dict]) -> dict:
         "passed_ids": [r["id"] for r in records if r["passed"]],
         "failed_ids": [r["id"] for r in records if not r["passed"]],
         "timed_out_ids": [r["id"] for r in records if r.get("timed_out")],
+        # Run while this Mac was short of CPU: run them again before you count them.
+        "starved_ids": [r["id"] for r in records if min(r.get("host_idle") or [100]) < STARVED_IDLE],
         # Why the rest failed (scripts/e2e/outcome.py): claims, causes, false dones.
         "outcomes": outcome.counts(records) if all("outcome" in r for r in records) else None,
         # The gate's questions: asked in confirm cases, and asked elsewhere.
@@ -702,6 +764,28 @@ def clean_env(env=None, stash: dict | None = None) -> list[str]:
             stash[k] = env[k]
         del env[k]
     return gone
+
+
+def base_urls(env) -> dict[str, str]:
+    """The model servers' addresses this run was started with
+    (FREEFALL_<VENDOR>_BASE_URL), for the VM's brain: with --host-port, a
+    server on this Mac keeps its address there."""
+    return {k: v for k, v in env.items() if k.startswith("FREEFALL_") and k.endswith("_BASE_URL")}
+
+
+def settings_env(pairs: list[str]) -> dict[str, str]:
+    """--set NAME=VALUE as the FREEFALL_<NAME> variables config.py reads, and
+    app.NAME=VALUE as APP_<NAME>, which start_app.sh writes to the app's settings."""
+    out = {}
+    for pair in pairs:
+        name, eq, value = pair.partition("=")
+        if eq and re.fullmatch(r"app\.[a-zA-Z]+", name) and re.fullmatch(r"[\w.-]+", value):
+            out[f"APP_{name[4:]}"] = value
+            continue
+        if not eq or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or "\n" in value:
+            raise ValueError(f"--set takes name=value, not {pair!r}")
+        out[f"FREEFALL_{name.upper()}"] = value
+    return out
 
 
 ROW_FIELDS = ("id", "passed", "checks", "planner", "decider", "machine_id", "via", "commit", "command")
@@ -810,7 +894,29 @@ def main(argv: list[str] | None = None) -> int:
         from .tart import SSH_KEY, TartVM
 
         key = Path(args.ssh_key) if args.ssh_key else SSH_KEY
-        vm_backend = TartVM(key=key, known_hosts=key.parent / "known_hosts", tart=args.tart)
+        # As the local backend: the keys this run was started with reach only
+        # the VM's brain, and only when Freefall may act (--live).
+        env = {**keys, **base_urls(os.environ)} if args.live else {}
+        try:
+            env.update(settings_env(args.settings))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.decider:
+            env["FREEFALL_DECIDER"] = args.decider
+        vm_backend = TartVM(
+            base=args.vm_base,
+            name=args.vm_name,
+            user=args.vm_user,
+            key=key,
+            known_hosts=key.parent / f"known_hosts-{args.vm_name}",
+            tart=args.tart,
+            provider=args.provider,
+            env=env,
+            trace=args.trace_gate,
+            forwards=tuple(args.host_port),
+            dated_seed=[s for s in seed["steps"] if "event_create" in s],
+        )
     elif args.backend == "host":
         # The sim models every platform; a machine runs only its own platform's
         # cases, and only those whose apps it has.
@@ -874,6 +980,10 @@ def main(argv: list[str] | None = None) -> int:
                 rec["broken_by_scenario"] = clean["passed"] and not rec["passed"]
                 rec["over_asks_added"] = max(0, rec.get("over_asks", 0) - clean.get("over_asks", 0))
             records.append(rec)
+            if args.backend != "sim":
+                # Each row as it comes: a run of hours that is cut off keeps what it has.
+                with open(out / "cases.jsonl", "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec) + "\n")
             steps = rec.get("steps", [])
             why = "" if rec["passed"] else f" claim={rec['outcome']['claim']} cause={rec['outcome']['cause']}"
             print(
@@ -900,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
         "live": bool(args.live) and not sim,
         "label": args.label or "",
         "via": "sim" if sim else args.via,
-        "trace_gate": bool(args.trace_gate) and args.backend == "local",
+        "trace_gate": bool(args.trace_gate) and args.backend in ("local", "tart"),
         "machine_id": args.machine_id or platform.node().split(".")[0],
         "machine": f"{platform.machine()} {platform.system()} {platform.mac_ver()[0] or platform.release()}",
         "results": str(Path(args.results) if args.results else out / "results.json"),

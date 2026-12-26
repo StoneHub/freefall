@@ -1,4 +1,4 @@
-"""The app's brain with a gate and focus trace, for the e2e local backend only.
+"""The app's brain with a gate and focus trace, for the e2e local and tart backends only.
 
     python brain_trace.py serve --runs-dir DIR     (scripts/e2e_suite.py --backend local --trace-gate)
 
@@ -11,6 +11,8 @@ typed-text scrubbing) also gets:
   serial and cmd_id at that moment, and the last focus move (serial, time).
 - `trace_results`: each computer.command.results arrival, with its cmd ids,
   errors and the client's `observed` fields (open_via, opened_app, open_ms ...).
+- `trace_stale`: after a line the client refused because the screen changed,
+  the newest frames' numbers and the box around what changed in each.
 - `trace_app_menu`: each app.menu report (bundle, item counts, size in bytes
   of the whole message and of its data).
 - `trace_verdict`: each gate verdict, from assess (rules and risk score) and
@@ -20,6 +22,11 @@ typed-text scrubbing) also gets:
 - `trace_gate_ask`: each gate question sent to the app: line, reason, focused
   role, whether it was approved (`ok`) and whether it was one of the case's
   `expected_asks`.
+- `trace_shown`: what the agent wrote or summed up (turn_done's text, run_done's
+  and list_done's summary) as the user saw it, as character codes: the log
+  itself masks every typed word, also in an answer, and a check that the
+  answer names what was typed could never pass. Test VM only: all its data is
+  the suite's own.
 
 Nothing changes what the brain decides, with one exception: a question the
 current case lists in `expected_asks` is answered yes (below). A trace error
@@ -33,9 +40,11 @@ import hashlib
 import json
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from freefall import cli
+from freefall import telemetry as telemetry_mod
 from freefall.safety import gate as gate_mod
 from freefall.server import dispatch as dispatch_mod
 from freefall.server import session as session_mod
@@ -69,6 +78,10 @@ async def receive(self, msg):
         except (ValueError, AttributeError):
             pass
     out = await _receive(self, msg)
+    if kind == "media.frame.meta" and isinstance(data, dict):
+        frames = self.__dict__.setdefault("_trace_frames", deque(maxlen=24))
+        frames.append([data.get("seq"), data.get("changed_rect")])
+        return out
     if kind == "client.state":
         st = getattr(self, "state", {}) or {}
         _event(
@@ -105,6 +118,8 @@ async def receive(self, msg):
             errors=[r.get("error") for r in rows if r.get("error")],
             observed=[r.get("observed") for r in rows if isinstance(r.get("observed"), dict)],
         )
+        if any(r.get("error") == "stale_target" for r in rows):
+            _event(self, "trace_stale", frames=list(self.__dict__.get("_trace_frames", ())))
     return out
 
 
@@ -244,7 +259,19 @@ async def request(self, key, kind, timeout, **data):
     return await _request(self, key, kind, timeout, **data)
 
 
+SHOWN = {"turn_done": "text", "run_done": "summary", "list_done": "summary"}
+_log_event = telemetry_mod.Telemetry.event
+
+
+def log_event(self, type_, **fields):
+    _log_event(self, type_, **fields)
+    text = fields.get(SHOWN.get(type_, ""))
+    if isinstance(text, str) and text:
+        _log_event(self, "trace_shown", of=type_, chars=[ord(c) for c in text])
+
+
 def install() -> None:
+    telemetry_mod.Telemetry.event = log_event
     session_mod.Session.receive = receive
     session_mod.Session.request = request
     gate_mod.SafetyGate.assess = assess
@@ -270,7 +297,7 @@ def main(argv: list[str], marker: Path = MARKER) -> int:
     if not is_test_vm(marker):
         print(
             f"brain_trace.py: refusing to run: {marker} is missing, so this is not the Freefall e2e test VM "
-            "(tests/e2e_macos/README.md, The agent in the VM)",
+            "(tests/e2e_macos/README.md, The macOS VM)",
             file=sys.stderr,
         )
         return 3
