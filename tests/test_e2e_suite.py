@@ -456,7 +456,8 @@ def test_set_names_a_setting_of_the_vms_brain():
         "FREEFALL_MAX_EDGE": "1024",
         "FREEFALL_CONFIRMATIONS": "false",
     }
-    for bad in ("max_edge", "PATH=/x", "a=b\nOPENAI_API_KEY=x"):
+    assert runner.settings_env(["app.seeFreefall=true"]) == {"APP_seeFreefall": "true"}
+    for bad in ("max_edge", "app.a b=c", "app.x=1 2", "PATH=/x", "a=b\nOPENAI_API_KEY=x"):
         with pytest.raises(ValueError):
             runner.settings_env([bad])
 

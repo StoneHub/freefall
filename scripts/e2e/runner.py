@@ -223,7 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="NAME=VALUE",
         help="tart backend with --via app: a Freefall setting for the VM's brain, by its config name "
-        "(max_edge=1024; confirmations=false also turns the app's switch off); repeatable",
+        "(max_edge=1024; confirmations=false also turns the app's switch off), or with app. in front one of the "
+        "app's own (app.seeFreefall=true); repeatable",
     )
     p.add_argument("--shard", metavar="I/N", help="run every Nth selected case from the Ith (1/2 and 2/2 for two VMs)")
     p.add_argument("--stub-ttft-ms", type=float, default=0.0, help="stub model: time to first token")
@@ -742,10 +743,14 @@ def base_urls(env) -> dict[str, str]:
 
 
 def settings_env(pairs: list[str]) -> dict[str, str]:
-    """--set NAME=VALUE as the FREEFALL_<NAME> variables config.py reads."""
+    """--set NAME=VALUE as the FREEFALL_<NAME> variables config.py reads, and
+    app.NAME=VALUE as APP_<NAME>, which start_app.sh writes to the app's settings."""
     out = {}
     for pair in pairs:
         name, eq, value = pair.partition("=")
+        if eq and re.fullmatch(r"app\.[a-zA-Z]+", name) and re.fullmatch(r"[\w.-]+", value):
+            out[f"APP_{name[4:]}"] = value
+            continue
         if not eq or not re.fullmatch(r"[a-z][a-z0-9_]*", name) or "\n" in value:
             raise ValueError(f"--set takes name=value, not {pair!r}")
         out[f"FREEFALL_{name.upper()}"] = value

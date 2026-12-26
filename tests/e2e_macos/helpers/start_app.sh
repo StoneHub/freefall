@@ -25,6 +25,8 @@ mkdir -p "$runs" "$logs"
 
 while IFS= read -r line; do
   case "$line" in
+    APP_*=true | APP_*=false) name="${line%%=*}"; defaults write ai.freefall.app "${name#APP_}" -bool "${line#*=}" ;;
+    APP_*=*) name="${line%%=*}"; defaults write ai.freefall.app "${name#APP_}" "${line#*=}" ;;
     [A-Z]*=*) export "${line%%=*}=${line#*=}" ;;
   esac
 done
