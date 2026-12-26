@@ -15,6 +15,9 @@ nothing is typed into a real app.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
 from freefall.act import focus
@@ -1143,6 +1146,217 @@ def test_mac_window_readers(monkeypatch):
     assert app.window_title(4, BROWSER) == "Freefall - Google Chrome"
     assert app.window_title(5, TERMINAL) == ""  # no name (or no Screen Recording): untitled
     assert app.window_title(4, TERMINAL) is None and app.window_title(77, BROWSER) is None
+
+
+# Live on a test Mac (v0.3.3 backport run): the Freefall app's two
+# full-screen click-through overlay windows (layers 999 and 1000, the size of
+# the display) are above every app window, so window_at always read None, no
+# click named a planned window and no line was ever bound: PR 857 did nothing
+# on macOS while the app ran. Only that overlay is looked through.
+FREEFALL, OVERLAYER, SPOTLIGHT = 900, 910, 920
+MAIN = (0.0, 0.0, 1440.0, 900.0)
+SECOND = (1440.0, 0.0, 1920.0, 1080.0)
+CHROME = (4, BROWSER, 0, (0, 24, 1440, 876))
+CHROME_2 = (5, BROWSER, 0, (1440, 0, 1920, 1080))
+
+
+def mac_rows(windows):
+    return [
+        {
+            "kCGWindowNumber": num,
+            "kCGWindowOwnerPID": pid,
+            "kCGWindowLayer": layer,
+            "kCGWindowAlpha": 1.0,
+            "kCGWindowBounds": {"X": x, "Y": y, "Width": w, "Height": h},
+        }
+        for num, pid, layer, (x, y, w, h) in windows
+    ]
+
+
+@pytest.mark.parametrize(
+    ("windows", "point", "displays", "at"),
+    [
+        pytest.param(
+            [(70, FREEFALL, 1000, (0, 0, 1440, 900)), (71, FREEFALL, 999, (0, 0, 1440, 900)), CHROME],
+            (700, 500),
+            {MAIN},
+            (4, BROWSER),
+            id="freefall_overlay_looked_through",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, (1440, 0, 1920, 1080)), CHROME, CHROME_2],
+            (2000, 500),
+            {MAIN, SECOND},
+            (5, BROWSER),
+            id="freefall_overlay_on_a_second_display_looked_through",
+        ),
+        pytest.param(
+            [(72, FREEFALL, 1000, (500, 300, 600, 400)), CHROME],
+            (700, 500),
+            {MAIN},
+            None,
+            id="freefall_pill_not_looked_through",
+        ),
+        pytest.param(
+            [(74, FREEFALL, 1000, (0, 0, 1440, 899)), CHROME],
+            (700, 500),
+            {MAIN},
+            None,
+            id="freefall_window_one_point_short_of_the_display_not_looked_through",
+        ),
+        pytest.param(
+            [(75, FREEFALL, 1000, (10, 0, 1440, 900)), CHROME],
+            (700, 500),
+            {MAIN},
+            None,
+            id="freefall_display_sized_window_off_the_display_origin_not_looked_through",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, (0, 0, 1440, 1080)), CHROME],
+            (700, 500),
+            {MAIN, SECOND},
+            None,
+            id="freefall_window_sized_like_another_display_not_looked_through",
+        ),
+        pytest.param(
+            [(73, OVERLAYER, 1000, (0, 0, 1440, 900)), CHROME],
+            (700, 500),
+            {MAIN},
+            None,
+            id="another_apps_full_display_overlay_not_looked_through",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, (0, 0, 1440, 900)), (73, OVERLAYER, 999, (0, 0, 1440, 900)), CHROME],
+            (700, 500),
+            {MAIN},
+            None,
+            id="another_apps_overlay_under_freefalls_still_not_looked_through",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, (0, 0, 1440, 900)), (76, SPOTLIGHT, 0, (400, 200, 640, 400)), CHROME],
+            (700, 500),
+            {MAIN},
+            None,
+            id="spotlight_under_the_overlay_still_unnamed",
+        ),
+        pytest.param(
+            [(70, FREEFALL, 1000, (0, 0, 1440, 900)), CHROME],
+            (700, 500),
+            set(),
+            None,
+            id="display_bounds_unreadable_fails_closed",
+        ),
+        pytest.param(
+            [(77, FREEFALL, 0, (200, 100, 800, 600)), CHROME],
+            (700, 500),
+            {MAIN},
+            (77, FREEFALL),
+            id="a_normal_freefall_window_is_named_as_before",
+        ),
+    ],
+)
+def test_mac_window_at_and_the_freefall_overlay(monkeypatch, windows, point, displays, at):
+    # Never laxer: only a window of ai.freefall.app above layer 0 whose bounds
+    # equal a whole display is looked through. A partial one (the pill, a
+    # window short of or off the display), another app's overlay, anything
+    # under the overlay that is itself not an app window, or unreadable
+    # display bounds keep the click unnamed, as before.
+    rows = mac_rows(windows)
+    app = focus.MacFrontApp()
+    monkeypatch.setattr(app, "_windows", lambda win=0: [r for r in rows if not win or r["kCGWindowNumber"] == win])
+    monkeypatch.setattr(app, "_display_rects", lambda: displays)
+    bundles = {
+        BROWSER: "com.google.Chrome",
+        FREEFALL: "ai.freefall.app",
+        OVERLAYER: "com.example.overlay",
+        SPOTLIGHT: "com.apple.Spotlight",
+    }
+    monkeypatch.setattr(app, "bundle_id", bundles.get)
+    assert app.window_at(*point) == at
+
+
+def test_mac_display_rects_reads_every_active_display(monkeypatch):
+    # The bounds window_at compares against: each active display, in global
+    # points (the same space as kCGWindowBounds); none when unreadable.
+    import sys
+    from types import SimpleNamespace
+
+    def rect(x, y, w, h):
+        return SimpleNamespace(origin=SimpleNamespace(x=x, y=y), size=SimpleNamespace(width=w, height=h))
+
+    bounds = {1: rect(0, 0, 1440, 900), 2: rect(1440, 0, 1920, 1080)}
+    fake = SimpleNamespace(CGGetActiveDisplayList=lambda n, a, b: (0, [1, 2], 2), CGDisplayBounds=bounds.__getitem__)
+    monkeypatch.setitem(sys.modules, "Quartz", fake)
+    assert focus.MacFrontApp._display_rects() == {MAIN, SECOND}
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGGetActiveDisplayList=lambda n, a, b: (1, None, 0)))
+    assert focus.MacFrontApp._display_rects() == set()
+
+
+APP_SOURCES = Path(__file__).resolve().parent.parent / "app" / "Sources"
+SHIPPING = ("FreefallApp", "FreefallClient", "FreefallCore")  # the ai.freefall.app bundle
+# Every place the Freefall app makes a window or sets a window level, by file.
+WINDOW_SITES = {
+    ("CommandPanel.swift", "contentRect"): 1,
+    ("Shots.swift", "contentRect"): 1,
+    ("Overlay.swift", "contentRect"): 1,
+    ("DrawOverlay.swift", "contentRect"): 1,
+    ("SelfTest.swift", "contentViewController"): 1,
+    ("main.swift", "contentViewController"): 1,
+    ("CommandPanel.swift", "level"): 1,
+    ("Shots.swift", "level"): 1,
+    ("Overlay.swift", "level"): 1,
+    ("DrawOverlay.swift", "level"): 1,
+}
+SITE_PATTERNS = {
+    "contentRect": re.compile(r"contentRect:"),
+    "contentViewController": re.compile(r"NSWindow\(contentViewController"),
+    "level": re.compile(r"\blevel\s*=\s*(\.\w|NSWindow\.Level)|\.windowLevel\("),
+}
+
+
+def test_freefall_full_display_windows_are_the_click_through_overlays():
+    # The assumption under MacFrontApp.window_at's look-through (see
+    # FREEFALL_BUNDLE in act/focus.py): the only windows of the Freefall app
+    # above layer 0 that cover a whole display are its two click-through
+    # overlays. They take a click only over the pill (which drops input
+    # Freefall posts) or over a drawing (which the click dismisses).
+    #
+    # If this fails because a window was added or changed: when it can cover
+    # a whole display above layer 0 and take clicks (a modal, a shield),
+    # window_at must not look through it. Decide that in act/focus.py first,
+    # then update WINDOW_SITES.
+    if not APP_SOURCES.is_dir():
+        pytest.skip("no app/Sources in this tree")
+    found: dict[tuple[str, str], int] = {}
+    for top in SHIPPING:
+        for path in sorted((APP_SOURCES / top).rglob("*.swift")):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith("//"):
+                    continue
+                for kind, pat in SITE_PATTERNS.items():
+                    if pat.search(line):
+                        found[(path.name, kind)] = found.get((path.name, kind), 0) + 1
+    assert found == WINDOW_SITES
+
+    overlay = (APP_SOURCES / "FreefallClient" / "UI" / "Overlay.swift").read_text(encoding="utf-8")
+    panel = overlay.split("final class OverlayPanel: NSPanel", 1)[1].split("\n}\n", 1)[0]
+    assert "super.init(contentRect: screen.frame" in panel  # a whole display
+    assert "level = .screenSaver" in panel  # layer 1000, as seen live
+    assert "ignoresMouseEvents = true" in panel  # click-through from the start
+    assert "if Self.dropsInjected(event.type, event.cgEvent) { return }" in panel  # the pill drops posted input
+    injected = (APP_SOURCES / "FreefallClient" / "InjectedInput.swift").read_text(encoding="utf-8")
+    assert "getIntegerValueField(.eventSourceUserData) == Freefall.eventTag" in injected
+    from freefall.act.quartz import OUR_TAG
+
+    assert OUR_TAG == 0x05C7D1FE and "eventTag: Int64 = 0x05C7_D1FE" in (
+        APP_SOURCES / "FreefallCore" / "Protocol.swift"
+    ).read_text(encoding="utf-8")  # the CLI's posted input carries the tag the pill drops
+
+    draw = (APP_SOURCES / "FreefallClient" / "UI" / "DrawOverlay.swift").read_text(encoding="utf-8")
+    panel = draw.split("final class DrawPanel: NSPanel", 1)[1].split("\n}\n", 1)[0]
+    assert "OverlayGeometry.appKitFrame(of: d" in panel  # a whole display
+    assert "level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue - 1)" in panel  # layer 999
+    assert "ignoresMouseEvents = true" in panel
 
 
 class StoreUser32(FakeUser32):
