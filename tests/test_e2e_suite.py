@@ -704,14 +704,14 @@ def test_a_failed_vm_case_keeps_a_picture_of_its_screen(tmp_path):
 
 
 def test_a_vm_case_waits_for_a_quiet_host_and_says_when_it_was_not(monkeypatch):
-    loads = iter([2.5, 1.4, 0.6])
+    idle = iter([2, 12, 55])
     slept = []
-    monkeypatch.setattr(runner, "host_load", lambda: next(loads))
+    monkeypatch.setattr(runner, "host_idle", lambda: next(idle))
     monkeypatch.setattr(runner.time, "sleep", slept.append)
-    assert runner.wait_for_quiet_host() == 0.6 and len(slept) == 2
-    monkeypatch.setattr(runner, "host_load", lambda: 3.0)
-    assert runner.wait_for_quiet_host(timeout=0) == 3.0  # gives up, and the record keeps the load
-    rows = [{"id": "a", "passed": False, "host_load": [0.4, 2.9]}, {"id": "b", "passed": True, "host_load": [0.4, 0.5]}]
+    assert runner.wait_for_quiet_host() == 55 and len(slept) == 2
+    monkeypatch.setattr(runner, "host_idle", lambda: 3)
+    assert runner.wait_for_quiet_host(timeout=0) == 3  # gives up, and the record keeps the number
+    rows = [{"id": "a", "passed": False, "host_idle": [60, 4]}, {"id": "b", "passed": True, "host_idle": [60, 35]}]
     assert runner.summarize(rows)["starved_ids"] == ["a"]
 
 
