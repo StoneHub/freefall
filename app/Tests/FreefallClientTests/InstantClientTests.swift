@@ -75,12 +75,12 @@ import Testing
         for target in ["Safari", "https://example.com"] {
             let e = executor(.background, opens: Opens())
             e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Safari.app") }
-            e.performOpen = { [opened = e.opened] _, _ in opened.pid = named; return nil }
+            e.performOpen = { [weak e] _, _ in e?.openedPID = named; return nil }
             e.runningPID = { _ in inFront }
             #expect(e.execute(.open(target: target), mapping: nil).ok && e.targetPID(at: nil) == named, "\(target)")
         }
         let drive = executor(.drive, opens: Opens())
-        drive.performOpen = { [opened = drive.opened] _, _ in opened.pid = named; return nil }
+        drive.performOpen = { [weak drive] _, _ in drive?.openedPID = named; return nil }
         drive.runningPID = { _ in inFront }
         drive.frontmostPID = { inFront }
         drive.openFrontmostWait = 0.05

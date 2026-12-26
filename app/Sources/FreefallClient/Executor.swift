@@ -1405,14 +1405,15 @@ public final class Executor {
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
-    public lazy var performOpen: (OpenTarget, Bool) -> String? = { [opened] target, activate in
+    public lazy var performOpen: (OpenTarget, Bool) -> String? = { [weak self] target, activate in
         let ws = NSWorkspace.shared
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activate
         let done = DispatchSemaphore(value: 0)
         var failed = false
+        var pid: pid_t?
         let finished: (NSRunningApplication?, Error?) -> Void = { app, e in
-            opened.pid = app?.processIdentifier
+            pid = app?.processIdentifier
             failed = e != nil
             done.signal()
         }
@@ -1432,13 +1433,16 @@ public final class Executor {
                     completionHandler: finished)
         }
         if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+        // Handed over here, not in the completion: one that answers after the
+        // timeout must not name the app of a later open. -1: it already quit.
+        self?.openedPID = pid.flatMap { $0 > 0 ? $0 : nil }
         return failed ? "open_failed" : nil
     }
 
     /// The process the last `performOpen` opened, as macOS named it. Several
     /// copies can run from one bundle (four Safari processes on one Mac), so
     /// this one gets the next keys, not whichever copy a path lookup finds.
-    let opened = OpenedApp()
+    var openedPID: pid_t?
 
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
@@ -1498,9 +1502,8 @@ public final class Executor {
         }
         let t = clock.now()
         let forward = mode == .drive || (mode == .background && activate && kind != "url" && kind != "draft")
-        opened.pid = nil
+        openedPID = nil
         if let err = performOpen(target, forward) { return fail(err) }
-        let openedPID = opened.pid
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -2024,17 +2027,5 @@ enum DockProcess {
         }
         let left = max(d.minX, u.minX - u.width)  // on the right
         return [CGRect(x: left, y: d.minY, width: d.maxX - left, height: d.height)]
-    }
-}
-
-/// The process an `open` led to, handed from NSWorkspace's completion (another
-/// thread) to the executor.
-final class OpenedApp: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: pid_t?
-    var pid: pid_t? {
-        get { lock.withLock { value } }
-        // -1: an app that has already quit.
-        set { lock.withLock { value = newValue.flatMap { $0 > 0 ? $0 : nil } } }
     }
 }
