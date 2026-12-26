@@ -598,12 +598,18 @@ public enum OwnWindowFilter: Equatable, Sendable {
         }
     }
 
-    /// Whether every window this names is among `listed` (the windows the
-    /// system can put in a filter; a panel just made can be missing).
+    /// Whether every window this names is among `listed`, the windows the
+    /// system can put in a filter. A panel just made can be missing.
     public func names(allIn listed: Set<UInt32>) -> Bool {
         switch self {
         case .excludeApp(let ids), .excludeWindows(let ids): return listed.isSuperset(of: ids)
         }
+    }
+
+    /// This filter, or while it names a window that is not `listed`, one that
+    /// needs no names to keep the overlay out: all of Freefall, but `drawings`.
+    public func usable(listed: Set<UInt32>, drawings: [UInt32]) -> OwnWindowFilter {
+        names(allIn: listed) ? self : .excludeApp(except: drawings)
     }
 }
 

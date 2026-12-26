@@ -250,7 +250,9 @@ public struct FrameHistory: Sendable {
     public var capacity: Int
     public private(set) var entries: [Entry] = []
 
-    public init(staleMs: Double = 1500, capacity: Int = 64) {
+    /// Frames come at most four a second. A frame that is gone cannot be
+    /// compared with, so they are kept for about as long as a model may think.
+    public init(staleMs: Double = 1500, capacity: Int = 1024) {
         self.staleMs = staleMs
         self.capacity = capacity
     }

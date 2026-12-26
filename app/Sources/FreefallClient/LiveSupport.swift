@@ -200,12 +200,23 @@ public enum AXSearch {
     /// The focused element of the app AX may read (`app(target:bound:)`):
     /// its role, name (title, description, placeholder, help, else its
     /// nearest named ancestor) and the dialog around it. Never a value.
+    /// With it, the container that same element sits in (`focusContainer`):
+    /// asked for apart, focus could move between the two questions.
     /// Call it off the main thread: an app that hangs answers late.
-    public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String)? {
-        guard let a else { return nil }
+    static func focus(of a: NSRunningApplication?) -> FocusRead {
+        guard let a else { return FocusRead() }
         let root = AXNode.application(pid: a.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
-        guard let f = keyboardFocus(root) else { return nil }
+        guard let f = timed(keyboardFocus(root)) else { return FocusRead() }
+        return FocusRead(element: describe(f), container: container(of: f).map { AXContainer($0.element) })
+    }
+
+    struct FocusRead {
+        var element: (role: String, title: String, context: String)?
+        var container: AXContainer?
+    }
+
+    private static func describe(_ f: AXNode) -> (role: String, title: String, context: String) {
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : reportedRole(role: f.role, subrole: f.subrole)
         var title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
                                         help: f.string(kAXHelpAttribute) ?? "")

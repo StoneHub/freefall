@@ -376,6 +376,7 @@ public final class OverlayController {
         timer = nil
         panels.forEach { $0.orderOut(nil) }
         OwnWindows.setTakingClicks([])
+        OwnWindows.setOverlayWindows([])
         yield.setRunning(false)
         drawing.hide()
     }

@@ -382,6 +382,9 @@ import Testing
         }
         let both = OwnWindowFilter.choose(includeOwn: true, drawVisible: true, drawWindows: draw, overlayWindows: [60, 61])
         #expect(both.names(allIn: [60, 61, 7]) && !both.names(allIn: [60, 7]))  // a panel the system does not list yet
+        // Until it does, all of Freefall but its drawings is left out.
+        #expect(both.usable(listed: [60, 61, 7], drawings: draw) == both)
+        #expect(both.usable(listed: [60, 7], drawings: draw) == .excludeApp(except: draw))
         let hidden = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw, overlayWindows: [60, 61])
         #expect(!hidden.shows(60, isOurs: true) && hidden.shows(41, isOurs: true))
     }

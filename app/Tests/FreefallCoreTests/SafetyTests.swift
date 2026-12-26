@@ -249,6 +249,17 @@ import Testing
         #expect(!h.isStale(seq: nil, now: 9.0))
     }
 
+    /// A model that thinks for half a minute at four frames a second: a click
+    /// on something that changed since is still refused.
+    @Test func aLongTurnDoesNotOutliveItsFrame() {
+        var h = FrameHistory()
+        h.record(seq: 1, ts: 0, changedRect: [])
+        h.record(seq: 2, ts: 0.25, changedRect: [100, 100, 50, 50])
+        for i in 3...120 { h.record(seq: UInt32(i), ts: Double(i) / 4, changedRect: []) }
+        #expect(h.isStale(seq: 1, now: 30, point: (120, 120)))
+        #expect(!h.isStale(seq: 1, now: 30, point: (600, 600)))
+    }
+
     @Test func changesAlignedWithTheTargetKeepTheBoundingBoxGuard() {
         for rects in [
             [[620, 0, 40, 40], [620, 760, 40, 40]],  // column

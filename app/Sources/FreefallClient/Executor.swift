@@ -510,6 +510,16 @@ public final class Executor {
         return nil
     }
 
+    /// Where a key line would go, for a state report: as `targetPID(at: nil)`,
+    /// but it changes nothing and never waits for an app that is still
+    /// launching (nil until it runs), since reports are made on the main thread.
+    public func keysPIDNow() -> pid_t? {
+        if let name = targetApp { return Apps.find(name)?.processIdentifier }
+        if let path = launchingPath { return runningPID(path) }
+        if let last = lastPID { return last }
+        return frontmostPID().flatMap { $0 == ownPID ? nil : $0 }
+    }
+
     // MARK: - Execute
 
     /// Marks the time this executor acts, so nothing it posts can approve
