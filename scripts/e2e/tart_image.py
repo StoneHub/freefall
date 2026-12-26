@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tart", default="tart")
     p.add_argument("--display", default="1440x900")
     p.add_argument("--cpu", type=int, default=6)
-    p.add_argument("--update", action="store_true", help="only copy the files into an existing base again, no setup")
+    p.add_argument("--update", action="store_true", help="an existing base: copy the files again, keep its data")
     args = p.parse_args(argv)
     vm = TartVM(
         name=args.base,
@@ -118,10 +118,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         say(f"copying files to {vm.ip}")
         copy_in(vm, args.app)
-        if not args.update:
-            for stage in ("system", "seed"):
-                say(f"image_setup.sh {stage}")
-                print(vm.exec(f"bash ~/E2E/helpers/image_setup.sh {stage}", timeout=1800).stdout)
+        for stage in ("system",) if args.update else ("system", "seed"):
+            say(f"image_setup.sh {stage}")
+            print(vm.exec(f"bash ~/E2E/helpers/image_setup.sh {stage}", timeout=1800).stdout)
         vm.exec("bash ~/E2E/helpers/image_setup.sh finish")
         vm.wait_stopped()
         say(f"{args.base} is ready")

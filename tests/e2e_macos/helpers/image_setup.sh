@@ -95,8 +95,9 @@ capture_approvals() {
   # on top of a case. Answered here, for this VM only, for years ahead.
   local dir="$HOME/Library/Group Containers/group.com.apple.replayd"
   mkdir -p "$dir"
+  # An app's key is its file URL, a command's its path.
   /usr/bin/python3 - "$dir/ScreenCaptureApprovals.plist" \
-    "$HOME/Applications/Freefall.app/Contents/MacOS/Freefall" /usr/libexec/sshd-keygen-wrapper /bin/bash <<'PY'
+    "file://$HOME/Applications/Freefall.app/" /usr/libexec/sshd-keygen-wrapper /bin/bash <<'PY'
 import datetime, plistlib, sys
 path, *clients = sys.argv[1:]
 later = datetime.datetime(2099, 1, 1)
