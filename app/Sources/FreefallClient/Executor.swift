@@ -1525,7 +1525,8 @@ public final class Executor {
                 // nor to the one in front while the browser is not found yet.
                 let handler = (browser ?? defaultHandler(url))?.path
                 lastPID = openedPID ?? handler.flatMap(runningPID)
-                if lastPID == nil { launchingPath = handler }
+                // "": no browser is known, so no app matches and the key is refused.
+                if lastPID == nil { launchingPath = handler ?? "" }
             case .folder: break
             }
         }
@@ -1592,14 +1593,11 @@ public final class Executor {
     }
 
     /// Which running copy of the app at `path` counts: the one in front, else
-    /// one at that very path, else the only one a link leads to. Several copies
-    /// behind a link and none in front is nil: which app gets the next key must
-    /// not depend on the order macOS lists them in.
+    /// the only one. Several copies and none in front is nil: which app gets the
+    /// next key must not depend on the order macOS lists them in.
     static func pickPID(_ path: String, front: pid_t?, _ apps: [(bundle: URL?, pid: pid_t)]) -> pid_t? {
         let copies = apps.filter { isApp($0.bundle, at: path) }
         if let front, copies.contains(where: { $0.pid == front }) { return front }
-        let exact = URL(fileURLWithPath: path).standardizedFileURL.path
-        if let there = copies.first(where: { $0.bundle?.standardizedFileURL.path == exact }) { return there.pid }
         return copies.count == 1 ? copies[0].pid : nil
     }
 

@@ -53,13 +53,14 @@ import Testing
         #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
     }
 
-    /// The browser a link opened in is not in the running list yet, or two
-    /// copies of it run: the next key waits for it, then is refused. It never
-    /// falls through to the app in front.
-    @Test func keysAfterABackgroundLinkNeverGoToTheAppInFront() {
+    /// The browser a link opened in is not in the running list yet, two copies
+    /// of it run, or none is known: the next key waits, then is refused. It
+    /// never falls through to the app in front.
+    @Test(arguments: [URL(fileURLWithPath: "/Applications/Browser.app"), nil])
+    func keysAfterABackgroundLinkNeverGoToTheAppInFront(handler: URL?) {
         let e = executor(.background, opens: Opens())
-        e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Browser.app") }
-        e.runningPID = { _ in nil }
+        e.defaultHandler = { _ in handler }
+        if handler != nil { e.runningPID = { _ in nil } }
         e.frontmostPID = { 77 }
         e.launchWait = 0.1
         #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
@@ -322,7 +323,8 @@ import Testing
         // Several copies: the one in front, and none when no copy is in front.
         #expect(Executor.pickPID(link, front: 8, [(real, 7), (real, 8), (other, 9)]) == 8)
         #expect(Executor.pickPID(link, front: 9, [(real, 7), (real, 8), (other, 9)]) == nil)
-        #expect(Executor.pickPID(real.path, front: 9, [(real, 7), (real, 8), (other, 9)]) == 7)
+        #expect(Executor.pickPID(real.path, front: 9, [(real, 7), (real, 8), (other, 9)]) == nil)
+        #expect(Executor.pickPID(real.path, front: 9, [(real, 7), (other, 9)]) == 7)
     }
 
     @Test func aTargetAppSessionOpensOnlyItsTarget() {
