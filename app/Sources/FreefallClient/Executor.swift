@@ -1405,41 +1405,40 @@ public final class Executor {
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
-    public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
+    public lazy var performOpen: (OpenTarget, Bool) -> String? = { [opened] target, activate in
         let ws = NSWorkspace.shared
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activate
         let done = DispatchSemaphore(value: 0)
         var failed = false
+        let finished: (NSRunningApplication?, Error?) -> Void = { app, e in
+            opened.pid = app?.processIdentifier
+            failed = e != nil
+            done.signal()
+        }
         switch target {
         case .link(let url, let browser):
             if let browser {
-                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
-                    failed = e != nil
-                    done.signal()
-                }
+                ws.open([url], withApplicationAt: browser, configuration: cfg, completionHandler: finished)
             } else {
-                ws.open(url, configuration: cfg) { _, e in
-                    failed = e != nil
-                    done.signal()
-                }
+                ws.open(url, configuration: cfg, completionHandler: finished)
             }
         case .app(let path):
-            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
-                failed = e != nil
-                done.signal()
-            }
+            ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg, completionHandler: finished)
         case .folder(let path):
             // Finder, never the folder's default handler: a folder only ever shows in Finder.
             guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else { return "open_failed" }
-            ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder, configuration: cfg) { _, e in
-                failed = e != nil
-                done.signal()
-            }
+            ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder, configuration: cfg,
+                    completionHandler: finished)
         }
         if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
         return failed ? "open_failed" : nil
     }
+
+    /// The process the last `performOpen` opened, as macOS named it. Several
+    /// copies can run from one bundle (four Safari processes on one Mac), so
+    /// this one gets the next keys, not whichever copy a path lookup finds.
+    let opened = OpenedApp()
 
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
@@ -1499,7 +1498,9 @@ public final class Executor {
         }
         let t = clock.now()
         let forward = mode == .drive || (mode == .background && activate && kind != "url" && kind != "draft")
+        opened.pid = nil
         if let err = performOpen(target, forward) { return fail(err) }
+        let openedPID = opened.pid
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.
@@ -1514,15 +1515,14 @@ public final class Executor {
                 // running can be missing from it here. Keys then went to the
                 // app in front ("open calculator and add 2 and 2" typed into
                 // Finder, public benchmark). Its keys wait for it instead.
-                if let pid = runningPID(path) {
-                    lastPID = pid
-                } else {
-                    lastPID = nil
-                    launchingPath = path
-                }
+                lastPID = openedPID ?? runningPID(path)
+                if lastPID == nil { launchingPath = path }
             case .link(let url, let browser):
-                // A following key must not go to the app used before the link.
-                lastPID = (browser ?? defaultHandler(url)).flatMap { runningPID($0.path) }
+                // A following key must not go to the app used before the link,
+                // nor to the one in front while the browser is not found yet.
+                let handler = (browser ?? defaultHandler(url))?.path
+                lastPID = openedPID ?? handler.flatMap(runningPID)
+                if lastPID == nil { launchingPath = handler }
             case .folder: break
             }
         }
@@ -1530,14 +1530,14 @@ public final class Executor {
         // Brought forward (Drive, or a Background `activate`): name the app,
         // so the brain can check it is in front under a translated name. In
         // Drive the next keys go to it, so there it has to be in front.
-        if mode == .background, forward, case .app(let path) = target, let pid = runningPID(path),
+        if mode == .background, forward, case .app(let path) = target, let pid = openedPID ?? runningPID(path),
            let app = NSRunningApplication(processIdentifier: pid), Self.isApp(app.bundleURL, at: path) {
             observed["opened_app"] = app.localizedName
         }
         if mode == .drive, case .app(let path) = target {
             // An app still launching can be missing from the running list. One
             // that never shows up there did not come forward either.
-            guard let pid = waitRunning(path) else {
+            guard let pid = openedPID ?? waitRunning(path) else {
                 return ExecOutcome(ok: false, error: "open_not_frontmost: \(name) did not come to front", via: "workspace")
             }
             if !waitFrontmost(pid, timeout: openFrontmostWait) {
@@ -1581,7 +1581,8 @@ public final class Executor {
         return ExecOutcome(ok: true, via: "clipboard", postedAt: t, observed: ["copied": "picture"])
     }
 
-    /// The running process for an app bundle path. Replaceable in tests.
+    /// The running process for an app bundle path, for when macOS did not name
+    /// the one it opened. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
         pickPID(path, front: NSWorkspace.shared.frontmostApplication?.processIdentifier,
                 NSWorkspace.shared.runningApplications.map { ($0.bundleURL, $0.processIdentifier) })
@@ -2023,5 +2024,17 @@ enum DockProcess {
         }
         let left = max(d.minX, u.minX - u.width)  // on the right
         return [CGRect(x: left, y: d.minY, width: d.maxX - left, height: d.height)]
+    }
+}
+
+/// The process an `open` led to, handed from NSWorkspace's completion (another
+/// thread) to the executor.
+final class OpenedApp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: pid_t?
+    var pid: pid_t? {
+        get { lock.withLock { value } }
+        // -1: an app that has already quit.
+        set { lock.withLock { value = newValue.flatMap { $0 > 0 ? $0 : nil } } }
     }
 }

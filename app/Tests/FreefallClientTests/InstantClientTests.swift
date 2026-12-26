@@ -53,6 +53,43 @@ import Testing
         #expect(e.lastPID == 4242 && opens.calls.first?.1 == false)
     }
 
+    /// The browser a link opened in is not in the running list yet, or two
+    /// copies of it run: the next key waits for it, then is refused. It never
+    /// falls through to the app in front.
+    @Test func keysAfterABackgroundLinkNeverGoToTheAppInFront() {
+        let e = executor(.background, opens: Opens())
+        e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Browser.app") }
+        e.runningPID = { _ in nil }
+        e.frontmostPID = { 77 }
+        e.launchWait = 0.1
+        #expect(e.execute(.open(target: "https://example.com"), mapping: nil).ok)
+        #expect(e.targetPID(at: nil) == nil && e.keysPIDNow() == nil)
+        let refused = e.execute(.press(keys: ["7"]), mapping: nil)
+        #expect(!refused.ok && refused.error == "no_target_app" && e.postedCount == 0)
+    }
+
+    /// Two copies of an app run. macOS names the one it opened; a path lookup
+    /// finds the other, which is in front. Keys and Drive's wait use the first.
+    @Test func theCopyMacOSOpenedCounts() {
+        let named: pid_t = 400_008, inFront: pid_t = 400_007  // above any real process id
+        for target in ["Safari", "https://example.com"] {
+            let e = executor(.background, opens: Opens())
+            e.defaultHandler = { _ in URL(fileURLWithPath: "/Applications/Safari.app") }
+            e.performOpen = { [opened = e.opened] _, _ in opened.pid = named; return nil }
+            e.runningPID = { _ in inFront }
+            #expect(e.execute(.open(target: target), mapping: nil).ok && e.targetPID(at: nil) == named, "\(target)")
+        }
+        let drive = executor(.drive, opens: Opens())
+        drive.performOpen = { [opened = drive.opened] _, _ in opened.pid = named; return nil }
+        drive.runningPID = { _ in inFront }
+        drive.frontmostPID = { inFront }
+        drive.openFrontmostWait = 0.05
+        let out = drive.execute(.open(target: "Safari"), mapping: nil)
+        #expect(!out.ok && out.error?.hasPrefix("open_not_frontmost") == true)
+        drive.frontmostPID = { named }
+        #expect(drive.execute(.open(target: "Safari"), mapping: nil).ok)
+    }
+
     @Test func privateLinksRequireTheBoundBrowser() throws {
         let opens = Opens()
         let e = executor(.drive, target: "Test Browser", opens: opens)
