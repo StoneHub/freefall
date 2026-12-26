@@ -227,7 +227,9 @@ itself with the repo's `.venv` (`make venv`). Results go to
     says `"evidence": "simulator"`. A simulator number is never evidence of
     a real run.
 - `--backend tart`: one macOS VM per case (below). `--provider` names the
-  model Freefall runs with in the VM; `--live` lets it act.
+  model Freefall runs with in the VM; `--live` lets it act. `--via app` types
+  every request into the Freefall app, as a user does; without it a case of
+  one request runs the CLI.
 
 ### What is recorded per case
 
@@ -446,62 +448,76 @@ hash before unpacking; install only that version. Licence: Fair Source
 (FSL-1.1-ALv2); internal use, which includes testing our own app, is a
 permitted purpose. macOS's licence allows macOS guests on Apple hardware.
 
-Disk: the smallest guest image (`ghcr.io/cirruslabs/macos-sonoma-vanilla`)
-is a 20.7 GB download that unpacks to a 50 GB sparse disk; keep 10 GB free on
-the host on top. Each case runs in an APFS clone of the base VM, which costs
-almost nothing and is deleted after the case.
+Disk: the public macOS 27 image is a 34 GB download and takes 40 GB unpacked. The base VM and the clones share its blocks (APFS clones), so
+together they add a few GB. Keep 60 GB free on the host.
 
 ### Building the base image (once)
 
-1. `tart clone ghcr.io/cirruslabs/macos-<version>-vanilla freefall-e2e-base`,
-   boot it with `tart run` (its own window, never the host's desktop).
-2. Make a standard user `tester` with automatic login. Make a key for the VM
-   only (`ssh-keygen -t ed25519 -f .scratch/e2e/vm/id_ed25519` from the repo
-   root, or pass `--ssh-key`) and add its public half to `tester`'s
-   `~/.ssh/authorized_keys`. The runner's ssh reads no host ssh config, offers
-   only that key and never uses or forwards the host's ssh agent.
-3. Copy `tests/e2e_macos/helpers/` to `~/E2E/helpers/` and `tests/e2e_macos/site/`
-   to `~/E2E/site/`; a LaunchAgent runs
-   `python3 ~/E2E/helpers/site_server.py ~/E2E/site` (loopback only, port 8080).
-4. Seed the data: `python3 scripts/e2e_suite.py --print-seed` prints
-   `seed.json` as a shell script; run it in the VM as `tester`. Mail: add a
-   local test account (a mail server inside the VM, never a real mailbox),
-   import `~/E2E/mail/E2E Inbox.mbox`, and make the `E2E Inbox`, `Archive`
-   and `Receipts` mailboxes top-level. Calendar: calendars `Work` and `Home`.
-   Code editor: the editor `vocab.EDITOR_APP` names.
-5. Install Freefall from a build of dev main into `~/freefall` (`make venv`),
-   grant its permissions (Accessibility, Screen Recording) inside the VM, and
-   Full Disk Access to `sshd-keygen-wrapper` so checks can read
-   `~/Library/Safari` and `~/.Trash`.
-6. The agent in the VM: write the VM marker, once, as an admin in the VM
-   (`echo freefall-e2e-vm | sudo tee /etc/freefall-e2e-vm`); `agent_service.sh`
-   types and clicks as the user, so it refuses to start (exit 3) on any
-   machine without that file, which no host ever has. Then a LaunchAgent of
-   `tester` runs `~/E2E/helpers/agent_service.sh` in the GUI session; `run_agent.sh`, called
-   over ssh, hands it each request at its own time. A case with one request
-   runs the CLI (a confirmation is never answered, so the gate's answer is
-   no). A case with followups types every request into the Freefall app's
-   input as a user would (its open shortcut, then the text), all while the
-   earlier ones may still run, so the app itself queues them or refuses them
-   as busy. For those, the app runs with its test profile set to write one
-   session log per session (`log_sessions`) to `~/E2E/app-runs`, and
-   `wait_app.sh` waits for every run to end there. If they have not all
-   ended by the case timeout it exits 124, and the case fails with
-   `timed_out: true` and a "timed out" error in its result.
-7. For the real-web group, once as `tester`: in Safari, Settings > Advanced >
-   Show features for web developers, then Develop > Allow JavaScript from
-   Apple Events; in Google Chrome, View > Developer > Allow JavaScript from
-   Apple Events. Check both with
-   `osascript -e 'tell application "Safari" to do JavaScript "1+1" in current tab of front window'`
-   and `osascript -e 'tell application "Google Chrome" to execute active tab of front window javascript "1+1"'`
-   (each prints 2 with a page open). Without them every `web_probe` case is
-   filed as harness, not as a fail.
-8. Shut down. The runner clones `freefall-e2e-base` for every case.
+```
+FREEFALL_SIGNING=adhoc app/scripts/bundle.sh   # any build of the app will do
+python3 scripts/e2e/tart_image.py --app app/build/Freefall.app
+```
 
-Models in the VM: the fake provider by default. A real model only on the VM's
-own screen, a small cheap one, with its API key passed in for the run and
-never stored in the image. The runner removes every `*_API_KEY` and
-`FREEFALL_FAKE_*` variable from its own environment before it starts.
+It clones a public cirruslabs `macos-<version>-base` image (`--source`;
+automatic login, System Integrity Protection off), boots it without a window
+or a shared clipboard, copies in this checkout's **committed** files, the
+helpers, the test site and the app, and runs `helpers/image_setup.sh` there:
+
+- the VM marker (`/etc/freefall-e2e-vm`) that `agent_service.sh` checks before
+  it types or clicks anything, so it never runs on a real Mac (exit 3);
+- Freefall and a Python for its brain, in Drive, with the `local` decider;
+- the permissions a user would grant, written to the VM's own privacy
+  database (possible only with System Integrity Protection off, and the
+  script stops on any machine that is not a virtual Mac);
+- LaunchAgents for the test site (loopback, port 8080) and the agent service;
+- the seed (`seed.json`), then a clean desktop.
+
+`--update` copies the files into an existing base again and keeps its data
+(under a minute): run it after each commit you want to test. The VM gets an ssh key made for it in
+`.scratch/e2e/vm/`; the runner's ssh reads no host ssh config, offers only that
+key and never uses or forwards the host's ssh agent. The runner clones
+`freefall-e2e-base` for every case and deletes the clone after it.
+
+Not set up, so leave these cases out with `--id` or `--tag`: Mail (it needs a
+local test account), the code editor `vocab.EDITOR_APP` names, Google Chrome
+and the JavaScript setting the `web_probe` cases need (Safari: Settings >
+Advanced > Show features for web developers, then Develop > Allow JavaScript
+from Apple Events).
+
+### Running cases in it
+
+```
+export ANTHROPIC_API_KEY=...   # in this shell only
+python3 scripts/e2e_suite.py --backend tart --via app --live \
+  --provider anthropic:claude-haiku-5.5 --id finder-002-new-folder
+```
+
+- The key goes to the VM's brain through ssh's standard input: never into the
+  image, a file or an argument. The runner takes every `*_API_KEY` and
+  `FREEFALL_FAKE_*` variable out of its own environment first.
+- `--set max_edge=1024` sets one of the brain's settings, `--set
+  confirmations=false` also turns the app's switch off, and `--set
+  app.cursorSpeed=fast` writes one of the app's own: run the setup your users
+  have. The confirm cases need confirmations on.
+- A model server on this Mac: `--host-port 11434` lets the VM reach that one
+  loopback port.
+- Two at a time: `--shard 1/2 --vm-name freefall-e2e-w1` and `--shard 2/2
+  --vm-name freefall-e2e-w2` (Apple allows two macOS guests per Mac).
+- Each result has `host_idle`, this Mac's idle CPU at the start and the end of
+  the case. The runner waits for 30% before it starts one; `starved_ids` in
+  the summary names those that ran short. Run them again before you count them.
+- `--trace-gate` adds the gate's verdicts, the client's reports, each refused
+  line with what had changed on screen (`trace_stale`) and the answer card
+  (`trace_shown`) to the run logs.
+- Results are in `--out`: `cases.jsonl` (one row as each case ends),
+  `runs/<case>.jsonl` and, for a failed case, `shots/<case>.png`, the VM's
+  screen as the case left it.
+- A case with followups types each request at its own time, all while the
+  earlier ones may still run, so the app itself queues them or refuses them as
+  busy. `wait_app.sh` waits for every run to end; if they have not by the case
+  timeout, the case fails with `timed_out: true`. In Drive the user's own keys
+  stop the running task (that is the takeover), so a followup typed during one
+  stops it too.
 
 ## When the machine is the VM (`--backend local`)
 

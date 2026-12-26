@@ -6,8 +6,8 @@
 # Usage: run_agent.sh <runs dir> <index> <timeout s> <provider> <live|dry-run|app> <after s> <text>
 #
 # ssh sessions have no access to the screen, so the request goes through a
-# spool folder to agent_service.sh in the GUI session (README, "The agent in
-# the VM"). The send time goes to <runs dir>/request-<index>.wall (seconds
+# spool folder to agent_service.sh in the GUI session (README, "The macOS
+# VM"). The send time goes to <runs dir>/request-<index>.wall (seconds
 # since the epoch), so the runner can put several run logs on one clock.
 set -eu
 runs="$1"; index="$2"; timeout="$3"; provider="$4"; mode="$5"; after="$6"; text="$7"
