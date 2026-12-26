@@ -1287,7 +1287,7 @@ final class AppState: ObservableObject {
             if releaseBox {
                 sendAsk(session, t, replay)  // after a state report with the app's own focus
             } else if let back {
-                let stoppedBefore = session.stopped
+                let stops = session.stops
                 returnFocus(to: back) { [weak self, weak session] in
                     guard let self else { return }
                     guard let session, self.session === session else {
@@ -1298,10 +1298,7 @@ final class AppState: ObservableObject {
                     }
                     // Stopped (Esc twice) during the wait: sending would start it again.
                     // The request goes back into the field instead.
-                    if session.stopped && !stoppedBefore {
-                        if self.draft.isEmpty { self.draft = t }
-                        return
-                    }
+                    guard session.stops == stops else { return self.returnToDraft(t) }
                     self.sendAsk(session, t, replay)
                 }
             } else {
@@ -1313,6 +1310,10 @@ final class AppState: ObservableObject {
             pendingText.append(PendingText(text: t, replay: replay))
             if status != .connecting { connect() }
         }
+    }
+
+    private func returnToDraft(_ text: String) {
+        if draft.isEmpty { draft = text }
     }
 
     /// The command box opened but macOS did not give Freefall the keyboard
@@ -1345,8 +1346,14 @@ final class AppState: ObservableObject {
     var closeCommandBox: () -> Void = {}
     /// Sends an ask after a fresh state report, with focus read again in the
     /// app now in front. Replaced in tests.
-    lazy var sendAsk: (ClientSession, String, Bool) -> Void = { session, text, replay in
-        session.reportStateNow { [weak session] in session?.sendText(text, replay: replay) }
+    lazy var sendAsk: (ClientSession, String, Bool) -> Void = { [weak self] session, text, replay in
+        let stops = session.stops
+        session.reportStateNow { [weak self, weak session] in
+            guard let session else { return }
+            // Stopped while focus was read: as during the wait in `ask`.
+            guard session.stops == stops else { self?.returnToDraft(text); return }
+            session.sendText(text, replay: replay)
+        }
     }
     /// How long the app may take to come forward, and how often it is checked.
     var focusReturnWait: TimeInterval = 1.0

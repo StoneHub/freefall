@@ -27,16 +27,26 @@ import Testing
         #expect(p.applied == [1, 2] && p.most == 1)
     }
 
-    @Test func aPanelNotListedYetIsTriedAgainButNotForever() async {
+    @Test func aPanelNotListedYetIsTriedAgainUntilItIs() async {
+        for short in [2, 9] {  // within the quick tries, and long after them
+            let p = Panels()
+            p.short = short
+            let r = LatestRefresh(pause: 0.01, slowly: 0.03) { @MainActor in p.applied.append(p.now); p.short -= 1; return p.short < 0 }
+            r.request()
+            await done(r)
+            #expect(p.applied.count == short + 1 && !r.running)
+        }
+    }
+
+    @Test func aNewPanelDoesNotWaitForTheNextSlowTry() async {
         let p = Panels()
-        p.short = 2
-        let r = LatestRefresh(pause: 0.01) { @MainActor in p.applied.append(p.now); p.short -= 1; return p.short < 0 }
+        p.short = 99
+        let r = LatestRefresh(pause: 0.01, retries: 1, slowly: 60) { @MainActor in p.applied.append(p.now); return p.short == 0 }
+        r.request()
+        for _ in 0..<200 where p.applied.count < 2 { try? await Task.sleep(nanoseconds: 10_000_000) }
+        p.now = 2; p.short = 0
         r.request()
         await done(r)
-        #expect(p.applied.count == 3)
-        p.applied = []; p.short = 99
-        r.request()
-        await done(r)
-        #expect(p.applied.count == 6 && !r.running)
+        #expect(p.applied == [1, 1, 2] && !r.running)
     }
 }

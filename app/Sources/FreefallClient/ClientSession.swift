@@ -144,7 +144,9 @@ public final class ClientSession {
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
     public internal(set) var busy = false
-    public private(set) var stopped = false
+    public private(set) var stopped = false { didSet { if stopped { stops += 1 } } }
+    /// Counts the stops, so work that waited can tell that one came meanwhile.
+    public private(set) var stops = 0
     /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
     /// too, it never clears.
     private(set) var closed = false
@@ -226,10 +228,13 @@ public final class ClientSession {
     /// swap them to see which process would have been read.
     var appForAX: (String?, ProcessIdentity?) -> NSRunningApplication? = { AXSearch.app(target: $0, bound: $1) }
     var processByName: (String) -> pid_t? = { ScreenCapturer.targetProcess($0)?.processIdentifier }
+    /// The process shared in Private mode: none before the capture binds one,
+    /// and none once it stopped.
+    private var sharedProcess: ProcessIdentity? { capturer.flatMap { $0.stopped ? nil : $0.bound } }
     /// Private mode with no process bound yet (capture not started) or any
     /// more (it stopped): AX answers and state reports read no process at
     /// all, never the first one with the target's name (public #3209).
-    var privateUnbound: Bool { config.isPrivate && capturer?.bound == nil }
+    var privateUnbound: Bool { config.isPrivate && sharedProcess == nil }
     public private(set) var live: LiveState?
     /// Whether the app's microphone is capturing right now (push to talk
     /// held, or Live on). The app owns the microphone, so it answers; nil
@@ -241,6 +246,7 @@ public final class ClientSession {
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastFocusBundle: String?  // the bundle id of the app `lastFocus` was read in
+    private var lastFocusOf: ProcessIdentity?  // Private mode: the process shared when it was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
     var lastFinishedAt: Double?  // session clock, when the last command but a `wait` finished
     /// The container (sheet, dialog, menu, popover, window) of each focus
@@ -1290,14 +1296,17 @@ public final class ClientSession {
         let id = focusReads.started
         let after = lastRanCmd
         let bundle = app?.bundleIdentifier
+        let shared = sharedProcess
         let readFocus = readFocus
         let readMenu = readMenuSnapshot
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let read = readFocus(app)
             let menu = readMenu(app)
             DispatchQueue.main.async {
-                if let self, id > self.focusReads.applied {
+                // Private mode: nothing of a process that is no longer shared.
+                if let self, id > self.focusReads.applied, !self.config.isPrivate || (shared != nil && self.sharedProcess == shared) {
                     self.focusReads.applied = id
+                    self.lastFocusOf = shared
                     self.lastFocus = read.element
                     self.lastFocusAfter = after
                     self.lastFocusBundle = bundle
@@ -1376,11 +1385,11 @@ public final class ClientSession {
         let targetPID = unbound ? nil : config.targetApp.flatMap { t in capturer?.bound?.pid ?? byName(t) }
         let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
                                                hasTarget: config.isPrivate, targetPID: targetPID)
+        // The focus of a process no longer (or not yet) shared.
+        if config.isPrivate, unbound || lastFocusOf != sharedProcess { lastFocus = nil }
         // What Space or Return would press, for the brain's safety gate: read
         // only from the app AX may read (the target, else the frontmost app).
-        if unbound {
-            lastFocus = nil  // the focus of a process no longer (or not yet) shared
-        } else if axTrusted(), !readingFocus {
+        if !unbound, axTrusted(), !readingFocus {
             readingFocus = true
             startFocusRead(of: appForAX(config.targetApp, capturer?.bound)) { [weak self] in self?.readingFocus = false }
         }
@@ -1391,7 +1400,7 @@ public final class ClientSession {
         // Its bundle id under the same rule, and only while keys go to it:
         // the safety gate lets Return in a text area run only in a short list
         // of editor apps it names.
-        let keysPID = executor.keysPIDNow()
+        let keysPID = unbound ? nil : executor.keysPIDNow()
         s.frontmost_bundle = Self.reportedBundle(
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),

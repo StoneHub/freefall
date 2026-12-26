@@ -10,13 +10,17 @@ import Foundation
     private let apply: @Sendable () async -> Bool
     private let pause: Double
     private let retries: Int
+    private let slowly: Double
     private var requests = 0
     private(set) var running = false
 
-    nonisolated init(pause: Double = 0.2, retries: Int = 5, apply: @escaping @Sendable () async -> Bool) {
+    /// Tried again every `pause` seconds, `retries` times, then every `slowly`
+    /// seconds until it is complete.
+    nonisolated init(pause: Double = 0.2, retries: Int = 5, slowly: Double = 5, apply: @escaping @Sendable () async -> Bool) {
         self.apply = apply
         self.pause = pause
         self.retries = retries
+        self.slowly = slowly
     }
 
     func request() {
@@ -32,9 +36,14 @@ import Foundation
             let seen = requests
             let complete = await apply()
             if requests != seen { left = retries; continue }
-            if complete || left == 0 { break }
+            if complete { break }
             left -= 1
-            try? await Task.sleep(nanoseconds: UInt64(pause * 1e9))
+            // A new request cuts the slow wait short.
+            var waited = 0.0
+            repeat {
+                try? await Task.sleep(nanoseconds: UInt64(pause * 1e9))
+                waited += pause
+            } while left < 0 && waited < slowly && requests == seen
         }
         running = false
     }

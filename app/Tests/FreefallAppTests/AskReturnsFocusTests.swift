@@ -221,6 +221,35 @@ import Testing
         #expect(s.pendingText.map(\.text) == ["press cmd+t"])
     }
 
+    /// Esc twice while the state report before the ask still reads focus: the
+    /// ask must not start the session again. It goes back into the field.
+    @Test func aStopWhileFocusIsReadIsNotUndoneByTheAsk() async throws {
+        for (stop, stoppedBefore) in [(true, false), (true, true), (false, true)] {
+            let (s, _, store) = makeState(.drive, "ai.freefall.ask-returns-focus-11")
+            defer { store.removePersistentDomain(forName: "ai.freefall.ask-returns-focus-11") }
+            let real = AppState(store: store)
+            s.sendAsk = real.sendAsk
+            let session = try #require(s.session)
+            let gate = DispatchSemaphore(value: 0)
+            session.axTrusted = { true }
+            session.appForAX = { _, _ in nil }
+            session.readMenuSnapshot = { _ in nil }
+            session.readFocus = { _ in _ = gate.wait(timeout: .now() + 5); return AXSearch.FocusRead() }
+            var sent: [String] = []
+            session.connection.sentTap = { sent.append($0.type) }
+            if stoppedBefore { session.userStop() }
+            s.sendAsk(session, "press cmd+t", false)
+            if stop { session.userStop() }
+            gate.signal(); gate.signal()
+            for _ in 0..<300 where !sent.contains(EventType.clientState) { try await Task.sleep(nanoseconds: 10_000_000) }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            #expect(sent.contains(EventType.clientState))
+            #expect(sent.contains(EventType.inputTextAppend) == !stop, "\(sent)")
+            #expect(session.stopped == stop)
+            #expect(real.draft == (stop ? "press cmd+t" : ""))
+        }
+    }
+
     /// The box closes only on submit: a half-typed request stays as it was.
     @Test func notingAppsNeverTouchesTheDraft() {
         let (s, p, store) = makeState(.drive, "ai.freefall.ask-returns-focus-10")

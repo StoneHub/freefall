@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -64,6 +65,67 @@ import Testing
         #expect(done)
         #expect(sent.value.contains { $0.type == EventType.clientState })
         #expect(reads.value.isEmpty, "\(reads.value)")
+    }
+
+    @MainActor func capturer(_ s: ClientSession, sharing pid: pid_t) -> ScreenCapturer {
+        let c = ScreenCapturer(options: CaptureOptions(), clock: s.clock) { _ in }
+        c.bound = ProcessIdentity(pid: pid, startSec: 1, startUsec: 0)
+        return c
+    }
+
+    /// A read of the shared process that ends after sharing stopped, or moved
+    /// to another process, is dropped: nothing of the old one is reported.
+    @MainActor @Test func aReadOfAProcessNoLongerSharedIsDropped() async {
+        for next in ["same", "stopped", "gone", "another"] {
+            let (s, sent, _) = session(private: true)
+            let gate = DispatchSemaphore(value: 0)
+            let started = Box(false)
+            s.axTrusted = { true }
+            s.sharedAppWindows = { _ in 1 }
+            s.readMenuSnapshot = { _ in nil }
+            s.readFocus = { _ in
+                DispatchQueue.main.sync { started.value = true }
+                _ = gate.wait(timeout: .now() + 5)
+                return AXSearch.FocusRead(element: ("AXTextField", "Secret", ""), container: AXContainer(AXUIElementCreateApplication(90_001)))
+            }
+            let first = capturer(s, sharing: 90_001)
+            s.capturer = first
+            var done = false
+            s.reportStateNow { done = true }
+            for _ in 0..<500 where !started.value { try? await Task.sleep(nanoseconds: 10_000_000) }
+            #expect(started.value)
+            switch next {
+            case "stopped": first.stop()
+            case "gone": s.capturer = nil
+            case "another": s.capturer = capturer(s, sharing: 90_002)
+            default: break
+            }
+            for _ in 0..<4 { gate.signal() }
+            for _ in 0..<500 where !done { try? await Task.sleep(nanoseconds: 10_000_000) }
+            #expect(done, "\(next)")  // the report still goes out
+            let state = object(sent.value.last { $0.type == EventType.clientState })
+            let shown = state["ax_focus"] != nil && state["ax_focus"] != .null
+            #expect(shown == (next == "same"), "\(next)")
+            #expect(s.focusGuard.reads.isEmpty == (next != "same"), "\(next)")
+        }
+    }
+
+    /// No process is shared: the app with the target's name is not named as
+    /// the one keys go to either.
+    @MainActor @Test func aReportNamesNoAppForKeysWhileNothingIsShared() {
+        var cfg = SessionConfig()
+        cfg.mode = .background
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        cfg.targetApp = "Finder"
+        cfg.captureMode = .app
+        let s = ClientSession(config: cfg)
+        let sent = Box<[Envelope]>([])
+        s.connection.sentTap = { sent.value.append($0) }
+        s.publishState(force: true)
+        let state = object(sent.value.last { $0.type == EventType.clientState })
+        #expect(!state.isEmpty && (state["keys_bundle"] == nil || state["keys_bundle"] == .null))
+        #expect(state["frontmost_bundle"] == nil || state["frontmost_bundle"] == .null)
     }
 
     /// Outside Private mode the target is still found by name.

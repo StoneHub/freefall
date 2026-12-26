@@ -260,6 +260,19 @@ import Testing
         #expect(!h.isStale(seq: 1, now: 30, point: (600, 600)))
     }
 
+    /// A frame pushed out by newer ones cannot be compared with: refused. One
+    /// never seen here (or none) is judged as before.
+    @Test func aFrameNoLongerKeptIsStale() {
+        var h = FrameHistory(capacity: 4)
+        for i in 3...10 { h.record(seq: UInt32(i), ts: Double(i), changedRect: []) }
+        #expect(h.isStale(seq: 6, now: 11, point: (120, 120)))
+        #expect(!h.isStale(seq: 7, now: 11, point: (120, 120)))
+        #expect(!h.isStale(seq: 99, now: 11, point: (120, 120)) && !h.isStale(seq: nil, now: 11))
+        var young = FrameHistory(capacity: 4)
+        young.record(seq: 3, ts: 3, changedRect: [])
+        #expect(!young.isStale(seq: 1, now: 11, point: (120, 120)))
+    }
+
     @Test func changesAlignedWithTheTargetKeepTheBoundingBoxGuard() {
         for rects in [
             [[620, 0, 40, 40], [620, 760, 40, 40]],  // column
