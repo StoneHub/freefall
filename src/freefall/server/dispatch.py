@@ -867,6 +867,23 @@ def posted_nothing(error, cmd, session):
     return held_back(error, session, None) or bool(covered(error, cmd, session) or recoverable(error, session.mode))
 
 
+# Refused as stale_target, these were never posted: the client checks the
+# place on screen, or the focus for a key, first. An element line may have
+# clicked its field before the refusal, and a long text may be half typed.
+CHECKED_FIRST = {"click", "double", "drag", "scroll", "press"}
+# Lines that reach the screen or the keyboard, `move` and `release` included
+# (with a button held a move is a drag).
+INPUT_VERBS = MUTATING | {"move", "release", "focus"}
+
+
+def never_posted(error, cmd):
+    """The line surely left the screen as it was: the client refused it before
+    posting, or the brain kept it because the client holds its pictures."""
+    if error == "stale_target":
+        return cmd.verb in CHECKED_FIRST
+    return isinstance(error, str) and error.startswith("held:")
+
+
 def client_to_session(at, frame):
     """A client-clock time on the session clock, offset by the newest frame
     (its client timestamp vs when it reached the brain; on loopback the
@@ -899,7 +916,8 @@ class SessionBrain(Brain):
     # refusal every turn (type, then open a folder that is not there).
     _refused_turn_no = 0
     _ran_turn_no: int | None = None
-    _stale_turn_no = 0  # the planner turn of the last line refused as stale_target (_refused_unrun)
+    _unposted_turn_no = 0  # the planner turn of the last line refused before it was posted (_refused_unrun)
+    _input_turn_no = 0  # the planner turn of the last line that did reach the screen or the keyboard
     # Drive: the planner turn and the name of an `open` that found no app,
     # until a line runs (one recovery turn, refuses_link_after_not_found).
     _not_found: tuple[int, str] | None = None
@@ -1085,7 +1103,7 @@ class SessionBrain(Brain):
             pass  # best effort, like the mouse: the client releases its own keys as it stops
 
     def _refused_unrun(self) -> bool:
-        return self._stale_turn_no == self._turn_no and self._ran_turn_no != self._turn_no
+        return self._unposted_turn_no == self._turn_no and self._input_turn_no != self._turn_no
 
     def _ended_unrefused(self):
         """The refusals in a row start over once an earlier planner turn ran
@@ -1427,10 +1445,11 @@ class SessionBrain(Brain):
                 # a third time.
                 self._turn_actions.pop()
             self.interrupt("command rejected")
+            if never_posted(error, cmd):
+                self._unposted_turn_no = self._turn_no
             if held_back(error, s, frame):
                 pass  # the next turn waits for the pictures, at most frames_held_max_s
             elif error == "stale_target":
-                self._stale_turn_no = self._turn_no
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
             elif (why := covered(error, cmd, s)) and self._count_refusal() < MAX_RECOVERIES:
@@ -1475,7 +1494,10 @@ class SessionBrain(Brain):
                 pass
             else:
                 self.killswitch.trigger(timing.extra.get("stop_reason") or "command failed or denied")
-        elif cmd.verb == "note":
+            return
+        if cmd.verb in INPUT_VERBS:
+            self._input_turn_no = self._turn_no
+        if cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
             if self._turn_no >= 1:

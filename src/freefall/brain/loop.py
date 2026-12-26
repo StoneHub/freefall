@@ -176,11 +176,11 @@ RETARGET_POLL_S = 0.05
 REFUSED_TURNS_LIMIT = 3
 REFUSED_STUCK = "every line was refused"
 # Turns the client may refuse whole, because the screen changed around the
-# target while the model thought, without using up one of the task's turns:
-# nothing was posted, so the task is where it was. Real Drive runs that ended
-# out of turns had lost two to four of their ten to these. Past this many in a
-# run they count, so a place that never holds still ends the task; max_seconds
-# ends it anyway.
+# target while the model thought or no pictures came, without using up one of
+# the task's turns: nothing was posted, so the task is where it was. Real Drive
+# runs that ended out of turns had lost two to four of their ten to these. Past
+# this many in a run they count, so a place that never holds still ends the
+# task; max_seconds ends it anyway.
 REFUSED_TURNS_FREE = 5
 # Turns in a row after which the screen showed no change at all (no changed
 # frame from the turn's start to the end of its settle wait) before a run
@@ -4627,8 +4627,9 @@ class Brain:
         )
 
     def _refused_unrun(self) -> bool:
-        """Whether this turn's only outcome was the client's refusal of a line
-        whose place on screen had changed. Only a client refuses that way."""
+        """Whether this turn ended in the refusal of a line that was never
+        posted, with nothing before it reaching the screen or the keyboard.
+        Only a client refuses that way."""
         return False
 
     async def _run(self, task: str) -> RunResult:

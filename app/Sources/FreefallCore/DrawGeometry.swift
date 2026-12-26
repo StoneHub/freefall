@@ -597,6 +597,14 @@ public enum OwnWindowFilter: Equatable, Sendable {
         case .excludeWindows(let ids): return !ids.contains(id)
         }
     }
+
+    /// Whether every window this names is among `listed` (the windows the
+    /// system can put in a filter; a panel just made can be missing).
+    public func names(allIn listed: Set<UInt32>) -> Bool {
+        switch self {
+        case .excludeApp(let ids), .excludeWindows(let ids): return listed.isSuperset(of: ids)
+        }
+    }
 }
 
 // MARK: - The answer card's text

@@ -8,7 +8,11 @@ out of turns with the work half done.
 
 import asyncio
 
+import pytest
+
 from freefall.brain.loop import REFUSED_TURNS_FREE
+from freefall.commands import parse_line
+from freefall.server.dispatch import never_posted
 from test_server import client, until
 from test_window_out_of_sight import answer, picture, planner
 
@@ -57,13 +61,14 @@ def test_a_place_that_never_holds_still_still_ends_the_task():
     asyncio.run(run())
 
 
-def test_a_turn_that_did_something_before_the_refusal_counts():
+@pytest.mark.parametrize("before", ["press down", "move 40 40"])
+def test_a_turn_that_did_something_before_the_refusal_counts(before):
     async def run():
         async with client("background", target_app="FixtureApp") as (ws, s):
             asked = []
             b = planner(s, asked=asked)
             b.cfg.max_turns = 1
-            b.provider.scripts = ["press down\nclick 10 10\n"] * 3
+            b.provider.scripts = [before + "\nclick 10 10\n"] * 3
             work = asyncio.create_task(b.run("press the button"))
             await answer(ws, (await until(ws, "computer.commands"))["cmds"][0])
             await refuse(ws, 0)
@@ -71,3 +76,24 @@ def test_a_turn_that_did_something_before_the_refusal_counts():
             assert result.status == "max_turns" and len(asked) == 1
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "line, error, free",
+    [
+        ("click 10 10", "stale_target", True),
+        ("press return", "stale_target", True),
+        ("drag 10 10 40 40", "stale_target", True),
+        # It may have clicked the field, then found the focus elsewhere.
+        ('type #1 "test"', "stale_target", False),
+        ("press #1", "stale_target", False),
+        ('type "a long text"', "stale_target", False),
+        # The brain kept it back: the client sends no pictures.
+        ('type "test"', "held: the app is not sending the screen (away); wait until it does", True),
+        ("click 10 10", "off_target_window", False),
+        ("click 10 10", None, False),
+    ],
+)
+def test_only_a_line_that_was_surely_not_posted_is_free(line, error, free):
+    field = {1: {"role": "AXTextField", "title": "Name"}}
+    assert never_posted(error, parse_line(line, width=128, height=96, elements=field)) is free

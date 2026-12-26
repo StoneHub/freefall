@@ -380,6 +380,8 @@ import Testing
             #expect(f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of Freefall stays visible
             #expect(f.shows(41, isOurs: true) == drawVisible)
         }
+        let both = OwnWindowFilter.choose(includeOwn: true, drawVisible: true, drawWindows: draw, overlayWindows: [60, 61])
+        #expect(both.names(allIn: [60, 61, 7]) && !both.names(allIn: [60, 7]))  // a panel the system does not list yet
         let hidden = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw, overlayWindows: [60, 61])
         #expect(!hidden.shows(60, isOurs: true) && hidden.shows(41, isOurs: true))
     }
