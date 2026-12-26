@@ -82,17 +82,46 @@ def test_stopping_the_countdown_starts_nothing(monkeypatch):
         async with client("dry-run", target=None) as (ws, s):
             monkeypatch.setattr(s, "validate_mode", lambda mode: None)
             monkeypatch.setattr(s, "scripted_ok", lambda mode: True)
-            client_task = asyncio.create_task(answer(ws, []))
+            lines = []
+            client_task = asyncio.create_task(answer(ws, lines))
             work = asyncio.create_task(s.call("run_task", text="tidy up my notes", mode="drive"))
             await asyncio.sleep(0.5)
-            await send(ws, "computer.input.nack", reason="escape")
+            await send(ws, "computer.input.nack", scope="escape")
             with pytest.raises(ValueError, match="stopped during the countdown"):
                 await work
             client_task.cancel()
-            assert s.current is None
+            assert s.current is None and not s.counting_down
+            assert lines[-1] == "erase group=headsup"  # no number stays on screen
 
     asyncio.run(run())
     assert not planner.calls
+
+
+def test_moving_the_mouse_does_not_end_the_countdown(monkeypatch):
+    # The countdown is for a user who is busy on the Mac: their next mouse
+    # move used to end it before they could read it.
+    drive(monkeypatch)
+
+    async def run():
+        async with client("dry-run", target=None) as (ws, s):
+            labels, emit = [], s.emit
+
+            async def spy(kind, **data):
+                if kind == "computer.label.updated":
+                    labels.append(data["label"])
+                return await emit(kind, **data)
+
+            monkeypatch.setattr(s, "emit", spy)
+            client_task = asyncio.create_task(answer(ws, []))
+            work = asyncio.create_task(s.call("heads_up", text="tidy up my notes", seconds=2))
+            await asyncio.sleep(0.5)
+            await send(ws, "computer.input.nack", scope="user-input", cmd_ids=[], released=[])
+            assert await work == {"shown": True, "seconds": 2}
+            client_task.cancel()
+            assert "Working" not in labels and labels[-1] == "Listening"
+            assert labels.count("Waiting for you") == 2  # sent again, so the app draws again
+
+    asyncio.run(run())
 
 
 def test_a_countdown_nobody_could_see_starts_nothing(monkeypatch):

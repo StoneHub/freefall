@@ -291,6 +291,7 @@ class Session:
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
         self.tasks = TaskStore(next_id=task_ids)
+        self.counting_down = False  # the countdown before an outside agent's task is on screen
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -437,6 +438,8 @@ class Session:
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
     async def label(self, value):
+        if self.counting_down and value == "Working":
+            return  # drawing the countdown is not work the user can take over
         if value in ("Paused", "Listening"):
             self.held.clear()
         if value != self.status:
@@ -903,6 +906,13 @@ class Session:
                     self.resolve(cid, d["approved"] is True)
             case "computer.input.nack":
                 scope = d.get("scope")
+                if self.counting_down and scope == "user-input" and not d.get("cmd_ids"):
+                    # The countdown is for a user who is using the Mac: moving the
+                    # mouse does not end it, Esc twice does. The app drops commands
+                    # after a takeover until it sees a resting label.
+                    await self.emit("computer.label.updated", label="Listening")
+                    await self.emit("computer.label.updated", label=self.status)
+                    return
                 note = (
                     "Stopped: interrupted by user input"
                     if scope == "user-input"
@@ -1851,12 +1861,14 @@ class Session:
 
     async def count_down(self, what, seconds):
         """Draw the countdown (headsup.py), one number a second, then erase it.
-        Esc twice cancels it like any job; its drawings fade by themselves."""
+        Esc twice cancels it like any job. Moving the mouse does not."""
         async with self.wake_for_frame(restore=False):
             self.mark_stale_frame()
             if not await self.ring.wait_first():
                 raise ValueError("no screen frame")
             await self.fresh()
+        # Not Thinking or Working: those let the user's next mouse move end it.
+        await self.label("Waiting for you")
         f = self.ring.newest()
         start = self.clock.now()
         for i, n in enumerate(range(seconds, 0, -1)):
@@ -1951,15 +1963,24 @@ class Session:
                     raise ValueError(f"seconds must be 1 to {headsup.MAX_SECONDS}")
                 if not self.can_count_down():
                     raise ValueError("this app cannot draw on the screen")
+                self.counting_down = True
                 self.job = asyncio.create_task(self.count_down(args["text"], seconds))
                 try:
                     await self.job
                 except asyncio.CancelledError:
                     if asyncio.current_task().cancelling():
                         raise
+                    # A number left on screen would say something is still coming.
+                    with suppress(Exception):
+                        async with asyncio.timeout(2):
+                            await self.brain().raw(headsup.end_lines())
                     raise ValueError(
                         "stopped during the countdown: do not start it again unless the user asks"
                     ) from None
+                finally:
+                    self.counting_down = False
+                    if self.status == "Waiting for you":
+                        await self.label("Listening")
                 return dict(shown=True, seconds=seconds)
             case "act":
                 self.idle()

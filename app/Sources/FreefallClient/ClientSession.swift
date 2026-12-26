@@ -137,7 +137,7 @@ public final class ClientSession {
     public let connection: BrainConnection
     public let overlay: OverlayController?
     public private(set) var sessionID: String?
-    public private(set) var busy = false
+    public internal(set) var busy = false
     public private(set) var stopped = false
     /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
     /// too, it never clears.
@@ -146,7 +146,16 @@ public final class ClientSession {
     private var takeoverPending = false
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
-            (planning || busy || !executor.held.isEmpty)
+            (planning || (busy && !onlyDrawing) || !executor.held.isEmpty)
+    }
+    /// Everything sent and not yet done is a drawing: it uses neither the
+    /// mouse nor the keyboard, so the user's own input takes nothing over
+    /// (the countdown before a task is drawn while they are still working).
+    private var onlyDrawing: Bool {
+        let lines = [inFlight].compactMap { $0 } + inFlightBatch + queue
+        return !lines.isEmpty && lines.allSatisfy {
+            CommandParser.parse($0.line, width: latest?.shotW, height: latest?.shotH)?.command.map(Self.isBatchableDraw) ?? false
+        }
     }
     var capturer: ScreenCapturer?
     var idleCaptureTimer: Timer?

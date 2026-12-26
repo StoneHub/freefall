@@ -61,6 +61,19 @@ import Testing
         }
     }
 
+    @MainActor @Test func drawingAloneIsNothingToTakeOver() {
+        for (line, takesOver) in [("circle 40 40 12", false), ("wait 400", true)] {
+            var config = SessionConfig()
+            config.mode = .dryRun
+            let s = ClientSession(config: config)
+            s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Waiting for you"]))
+            s.queue = [WireCommand(cmdID: "a", line: line, mode: "dry-run"),
+                       WireCommand(cmdID: "b", line: "erase group=headsup", mode: "dry-run")]
+            s.busy = true
+            #expect(s.acceptsTakeover == takesOver, "\(line)")
+        }
+    }
+
     @Test func nackTriggerSummaryLogsEventKindAndOmitsKeyCode() {
         #expect(ClientSession.triggerSummary(nil) == "none")
         let key = ObservedInput(kind: .keyDown, keyCode: 12, userData: 0, time: 1)
