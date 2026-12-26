@@ -68,6 +68,12 @@ def mac_brain(monkeypatch):
     as_brain_host(monkeypatch, "macos")
 
 
+@pytest.fixture(autouse=True)
+def quiet_host(monkeypatch):
+    # The runner waits for idle CPU before a VM case: never for this machine's in a test.
+    monkeypatch.setattr(runner, "host_idle", lambda: 100)
+
+
 SEED = suite.load_seed()
 BY_ID = {c["id"]: c for c in CASES}
 TODAY = date(2027, 1, 4)
