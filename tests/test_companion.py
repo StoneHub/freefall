@@ -125,6 +125,7 @@ def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch):
         app=None,
         screen=(),
         blind="",
+        focus=(),
         request=None,
     ):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)

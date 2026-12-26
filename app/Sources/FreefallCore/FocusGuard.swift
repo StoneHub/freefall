@@ -35,11 +35,25 @@ public struct FocusGuard<Container: Equatable> {
         return reads[max(reads.startIndex, i - 1)...]
     }
 
+    /// The last read at or before `t` (a frame's time): where focus was, as
+    /// far as the client knew, on the screen a line was written on.
+    public func lastRead(atOrBefore t: Double) -> Read? {
+        reads.last(where: { $0.t <= t })
+    }
+
     /// Whether a key may go to `fresh`, the container focus sits in right
     /// now. No read yet: the gate had no focus to go on (Return asks), so
     /// nothing here to compare with.
-    public func allows(_ fresh: Container?, since: Double) -> Bool {
-        candidates(since: since).allSatisfy { $0.container == fresh }
+    ///
+    /// `opener`: when focus is now in the open menu of the app's focused
+    /// pop-up button, the button's own container (its window or sheet). A
+    /// read there was of the button before its menu opened: the keys go to
+    /// the menu the button opened, not to a new sheet or dialog, and Return
+    /// picks the highlighted item (real-119: click the Theme select, press
+    /// down, press return was refused while the gate had judged the menu's
+    /// "Dark" item).
+    public func allows(_ fresh: Container?, since: Double, opener: Container? = nil) -> Bool {
+        candidates(since: since).allSatisfy { $0.container == fresh || (opener != nil && $0.container == opener) }
     }
 
     /// Lines this check covers, as the gate's `presses_focus`: `press` of a

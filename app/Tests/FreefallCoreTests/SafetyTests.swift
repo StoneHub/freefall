@@ -249,6 +249,39 @@ import Testing
         #expect(!h.isStale(seq: nil, now: 9.0))
     }
 
+    @Test func changesAlignedWithTheTargetKeepTheBoundingBoxGuard() {
+        for rects in [
+            [[620, 0, 40, 40], [620, 760, 40, 40]],  // column
+            [[0, 352, 40, 40], [1240, 448, 40, 40]],  // row, including radius boundary
+            [[0, 0, 40, 40], [1240, 760, 40, 40], [950, 400, 40, 40]],
+            [[0, 0, 20, 20], [1200]],  // malformed detail
+            [],  // incomplete detail for a nonempty change
+        ] {
+            var h = FrameHistory()
+            h.record(seq: 1, ts: 0, changedRect: nil)
+            h.record(seq: 2, ts: 1, changedRect: [0, 0, 1280, 800], changedRects: rects)
+            #expect(h.isStale(seq: 1, now: 2, point: (640, 400)))
+        }
+    }
+
+    @Test func farApartChangesStillMakeTheSpaceBetweenThemStale() {
+        // The box around every change decides; separate areas never loosen it.
+        var h = FrameHistory(staleMs: 1500)
+        h.record(seq: 1, ts: 0.0, changedRect: nil)
+        h.record(seq: 2, ts: 1.0, changedRect: [0, 0, 1280, 800], changedRects: [[0, 0, 40, 40], [1240, 760, 40, 40]])
+        #expect(h.isStale(seq: 1, now: 2.0, point: (640, 400)))
+        #expect(h.isStale(seq: 1, now: 2.0, point: (60, 60)))
+        #expect(h.isStale(seq: 1, now: 2.0, point: (1220, 740)))
+        #expect(h.isStale(seq: 1, now: 2.0))
+    }
+
+    @Test func withoutSeparateRectsTheBoundingBoxStillDecides() {
+        var h = FrameHistory(staleMs: 1500)
+        h.record(seq: 1, ts: 0.0, changedRect: nil)
+        h.record(seq: 2, ts: 1.0, changedRect: [0, 0, 1280, 800])
+        #expect(h.isStale(seq: 1, now: 2.0, point: (640, 400)))
+    }
+
     @Test func heartbeatsNeverMakeACommandStale() {
         var h = FrameHistory(staleMs: 1500)
         h.record(seq: 1, ts: 0.0, changedRect: [0, 0, 872, 576])
@@ -257,41 +290,5 @@ import Testing
         #expect(!h.isStale(seq: 1, now: 3.0, point: (100, 100)))
         h.record(seq: 4, ts: 2.5, changedRect: nil)  // unknown region still counts
         #expect(h.isStale(seq: 1, now: 3.0, point: (100, 100)))
-    }
-
-    @Test func localizedChangeGridIgnoresUnrelatedOppositeCorners() {
-        var h = FrameHistory(staleMs: 1500)
-        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, 1280, 800])
-
-        // 64x40 grid over 1280x800 (20x20 px per cell):
-        // top-left cell (0, 0) and bottom-right cell (63, 39) changed,
-        // while changedRect spans the entire screen.
-        var rowMasks = [UInt64](repeating: 0, count: 40)
-        rowMasks[0] = UInt64(1) << 0
-        rowMasks[39] = UInt64(1) << 63
-        let grid = FrameChangeGrid(cols: 64, rows: 40, width: 1280, height: 800, rowMasks: rowMasks)
-        h.record(seq: 2, ts: 1.0, changedRect: [0, 0, 1280, 800], changedCells: grid)
-
-        // Static center is fresh even well past staleMs (1500 ms).
-        #expect(!h.isStale(seq: 1, now: 3.0, point: (640, 400), radius: 48))
-        // Clicks within radius of either changed corner are still stale.
-        #expect(h.isStale(seq: 1, now: 3.0, point: (25, 25), radius: 48))
-        #expect(h.isStale(seq: 1, now: 3.0, point: (1250, 770), radius: 48))
-        // Without a point, any changed frame past staleMs is still stale.
-        #expect(h.isStale(seq: 1, now: 3.0))
-    }
-
-    @Test func changeGridFailClosedWhenInvalidOrBothMissing() {
-        var h = FrameHistory(staleMs: 1500)
-        h.record(seq: 1, ts: 0.0, changedRect: [0, 0, 1280, 800])
-
-        let badGrid = FrameChangeGrid(cols: 64, rows: 40, width: 1280, height: 800, rowMasks: [0])
-        h.record(seq: 2, ts: 1.0, changedRect: [0, 0, 10, 10], changedCells: badGrid)
-        #expect(h.isStale(seq: 1, now: 3.0, point: (640, 400), radius: 48))
-
-        var h2 = FrameHistory(staleMs: 1500)
-        h2.record(seq: 1, ts: 0.0, changedRect: [0, 0, 1280, 800])
-        h2.record(seq: 2, ts: 1.0, changedRect: nil, changedCells: nil)
-        #expect(h2.isStale(seq: 1, now: 3.0, point: (640, 400), radius: 48))
     }
 }

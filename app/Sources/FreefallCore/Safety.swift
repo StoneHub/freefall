@@ -234,69 +234,6 @@ public enum PointerTolerance: String, CaseIterable, Codable, Sendable {
     }
 }
 
-/// Compact bitset of changed coarse cells over a frame (`cols` x `rows`, up to
-/// 64 columns). Used by `FrameHistory` to test whether a frame change actually
-/// overlapped a click target instead of merging unrelated corner changes into
-/// one screen-wide bounding box.
-public struct FrameChangeGrid: Equatable, Sendable {
-    public let cols: Int
-    public let rows: Int
-    public let width: Int
-    public let height: Int
-    /// One bitmask per row (bit `c` is set when cell `(c, r)` changed).
-    public private(set) var rowMasks: [UInt64]
-
-    public init(cols: Int, rows: Int, width: Int, height: Int, rowMasks: [UInt64]) {
-        self.cols = cols
-        self.rows = rows
-        self.width = width
-        self.height = height
-        self.rowMasks = rowMasks
-    }
-
-    public static func full(cols: Int, rows: Int, width: Int, height: Int) -> FrameChangeGrid {
-        let mask: UInt64 = cols >= 64 ? .max : (cols > 0 ? (UInt64(1) << cols) - 1 : 0)
-        return FrameChangeGrid(cols: cols, rows: rows, width: width, height: height,
-                               rowMasks: [UInt64](repeating: mask, count: max(0, rows)))
-    }
-
-    public var isValid: Bool {
-        cols > 0 && cols <= 64 && rows > 0 && width > 0 && height > 0 && rowMasks.count == rows
-    }
-
-    public var isEmpty: Bool {
-        rowMasks.allSatisfy { $0 == 0 }
-    }
-
-    /// True when any changed cell overlaps `[point.x - radius, point.x + radius] x [point.y - radius, point.y + radius]`
-    /// in frame pixels. Fails closed (`true`) when the grid dimensions are invalid.
-    public func overlaps(point: (x: Int, y: Int), radius: Int) -> Bool {
-        guard isValid else { return true }
-        let r = max(0, radius)
-        let bx0 = point.x - r, bx1 = point.x + r
-        let by0 = point.y - r, by1 = point.y + r
-        let cw = Double(width) / Double(cols)
-        let rh = Double(height) / Double(rows)
-        var colMask: UInt64 = 0
-        for c in 0..<cols {
-            let x0 = Int(Double(c) * cw)
-            let x1 = Int(Double(c + 1) * cw)
-            if bx1 >= x0 && bx0 <= x1 {
-                colMask |= UInt64(1) << c
-            }
-        }
-        guard colMask != 0 else { return false }
-        for row in 0..<rows {
-            let y0 = Int(Double(row) * rh)
-            let y1 = Int(Double(row + 1) * rh)
-            if by1 >= y0 && by0 <= y1 && (rowMasks[row] & colMask) != 0 {
-                return true
-            }
-        }
-        return false
-    }
-}
-
 /// Stale-target check (PROTOCOL.md "Ordering and freshness"): drop a command
 /// whose frame is older than `staleMs` when the screen changed since.
 public struct FrameHistory: Sendable {
@@ -304,14 +241,9 @@ public struct FrameHistory: Sendable {
         public var seq: UInt32
         public var ts: Double
         public var changedRect: [Int]?
-        public var changedCells: FrameChangeGrid?
-
-        public init(seq: UInt32, ts: Double, changedRect: [Int]?, changedCells: FrameChangeGrid? = nil) {
-            self.seq = seq
-            self.ts = ts
-            self.changedRect = changedRect
-            self.changedCells = changedCells
-        }
+        /// The separate areas that changed, when the capturer knows them.
+        /// `changedRect` is the box around them, and `isStale` uses only that box.
+        public var changedRects: [[Int]]?
     }
 
     public var staleMs: Double
@@ -323,8 +255,8 @@ public struct FrameHistory: Sendable {
         self.capacity = capacity
     }
 
-    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, changedCells: FrameChangeGrid? = nil) {
-        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, changedCells: changedCells))
+    public mutating func record(seq: UInt32, ts: Double, changedRect: [Int]?, changedRects: [[Int]]? = nil) {
+        entries.append(Entry(seq: seq, ts: ts, changedRect: changedRect, changedRects: changedRects))
         if entries.count > capacity { entries.removeFirst(entries.count - capacity) }
     }
 
@@ -340,13 +272,11 @@ public struct FrameHistory: Sendable {
         guard !later.isEmpty else { return false }
         guard let p = point else { return true }
         for e in later {
-            if let grid = e.changedCells {
-                if grid.overlaps(point: p, radius: radius) { return true }
-                continue
-            }
             guard let r = e.changedRect else { return true }  // unknown region: assume it changed
             if r.isEmpty { continue }  // heartbeat: nothing changed since the previous frame
             guard r.count == 4 else { return true }
+            // The box around everything that changed decides, even when the
+            // separate areas inside it are far from the target.
             let hit = p.x + radius >= r[0] && p.x - radius <= r[0] + r[2] && p.y + radius >= r[1] && p.y - radius <= r[1] + r[3]
             if hit { return true }
         }

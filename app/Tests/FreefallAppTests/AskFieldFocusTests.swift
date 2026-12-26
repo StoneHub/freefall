@@ -226,6 +226,30 @@ extension AskFieldFocusTests {
             #expect(missed == (keyed ? 0 : 1), "keyed \(keyed)")
         }
     }
+
+    /// A Drive run clicked the box twice and switched to Dry-run: input
+    /// Freefall posted never reaches the box; a user's does.
+    @Test func theBoxDropsInputFreefallPosted() throws {
+        let key = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true))
+        let click = try #require(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                         mouseCursorPosition: CGPoint(x: 10, y: 10), mouseButton: .left))
+        for e in [key, click] {
+            let user = try #require(NSEvent(cgEvent: e))
+            #expect(!CommandBoxPanel.drops(user))
+            e.setIntegerValueField(.eventSourceUserData, value: Freefall.eventTag)
+            let ours = try #require(NSEvent(cgEvent: e))
+            #expect(CommandBoxPanel.drops(ours))
+        }
+    }
+
+    /// The floating box's window: made non-activating at creation, and able to become key.
+    @Test func theFloatingBoxIsANonActivatingPanel() {
+        _ = NSApplication.shared
+        let p = CommandBoxPanel.make(size: CGSize(width: 300, height: 120))
+        defer { p.orderOut(nil) }
+        #expect(p.styleMask.contains(.nonactivatingPanel))
+        #expect(p.canBecomeKey && !p.becomesKeyOnlyIfNeeded)
+    }
 }
 
 /// A window that reports itself visible without being ordered front, so no

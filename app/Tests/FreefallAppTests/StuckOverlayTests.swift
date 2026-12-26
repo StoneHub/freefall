@@ -28,10 +28,8 @@ private func makeAppState(connected: Bool = true) -> AppState {
     s.startAudioWatch = { _ in {} }
     s.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
     s.recordReadiness = { _ in }
-    s.saveHistory = { _, _ in }
     s.ensureBrain = { _, _ in }
-    s.deactivateApp = {}
-    s.hideCommandBox = {}
+    s.frontmostPID = { nil }
     s.revealCommandBox = {}
     s.tasks = []
     if connected {

@@ -138,6 +138,19 @@ class Found:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
 
 
+@dataclass(frozen=True)
+class Ambiguous:
+    """Several controls fit the words equally well: the user has to say which."""
+
+    target: str
+    labels: tuple[str, ...] = ()
+
+    @property
+    def message(self) -> str:
+        which = f": {', '.join(self.labels)}" if self.labels else ""
+        return f"more than one control fits {self.target!r}{which}. Ask the user which one, never guess"
+
+
 def candidate_name_text(c: dict) -> str:
     return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id"))
 
@@ -216,6 +229,13 @@ def _name_phrase(toks: list[str], c: dict) -> bool:
     return False
 
 
+def _said_position(hints: set[str], c: dict) -> tuple[float | None, float | None]:
+    """The parts of the control's position the target names, else None."""
+    across = hints & {"left", "right", "sidebar"}
+    down = hints & {"top", "upper", "header", "toolbar", "bottom", "lower", "footer"}
+    return (float(c.get("x", 0)) if across else None, float(c.get("y", 0)) if down else None)
+
+
 def _spatial_rank(hints: set[str], c: dict) -> tuple[float, float]:
     """Higher tuple wins when scores tie. Defaults to higher on screen (-y)."""
     x = float(c.get("x", 0))
@@ -232,8 +252,44 @@ def _spatial_rank(hints: set[str], c: dict) -> tuple[float, float]:
     return (primary, secondary)
 
 
-def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
-    """Best AX candidate for a description, with ordinals ("second result")."""
+def _usable(c: dict) -> bool:
+    """A row the matcher can place: a role, and a box in whole or part pixels."""
+    return isinstance(c.get("role"), str) and all(type(c.get(k)) in (int, float) for k in ("x", "y", "w", "h"))
+
+
+def _same_place(a: dict, b: dict) -> bool:
+    """One control listed twice (a button and the text inside it)."""
+
+    def holds(o: dict, i: dict) -> bool:
+        x, y = i["x"] + i["w"] / 2, i["y"] + i["h"] / 2
+        return o["x"] <= x <= o["x"] + o["w"] and o["y"] <= y <= o["y"] + o["h"]
+
+    return holds(a, b) and holds(b, a)
+
+
+def match_or_ask(target: str, candidates: list[dict]) -> tuple[dict, float] | Ambiguous | None:
+    """`match_ax`, but Ambiguous where it could only guess: controls that tie
+    on everything the user said, or a position counted past a row whose place
+    is unknown."""
+    usable = [c for c in candidates if _usable(c)]
+    if len(usable) < len(candidates) and any(t in ORDINALS for t in words(target)):
+        return Ambiguous(target)
+    ties: list[dict] = []
+    m = match_ax(target, usable, ties=ties)
+    if m is None:
+        return None
+    others = [c for c in ties if c is not m[0] and not _same_place(c, m[0])]
+    if not others:
+        return m
+    shown = sorted([m[0], *others], key=lambda c: (c["y"], c["x"]))[:5]
+    return Ambiguous(target, tuple(f"{describe(c)} at {int(c['x'])},{int(c['y'])}" for c in shown))
+
+
+def match_ax(
+    target: str, candidates: list[dict], threshold: float = 0.5, *, ties: list[dict] | None = None
+) -> tuple[dict, float] | None:
+    """Best AX candidate for a description, with ordinals ("second result").
+    `ties` collects every candidate the target's words cannot tell from it."""
     toks = words(target)
     ordinal = next((ORDINALS[t] for t in toks if t in ORDINALS), None)
     roles: set[str] | None = None
@@ -283,11 +339,20 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
             )
 
         s, c = max(scored, key=rank)
+        if ties is not None:
+            said = _said_position(hints, c)
+            ties += [
+                o for t, o in scored if rank((t, o))[:-1] == rank((s, c))[:-1] and _said_position(hints, o) == said
+            ]
         return c, s
     # Ordinals: among good matches, keep the most common role (rows of
     # results rather than the heading that also says "results"), then count
     # in reading order.
     group = [(s, c) for s, c in scored if s >= best - 0.15]
+    # "second Save" counts the buttons named Save, not "Save As" between them.
+    exact = [(s, c) for s, c in group if any(words(str(c.get(k) or "")) == content for k in ("title", "label"))]
+    if len(exact) > 1:
+        group = exact
     if any(_named_hints(hints, c) and _name_phrase(toks, c) for _, c in group):
         group = [(s, c) for s, c in group if _name_phrase(toks, c)]  # "second Move Right" skips "Move Left"
     counts: dict[str, int] = {}
@@ -385,7 +450,7 @@ class Resolver:
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
         self.max_choices = max_choices
-        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0}
+        self.stats = {"ax": 0, "ax_choice": 0, "grounder": 0, "miss": 0, "ambiguous": 0}
 
     def _found(self, c: dict, via: str, t0: float, score: float) -> Found:
         return Found(
@@ -401,7 +466,7 @@ class Resolver:
     async def _choose(self, target: str, cands: list[dict]) -> dict | None:
         from ..decide.base import Question
 
-        usable = [c for c in cands if c.get("w", 0) > 0 and c.get("h", 0) > 0][: self.max_choices]
+        usable = [c for c in cands if _usable(c) and c["w"] > 0 and c["h"] > 0][: self.max_choices]
         if not usable:
             return None
         # Reading order, numbered, so "second" and "below X" are answerable.
@@ -458,9 +523,9 @@ class Resolver:
                 t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
+    async def find(self, target: str, *, wait_s: float = 1.5) -> Found | Ambiguous | None:
         """AX first (retrying briefly: the element may be about to appear),
-        then the grounder."""
+        then the grounder. Ambiguous when only the user can say which."""
         t0 = time.perf_counter()
         deadline = t0 + wait_s
         cands: list[dict] | None = None
@@ -471,7 +536,10 @@ class Resolver:
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
-            m = match_ax(target, cands)
+            m = match_or_ask(target, cands)
+            if isinstance(m, Ambiguous):
+                self.stats["ambiguous"] += 1
+                return m
             if m:
                 c, s = m
                 self.stats["ax"] += 1

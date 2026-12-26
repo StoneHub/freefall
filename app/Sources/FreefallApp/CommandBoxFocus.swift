@@ -62,7 +62,8 @@ enum CommandBoxFocus {
     /// active at first: VS Code took the front back 0.02 to 0.39 s after
     /// Freefall became active, and no note came.
     ///
-    /// `activates` false: the window is a non-activating panel, key without Freefall becoming active, so
+    /// `activates` false: the window is a non-activating panel
+    /// (`CommandBoxPanel`), key without Freefall becoming active, so
     /// activation is never asked; the focus is set again after `retryAfter`
     /// if the box lost the keyboard, and the miss is the box without it.
     /// `isActive`, `activate`, `hasKeyboard`, `after` and `center` are seams

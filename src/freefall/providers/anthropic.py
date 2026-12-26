@@ -9,10 +9,6 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
-# Thinking tokens count against max_tokens: without extra room a 600-token
-# planner turn can spend everything thinking and return no command. Unused
-# room costs nothing (matches gemini.py / openrouter.py).
-THINKING_HEADROOM = 2048
 # Low-effort adaptive thinking keeps click accuracy and recovery while cutting
 # turn latency; models that do not think by default are omitted.
 LOW_EFFORT_MODELS = frozenset(
@@ -25,6 +21,30 @@ LOW_EFFORT_MODELS = frozenset(
         "claude-opus-5",
     }
 )
+
+# Claude counts thinking against max_tokens, and Claude 5 models think unless
+# told not to (some of them cannot turn it off at all). At the planner's 600
+# tokens a turn that thinks longer ends with no command (public #2971). The
+# same room thinking Gemini and reasoning OpenRouter turns get, on top of the
+# caller's own max_tokens; room a reply does not use costs nothing. Never above
+# the Claude 5 output cap, which the server would refuse.
+THINKING_HEADROOM = 2048
+MAX_OUTPUT_CAP = 128000
+CLAUDE_GENERATION = re.compile(r"claude-(?:[a-z]+-)?(\d+)")  # claude-haiku-5-5, claude-3-5-haiku-20241022
+
+
+def output_budget(model: str, max_tokens: int) -> int:
+    """max_tokens for a reply of `max_tokens` visible tokens. Claude 4 and
+    older think only when asked, which Freefall never does, and a model that
+    is not Claude (behind a compatible server) may have a lower output cap:
+    both get what the caller asked for. A Claude name we cannot read gets the
+    room."""
+    if "claude" not in model:
+        return max_tokens
+    m = CLAUDE_GENERATION.search(model)
+    if m and int(m.group(1)) < 5:
+        return max_tokens
+    return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
 
 
 def build_payload(
@@ -45,8 +65,7 @@ def build_payload(
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
     base_model = re.sub(r"-\d{8}$", "", model)  # with or without a date
-    effective_max = max_tokens + THINKING_HEADROOM if base_model in LOW_EFFORT_MODELS else max_tokens
-    payload = {"model": model, "max_tokens": effective_max, "messages": convo, "stream": True}
+    payload = {"model": model, "max_tokens": output_budget(model, max_tokens), "messages": convo, "stream": True}
     if system:
         payload["system"] = system
     if base_model in LOW_EFFORT_MODELS and least_thinking:
@@ -88,6 +107,7 @@ class AnthropicProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            last=lambda ev: ev.get("type") == "message_stop",
         ):
             kind = ev.get("type")
             if kind == "content_block_delta":

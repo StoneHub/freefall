@@ -603,7 +603,7 @@ def test_the_planner_is_told_why_and_nothing_is_posted():
     brain.cfg.dry_run = False
     asyncio.run(brain.run("open Safari"))
     assert backend.posted == []
-    told = "\n".join(brain.confirmed)
+    told = "\n".join(brain._planner_history())
     assert "refused: cmd+control+q locks the screen, and the user's request does not ask for that" in told, told
 
 

@@ -33,6 +33,19 @@ import Testing
         #expect(g.allows(nil, since: 10))
     }
 
+    /// Focus moved from the window (2) into the menu (5) that the window's
+    /// focused pop-up opened: allowed only with that opener named.
+    @Test func thePopUpsOwnMenuIsAllowedWithItsOpener() {
+        var g = FocusGuard<Int>()
+        g.record(2, at: 9)
+        g.record(5, at: 11)
+        #expect(!g.allows(5, since: 10))
+        #expect(g.allows(5, since: 10, opener: 2))
+        #expect(!g.allows(5, since: 10, opener: 3), "a pop-up in another container")
+        g.record(7, at: 12)
+        #expect(!g.allows(5, since: 10, opener: 2), "a third container since: refused")
+    }
+
     @Test func sameContainerSinceThePlannedFrameIsAllowed() {
         var g = FocusGuard<Int>()
         g.record(1, at: 9)

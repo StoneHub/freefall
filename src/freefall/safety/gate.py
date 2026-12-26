@@ -6,7 +6,9 @@ Order of checks:
    that starts an agent asks.
 2. Always-confirm rules (key combos that delete files, quit an app or close
    a window or tab, send shortcuts, typed text with a line break: it presses Return mid-text, which can send
-   a message).
+   a message). One exception: cmd+w alone in a known browser, when the task
+   asks to close a tab or window and nothing was typed during the task
+   (CLOSE_TAB_BROWSERS, SafetyGate._closes_asked_tab).
    System items (system_check, system_items.py): a line that locks the
    screen, sleeps, logs out, restarts, shuts down or force quits is refused
    unless the user's own request names the action, and then always asks,
@@ -26,7 +28,9 @@ Order of checks:
    pixel click, a drop or the pointer for hold/release mouse, and the
    focused element for Space and Return. A button in a dialog whose text is
    risky asks too, unless it backs out (Cancel). Without a table only the
-   score and the client-reported focus apply.
+   score and the client-reported focus apply, except that a direct command
+   (`untasked`: MCP act, Live act) at a point no element names asks when the
+   offline check scored it, since it has no task text to score.
 A low risk score never overrides rules 1-2 or the floor.
 
 Fast path (`fast_path=True`, the default): a first tier that answers in
@@ -86,7 +90,19 @@ from ..commands import (
 )
 from ..decide import base as q
 from ..decide.base import Answer, Decider, MalformedDecision
-from ..decide.local import BACKS_OUT, SORTED_ORDER, LocalDecider, normalize, readings, risky, strip_marks
+from ..decide.local import (
+    BACKS_OUT,
+    SORTED_ORDER,
+    LocalDecider,
+    empties_bin,
+    empty_label,
+    names_bin,
+    normalize,
+    readings,
+    risky,
+    strip_marks,
+)
+from ..elements import TEXT_KEYS
 from ..platforms import resolve_platform
 from ..types import Frame
 from . import permission_prompts as perm
@@ -212,9 +228,19 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
+# rm as a command (also /bin/rm, after ; & | ( or a backtick), after options
+# without r (`rm -f -r`, `rm -v --recursive`), deleting recursively or every
+# file of a folder (`rm *`, `rm ./*`, `rm ~/*`). On a Windows brain
+# windows_deny denied these for every client; a Mac client now gets the Mac
+# rules there, and on any brain they deny like rm -rf (#719). Not `git rm`
+# (git rm -r --cached x, git rm -r dir): git keeps what it removes. Only a
+# space or tab: after a line break (`git` Return `rm -r x`) rm is its own
+# command.
+_RM_AT = r"(?:^|[;&|(`\s/])(?<!\bgit[ \t])(?<!\bgit[ \t]{2})rm\s++(?:-[a-qs-z]*+\s++|--(?!recursive\b)[a-z-]*+\s++)*+"
+_RM_RECURSIVE_OR_ALL = rf"{_RM_AT}(?:-[a-z]*r[a-z]*\b|--recursive\b|(?:[^\s;&|'\"`/]*+/)*+\*(?=[\s;&|)`]|$))"
 DENY_TEXT = re.compile(
     r"(rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bsudo\b|\bmkfs\b|\bdd\s+if=|:\(\)\s*\{|"
-    rf"{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
+    rf"{_RM_RECURSIVE_OR_ALL}|{_REMOTE_SCRIPT}|\bdiskutil\s+erase|csrutil\s+disable)",
     re.I | re.M,
 )
 # Match command positions (including shell wrappers and pipelines) instead
@@ -851,6 +877,45 @@ SYSTEM_REASON = "opens Run or locks the PC"
 # switch is not meant to allow losing unsaved work). A chord that contains
 # one asks too (cmd+shift+q logs out, cmd+option+w closes every window).
 CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
+# The one exception to this rule (SafetyGate._closes_asked_tab): cmd+w alone,
+# no other key down, in one of these browsers (macOS bundle ids, lowercase),
+# when the task's own words ask to close a tab or window and nothing was typed
+# during the task. A browser warns by itself before it closes a page with an
+# unsaved form. cmd+q, every chord (cmd+shift+w, cmd+option+w), every other
+# app, and Windows and Linux keep the ask.
+CLOSE_TAB_BROWSERS = frozenset(
+    {
+        "com.apple.safari",
+        "com.google.chrome",
+        "com.microsoft.edgemac",
+        "org.mozilla.firefox",
+        "company.thebrowser.browser",
+        "com.brave.browser",
+    }
+)
+# The whole task is a request to close a tab or a window, and nothing else:
+# "close this tab", "close the YouTube tab", "close the window", "ferme
+# l'onglet", "schließe den aktuellen Tab", "cierra la pestaña", "chiudi la
+# scheda", "fecha a aba", with "please" or "in Safari" at most. It starts with
+# the verb, so "don't close this tab" or "find places close to me in a new tab"
+# never match; a name before the noun only for a tab, so "close the cookie
+# popup window" (a page's own pop-up, which cmd+w does not close) asks.
+_CLOSE_VERB = r"(?:close|ferme[rz]?|schlie(?:ß|ss)e?n?|cierra|chiudi|fecha)"
+_CLOSE_PLEASE = r"(?:please|bitte|por\s+favor|per\s+favore|s'il\s+(?:te|vous)\s+pla[iî]t)"
+_CLOSE_DET = (
+    r"(?:this|that|the|my|these|those|cet|cette|ce|les|le|la|l'|den|das|die|diesen|dieses|diese|"
+    r"esta|este|esa|ese|estas|estos|questa|questo|quella|quello|queste|essa|esse|as|os|a|o)"
+)
+_CLOSE_ADJ = (
+    r"(?:current|active|open|actuel(?:le)?|aktuelle[nrs]?|offene[nrs]?|actual|abierta|corrente|aperta|atual|aberta)"
+)
+_CLOSE_TAB = r"(?:tabs?|onglets?|pesta[nñ]as?|sched[ae]|abas?)"
+_CLOSE_WINDOW = r"(?:windows?|fen[eê]tres?|fenster|ventanas?|finestr[ae]|janelas?)"
+CLOSE_TAB_TASK = re.compile(
+    rf"(?i)\s*(?:{_CLOSE_PLEASE}[,\s]+)?{_CLOSE_VERB}\s+(?:{_CLOSE_DET}\s*)?"
+    rf"(?:(?:{_CLOSE_ADJ}\s+)?(?:[\w.'’-]+\s+){{0,3}}{_CLOSE_TAB}|(?:{_CLOSE_ADJ}\s+)?{_CLOSE_WINDOW})"
+    rf"(?:\s+{_CLOSE_ADJ})?(?:\s+(?:in|en|im|dans|nel|na|no)\s+[\w.]+)?(?:[,\s]+{_CLOSE_PLEASE})?\s*[.!]?\s*"
+)
 # Windows and Linux: Alt+F4 closes the window or app, Ctrl+F4 and Ctrl+W close
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
 WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
@@ -1415,20 +1480,24 @@ def normalize_for_deny(text: str) -> str:
     # reading it another way can only add a deny.
     # main's reading before #340 (ansi_c_strings_v1) comes first and as it
     # was, so this is never laxer than main.
-    readings = dict.fromkeys(
-        [ansi_c_strings_v1(out)]
-        + [
-            ansi_c_strings(out, q, c, legacy)
-            for q, c, legacy in (
-                (True, True, False),
-                (True, False, False),
-                (True, True, True),
-                (True, False, True),
-                (False, True, False),
-                (False, False, False),
-            )
-        ]
-    )
+    # All seven readings are identical without dollar-quoted strings. Avoid
+    # parsing the same text repeatedly, but still undo plain quotes and escapes.
+    readings: Iterable[str] = (out,)
+    if "$'" in out or '$"' in out:
+        readings = dict.fromkeys(
+            [ansi_c_strings_v1(out)]
+            + [
+                ansi_c_strings(out, q, c, legacy)
+                for q, c, legacy in (
+                    (True, True, False),
+                    (True, False, False),
+                    (True, True, True),
+                    (True, False, True),
+                    (False, True, False),
+                    (False, False, False),
+                )
+            ]
+        )
     done = []
     for r in readings:
         r = re.sub(r"""(['"])([\w./-]*)\1""", r"\2", r)
@@ -1464,6 +1533,13 @@ WINDOWS_SEND_COMBOS = [{"control", "return"}, {"option", "s"}]
 # client's `ax_focus` report).
 FOCUS_KEYS = {"return", "space"}
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
+# Delete (Backspace) and Forward Delete erase text in a text input, and delete
+# what is selected everywhere else: a mail in Mail, an event in Calendar, a
+# note in the Notes list. Only the score guarded them, and a decider scored
+# `press delete` on a selected mail 0.1. Outside a text input, or when the
+# focused element is unknown, they ask whatever the score (deletes_selection).
+DELETE_KEYS = frozenset({"delete", "forwarddelete"})
+DELETE_REASON = "where Delete may delete what is selected"
 
 
 # Text inputs as the clients report them (macOS AX roles; "field", "combobox"
@@ -1480,6 +1556,39 @@ SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "com
 # and Firefox's placeholder. Compared lowercase.
 ADDRESS_BAR_IDS = frozenset({"web_browser_address_and_search_field", "urlbar-input"})
 ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address"})
+# Safari's name for its address bar, as the Mac client's focus report gives it
+# (the report has the name, not the identifier). Only typed one-line text and
+# its own Return (submits_one_line) read it as an address bar: a separate
+# Return there still asks, since the text already in the bar is unknown.
+SAFARI_BAR_NAME = "smart search field"
+
+
+# Typed into an address bar, these run code or read local files instead of
+# loading a page: one line ending in Return there still asks.
+_SCRIPT_SCHEME = re.compile(r"(?i)^\s*(?:javascript|data|file|vbscript)\s*:")
+
+
+def _safari_bar(el: dict) -> bool:
+    """Safari's address bar by the name its focus report gives (SAFARI_BAR_NAME)."""
+    return str(el.get("role") or "") in SINGLE_LINE_ROLES and any(
+        n.lower() == SAFARI_BAR_NAME for n in element_names(el)
+    )
+
+
+def submits_one_line(text: str) -> bool:
+    """One plain line and then a single Return ("example.com\\n"): what a
+    search or an address bar takes. Not two lines, not a Tab or another
+    control or format character, and not a javascript:, data: or file:
+    address (read with format characters removed: "java\\u200bscript:")."""
+    for end in ("\r\n", "\n", "\r"):
+        if text.endswith(end):
+            body = text[: -len(end)]
+            break
+    else:
+        return False
+    if not body.strip() or not plain_line(body):
+        return False
+    return not _SCRIPT_SCHEME.match("".join(ch for ch in body if unicodedata.category(ch) != "Cf"))
 
 
 def presses_return(cmd: Command) -> bool:
@@ -1554,6 +1663,7 @@ CODE_EDITOR_APPS = frozenset(
 )
 EDITOR_APPS = DOCUMENT_APPS | CODE_EDITOR_APPS
 MULTILINE_ROLES = {"AXTextArea", "document"}
+MULTILINE_REASON = "multiline text presses Return"
 # How a code editor's own text area names itself: Xcode's "Source Editor",
 # VS Code's and Cursor's "Editor content; ...", JetBrains' "Editor for
 # <file>". At the start of its name; anything else is unsure, and asks.
@@ -1618,6 +1728,15 @@ CHORD_MODIFIERS = {"cmd", "control", "option"}
 
 def has_line_break(text: str) -> bool:
     return any(ch in LINE_BREAKS for ch in text)
+
+
+def fires_at_point(cmd: Command) -> bool:
+    """A pixel click or double click, a drag (it lands on the drop), or a
+    mouse release (a button fires where it is let go): the line acts on
+    whatever is at a point."""
+    if cmd.verb in ("click", "double"):
+        return "x" in cmd.args
+    return cmd.verb == "drag" or (cmd.verb == "release" and cmd.args.get("key") == "mouse")
 
 
 def pastes(keys: set[str]) -> bool:
@@ -2210,7 +2329,9 @@ def _named(el: dict, kind: str) -> tuple[list[str], tuple[re.Pattern, ...]]:
 
 
 def _strong_categories(screen: Sequence[dict]) -> set[str]:
-    """The categories elements on the screen name without a weak name."""
+    """The categories elements on the screen name without a weak name, also
+    those scrolled out of view (`offscreen`): "Card number" up the page still
+    makes "Expiry date" ask."""
     out: set[str] = set()
     for e in screen:
         if not isinstance(e, dict):
@@ -2228,7 +2349,9 @@ def _says(text: str, category: str) -> bool:
 
 
 def _container(el: dict, screen: Sequence[dict]) -> dict | None:
-    """The smallest button-like element on the screen around `el`'s centre."""
+    """The smallest button-like element on the screen around `el`'s centre,
+    also one out of view (`offscreen`): those are the rows main listed, so
+    text inside a hidden "Pay now" button asks as it did there."""
     try:
         cx, cy = el["x"] + el["w"] / 2, el["y"] + el["h"] / 2
     except (KeyError, TypeError):
@@ -2271,6 +2394,59 @@ TEXT_FIELD_ROLES = {
 def text_field(el: object) -> bool:
     """A field that takes typed text (a password field included)."""
     return isinstance(el, dict) and (el.get("role") in TEXT_FIELD_ROLES or secure_field(el))
+
+
+def deletes_selection(keys: set[str], focus: Sequence[dict]) -> str:
+    """Why a line that puts down Delete or Forward Delete (`keys`, with any
+    held keys) asks whatever the score, or "": "" when it puts neither down,
+    or when every element with keyboard focus (`focus`: the brain's planned
+    focus and the client's report) is a text input, where it erases text.
+    Worded so the confirmation names the element (dispatch.ask)."""
+    if not keys & DELETE_KEYS:
+        return ""
+    if not focus:
+        return f"the focused element is unknown, {DELETE_REASON}"
+    for el in focus:
+        if not text_input(el):
+            what = element_describe(el) if isinstance(el, dict) else "unknown"
+            return f"the focused element is {what}, {DELETE_REASON}"
+    return ""
+
+
+# Elements that never take keyboard focus away from a field: labels and headings.
+_LABEL_ROLES = {"statictext", "text", "heading"}
+
+
+def fields_only(screen: Sequence[dict]) -> list[dict]:
+    """The screen's text inputs when nothing else on it could have focus
+    (only fields, labels and headings: Backspace in the Subject field of a
+    message whose focus nobody reported), else []. A row, cell, button or
+    anything else on the screen, or no screen at all, keeps focus unknown."""
+    els = [e for e in screen if isinstance(e, dict)]
+    fields = [e for e in els if text_input(e)]
+    if fields and all(text_input(e) or element_role(e) in _LABEL_ROLES for e in els):
+        return fields
+    return []
+
+
+def text_input(el: object) -> bool:
+    """A text input on any client, a password field included."""
+    return text_field(el) or (isinstance(el, dict) and el.get("role") in TEXT_INPUT_ROLES)
+
+
+# Keys that edit in place in a text input and leave the caret there: Delete,
+# Forward Delete, Left, Right, Home and End with any modifiers, and select
+# all. Up, Down and the page keys are left out: in a combo box they can move
+# focus to its list.
+EDIT_KEYS = frozenset({"delete", "forwarddelete", "left", "right", "home", "end"})
+
+
+def edits_in_place(keys: set[str]) -> bool:
+    """A key line (`keys`, unsided, held keys included) that keeps the caret
+    in the text input it was in: the Delete floor still knows the field for
+    the next Backspace (the brain's `_edit_focus`)."""
+    plain = keys - MODIFIER_KEYS
+    return plain <= EDIT_KEYS or (plain == {"a"} and bool(keys & {"cmd", "control"}))
 
 
 def _quoted_name(described: str) -> str:
@@ -2336,6 +2512,40 @@ def _described(under: str) -> dict | None:
     """`button "Pay now"` (element_describe) as an element: role and title."""
     m = re.fullmatch(r'(\S+) "(.*)"', under.strip())
     return {"role": m.group(1), "title": m.group(2)} if m else None
+
+
+def empties_bin_target(
+    els: Sequence[dict], under: str = "", screen: Sequence[dict] = (), app: str | None = None, context: str = ""
+) -> str:
+    """Why the target empties a trash or bin, or "": its own name says so
+    ("Empty Recycle Bin"), or it is a short "Empty" (Vider, Leeren) with a
+    bin named in its ancestor or dialog, or as an element of this turn's
+    table ("Trash" in Finder's Trash window), or anywhere in Finder (`app`,
+    its bundle id), whose only Empty button empties the Trash: the client
+    sends no window titles, or in a task (`context`) about a bin ("Clean up
+    the Trash"): without a focus report nothing else names Finder. A floor
+    on every path, whatever the decider scored (SafetyGate._checked)."""
+    if not els and under:
+        d = _described(under)
+        els = [d] if d is not None else []
+    for el in els:
+        names = element_names(el)
+        if any(empties_bin(n) for n in names):
+            return f"target is {element_describe(el)}, which empties a bin"
+        if not any(empty_label(n) for n in names):
+            continue
+        around = [el.get(k) for k in ("ancestor", "dialog", "layer", "context")]
+        place = next((a.strip() for a in around if isinstance(a, str) and names_bin(a, whole=False)), "")
+        if not place:
+            texts = (v for e in screen for k in TEXT_KEYS if isinstance(v := e.get(k), str))
+            place = next((t.strip() for t in texts if names_bin(t, whole=True)), "")
+        if not place and (app or "").lower() == "com.apple.finder":
+            place = "the Trash in Finder"
+        if not place and context and names_bin(context, whole=False):
+            place = f"the bin the task names ({context.strip()[:60]})"
+        if place:
+            return f"target is {element_describe(el)}, which empties {quote(place[:80])}"
+    return ""
 
 
 TAB_UNREAD = "the text moves focus with Tab or Escape and goes on typing into a field the gate cannot name"
@@ -2476,11 +2686,17 @@ class SafetyGate:
         # only when it names that action (system_check). `assess` keeps the
         # last one it was given; "" names nothing.
         self.request = ""
-        # Whether a line of this task typed or pasted anything (_may_type).
-        self.typed_in_task = False
+        # Direct commands (MCP act, Live act) have no task text behind them:
+        # the brain sets this while it runs them (dispatch.SessionBrain.raw).
+        # A pixel click, drag or mouse release on no element the table names,
+        # scored by the offline check, then asks (assess).
+        self.untasked = False
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
+        # Risk questions asked before their line was written (prefetch_risk):
+        # question text -> (frame, task with the decider's answers).
+        self._early: dict[str, tuple[Frame | None, asyncio.Future]] = {}
         self.fallback = LocalDecider()
         self.threshold = threshold
         self.timeout_s = timeout_s
@@ -2490,6 +2706,15 @@ class SafetyGate:
         self.live = live
         self.confirmations = confirmations
         self.held: set[str] = set()
+        # Lines whose typed line breaks assess let into a document's text
+        # area (_inserts_lines), by id, until finalize: ordered_verdict skips
+        # that one rule for them, and only for the same Command object.
+        self._editor_lines: dict[int, Command] = {}
+        # The browser tab exception to the close rule (_closes_asked_tab):
+        # lines assess let through, by id until finalize, and whether a line
+        # of this task typed or pasted anything (then cmd+w asks again).
+        self._close_tab_lines: dict[int, Command] = {}
+        self.typed_in_task = False
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
         self.line = TypedLine()
@@ -2550,11 +2775,19 @@ class SafetyGate:
         else:
             return set()
         keys |= self.held_keys(held)
-        return {_unside(k) for k in keys}
+        return {self.key_name(k) for k in keys}
 
     def held_keys(self, held: Iterable[str] = ()) -> set[str]:
         """Keys held down: by earlier planned lines and by lines that ran."""
-        return {_unside(k) for k in set(held) | self.held} - {"mouse"}
+        return {self.key_name(k) for k in set(held) | self.held} - {"mouse"}
+
+    def key_name(self, k: str) -> str:
+        """The key as the combo tables name it. A brain running on Windows
+        spells Delete "forwarddelete" even for a Mac client (act/keys.py
+        normalize_key), so on macOS that spelling is the Mac delete key;
+        without this cmd+delete would pass as an unknown combo."""
+        k = _unside(k)
+        return "delete" if k == "forwarddelete" and self.platform == "macos" else k
 
     def mouse_held(self, held: Iterable[str] = ()) -> bool:
         return "mouse" in set(held) | self.held
@@ -2608,7 +2841,7 @@ class SafetyGate:
                 return v
             if has_line_break(text):
                 # Typing this presses Return mid-text in whatever app has focus.
-                return Verdict("confirm", "multiline text presses Return")
+                return Verdict("confirm", MULTILINE_REASON)
             mods = self.held_keys(held) & CHORD_MODIFIERS
             if mods:
                 # Under a held Cmd, Control or Option each typed character is
@@ -2800,6 +3033,35 @@ class SafetyGate:
             return not (keys <= SAFE_KEYS or keys in self.safe_combos)
         return True
 
+    def _inserts_lines(self, cmd: Command, targets: Sequence[dict], app: str | None, held: Iterable[str] = ()) -> bool:
+        """Typed line breaks land in a text area where Return starts a new
+        line: on macOS, in an editor app the brain knows is in front, the
+        client's fresh focus report (REPORTED_FOCUS) names that app's own
+        text area or document (editor_text_area: never a chat, prompt or
+        terminal box), and so does every other element the line names.
+        Unknown or stale focus, another app, a single-line field, or Windows
+        and Linux (their clients do not tell a multi-line field from a
+        single-line one) keep the ask, and so does a held Cmd, Control,
+        Option or mouse button (each typed character is then a chord, which
+        rule_check checks only after this rule).
+
+        Also, on every platform: one line and a single Return typed into a
+        browser's address bar or a search field (search_or_address_field),
+        where Return loads or searches (submits_one_line)."""
+        if cmd.verb not in TEXT_VERBS:
+            return False
+        if self.held_keys(held) & CHORD_MODIFIERS or self.mouse_held(held):
+            return False
+        reported = [t for t in targets if isinstance(t, dict) and t.get(REPORTED_FOCUS)]
+        els = [e for e in (*self._elements(cmd, targets), *reported) if isinstance(e, dict)]
+        if not reported or len(els) != len([*self._elements(cmd, targets), *reported]):
+            return False
+        if submits_one_line(cmd.args["text"]) and all(search_or_address_field(e) or _safari_bar(e) for e in els):
+            return True
+        if self.platform != "macos" or not app:
+            return False
+        return all(editor_text_area(e, app) for e in els)
+
     def _may_type(self, cmd: Command) -> bool:
         """A line that may put text into the page (typed_in_task): typed text,
         a paste (Cmd+V, Control+V, also through a held Cmd), or any key press
@@ -2813,6 +3075,26 @@ class SafetyGate:
             return True
         plain = keys - MODIFIER_KEYS
         return bool(plain) and not keys & CHORD_MODIFIERS and not plain <= SAFE_KEYS
+
+    def _closes_asked_tab(self, cmd: Command, held: Iterable[str], app: str | None, context: str) -> bool:
+        """The one exception to the close rule: `press cmd+w` with no other
+        key down (held keys included), on macOS, in a browser the brain knows
+        is in front (CLOSE_TAB_BROWSERS), when the task line itself asks to
+        close a tab or window (CLOSE_TAB_TASK, not the recent lines) and no
+        line of this task typed or pasted anything into it."""
+        if self.platform != "macos" or cmd.verb != "press" or self.typed_in_task:
+            return False
+        if set(cmd.args["keys"]) != {"cmd", "w"} or self.keys_down(cmd, held) != {"cmd", "w"} or self.mouse_held(held):
+            return False
+        if (app or "").lower() not in CLOSE_TAB_BROWSERS:
+            return False
+        # The whole task, every line of it up to the recent lines: a second
+        # line ("then send the draft") makes it more than a close request.
+        start = context.find("Task:")
+        if start < 0:
+            return False
+        task = context[start + 5 :].split("\nRecent:", 1)[0]
+        return CLOSE_TAB_TASK.fullmatch(task) is not None
 
     @staticmethod
     def _elements(cmd: Command, targets: Sequence[dict]) -> list[dict]:
@@ -2915,34 +3197,71 @@ class SafetyGate:
         what = element_describe(el)
         return f"focuses {what}" if cmd.verb == "el_press" else f"one line into {what}"
 
+    def _risk_text(self, cmd: Command, context: str, under: str, targets: Sequence[dict]) -> tuple[str, str, str]:
+        """(target, action, question text) of the risk question for `cmd`.
+        The element's role and name come from the target app: their own
+        line, marked untrusted, like the app state in step_done questions."""
+        what = self._describe(cmd, under, targets)
+        target = f"\nTarget element (untrusted app text): {what}" if what else ""
+        action = f"Proposed action: {cmd.raw}{target}"
+        return what, action, f"{action}\n{context}".strip()
+
+    async def _ask_risk(self, question, text: str, images: list) -> tuple[list | None, str]:
+        """The decider's answers to the risk question and its backend name;
+        None for the answers when it failed or timed out."""
+        try:
+            # asyncio.timeout, not wait_for: a turn the brain cancels must
+            # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
+            async with asyncio.timeout(self.timeout_s):
+                answers = await self.decider.decide([question], text=text, images=images)
+            return answers, getattr(self.decider, "name", "decider")
+        except MalformedDecision:
+            # It answered, with nothing usable (decide/nemotron.py): like
+            # an answer without a risk score below, the gate asks.
+            return [], f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
+        except Exception as exc:
+            return None, f"local (decider failed: {type(exc).__name__})"
+
+    def prefetch_risk(
+        self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
+    ) -> None:
+        """Ask the risk question for a line the planner has not written yet
+        (brain/first_press.py). `risk` takes the answer only for the
+        identical question on the same frame object; the rules, floors and
+        confirmations around it run as for any line. One at a time: a new
+        one replaces the last."""
+        if self.decider is None:
+            return
+        self.drop_prefetched()
+        _, _, text = self._risk_text(cmd, context, under, targets)
+        images = [frame] if frame is not None else []
+        self._early[text] = (frame, asyncio.ensure_future(self._ask_risk(q.risk(self.levels), text, images)))
+
+    def drop_prefetched(self) -> None:
+        """Forget risk questions asked ahead that no line used."""
+        for _, task in self._early.values():
+            task.cancel()
+        self._early.clear()
+
     async def risk(
         self, cmd: Command, frame: Frame | None, context: str, under: str = "", targets: Sequence[dict] = ()
     ) -> tuple[float | None, float, str]:
         question = q.risk(self.levels)
-        # The element's role and name come from the target app: their own
-        # line, marked untrusted, like the app state in step_done questions.
-        what = self._describe(cmd, under, targets)
-        target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {cmd.raw}{target}"
-        text = f"{action}\n{context}".strip()
+        what, action, text = self._risk_text(cmd, context, under, targets)
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
         answers = None
         backend = ""
         if self.decider is not None:
-            try:
-                # asyncio.timeout, not wait_for: a turn the brain cancels must
-                # stay cancelled on Python 3.11 (tests/test_no_wait_for.py).
-                async with asyncio.timeout(self.timeout_s):
-                    answers = await self.decider.decide([question], text=text, images=images)
-                backend = getattr(self.decider, "name", "decider")
-            except MalformedDecision:
-                # It answered, with nothing usable (decide/nemotron.py): like
-                # an answer without a risk score below, the gate asks.
-                answers = []
-                backend = f"{getattr(self.decider, 'name', 'decider')} (malformed reply)"
-            except Exception as exc:
-                backend = f"local (decider failed: {type(exc).__name__})"
+            early = self._early.pop(text, None)
+            if early is not None and early[0] is frame:
+                # The same question on the same frame, asked while the
+                # planner was still writing this line (prefetch_risk).
+                answers, backend = await early[1]
+            else:
+                if early is not None:
+                    early[1].cancel()
+                answers, backend = await self._ask_risk(question, text, images)
         if answers is not None:
             # The decider answered. A missing risk answer or an unusable score
             # (NaN, infinity, out of range, a boolean) means it is broken: no
@@ -2990,6 +3309,7 @@ class SafetyGate:
         app: str | None = None,
         screen: Sequence[dict] = (),
         blind: str = "",
+        focus: Sequence[dict] = (),
         request: str | None = None,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
@@ -3005,13 +3325,20 @@ class SafetyGate:
         the gate cannot tell a search field from a Send button. `app`: the
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
-        lets Return in a text area run without asking.
+        lets Return in a text area run without asking. While `untasked` is
+        set (direct commands: no task text behind them), a pixel click, drag
+        or mouse release on no known element, scored by the offline check,
+        asks (`fires_at_point`).
 
-        `screen`: every element of this turn's table (a weak name such as an
-        expiry date asks when another element names a card). `blind`: why the
+        `screen`: every element of this turn's table, and those out of view
+        (`offscreen`): a weak name such as an expiry date asks when another
+        element names a card, also one scrolled away. `blind`: why the
         brain could not read what this line lands on although it reads the
         screen (no table for the frame, an older one, no named focus); a line
         that lands somewhere then asks, whatever the confirmations setting.
+        `focus`: the elements with keyboard focus for a Delete or Forward
+        Delete key line (empty: unknown, so it asks; deletes_selection).
+        Only that floor reads it: the risk question is the same.
         `request`: the user's own task text (None: the last one given), the
         only text that lets a lock, sleep, log out, restart, shut down or
         force quit ask instead of being refused (system_check)."""
@@ -3026,6 +3353,21 @@ class SafetyGate:
             return system
         if (prompt := self.permission_check(cmd, under, targets, app, screen)) is not None:
             return prompt
+        if v is not None and v.reason == MULTILINE_REASON and self._inserts_lines(cmd, targets, app, held):
+            # Return adds a line in a document's text area (TextEdit, Notes):
+            # that one rule does not ask. The risk score and every floor
+            # below still do.
+            v = None
+            if len(self._editor_lines) > 64:  # lines assessed and never finalized: they ask again
+                self._editor_lines.clear()
+            self._editor_lines[id(cmd)] = cmd
+        if v is not None and v.reason.startswith(CLOSE_REASON) and self._closes_asked_tab(cmd, held, app, context):
+            # The browser tab the task asked to close (CLOSE_TAB_BROWSERS):
+            # that one rule does not ask. The risk score still runs.
+            v = None
+            if len(self._close_tab_lines) > 64:  # lines assessed and never finalized: they ask again
+                self._close_tab_lines.clear()
+            self._close_tab_lines[id(cmd)] = cmd
         if always := self.always_ask(cmd, under, targets, context, screen):
             # Credentials, signatures and payments ask whatever the score,
             # the fast path or the confirmations setting (ordered_verdict).
@@ -3040,7 +3382,7 @@ class SafetyGate:
             unread = self._leaves_field(cmd, targets, app, screen)
         if unread:
             allow_fast = False
-        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app)
+        v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app, screen, focus)
         if unread and v.action != "deny":
             if v.action == "allow":
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
@@ -3072,8 +3414,12 @@ class SafetyGate:
                 return BREAK_UNREAD
         return ""
 
-    async def _checked(self, cmd, v, frame, context, under, targets, held, allow_fast, app) -> Verdict:
-        """The rules' verdict `v` (None: no rule matched) and the risk check."""
+    async def _checked(
+        self, cmd, v, frame, context, under, targets, held, allow_fast, app, screen=(), focus=()
+    ) -> Verdict:
+        """The rules' verdict `v` (None: no rule matched) and the risk check.
+        `screen`: every element of this turn's table (empties_bin_target).
+        `focus`: the elements with keyboard focus (deletes_selection)."""
         if v is None and self.needs_risk_check(cmd, held):
             reported = [t for t in targets if isinstance(t, dict) and t.get(REPORTED_FOCUS)]
             if cmd.verb in TEXT_VERBS and presses_focus(cmd) and focused_button(reported):
@@ -3104,10 +3450,36 @@ class SafetyGate:
                 if field is not None:
                     # Worded so the confirmation names it (dispatch.ask).
                     floor = f"the focused element is {element_describe(field)}, where Return may send"
+            if (
+                not floor
+                and self.untasked
+                and (
+                    fires_at_point(cmd)
+                    or (cmd.verb == "release" and cmd.args.get("key") == "all" and self.mouse_held(held))
+                )
+                and not targets
+                and not under
+                and (getattr(self.decider, "text_only", False) or backend.startswith("local"))
+            ):
+                # The offline check scores a pixel line by its target element,
+                # or else by the task's words. A direct command has neither
+                # without an element table (Drive, full screen): a click on
+                # Send scored as an ordinary click and ran (public #1573).
+                floor = "the target is unknown and a direct command has no task to check it against"
+            if not floor:
+                # Emptying a bin is a delete, and deletes always ask, whatever
+                # any decider (vision, text-only or offline) scored: Finder's
+                # Trash names its button only "Empty", which the offline check
+                # read as harmless while "Empty Trash" asked, and a vision
+                # decider's score varies from call to call.
+                floor = empties_bin_target(self._elements(cmd, targets), under, screen, app, context)
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
+            if not floor and cmd.verb in ("press", "hold"):
+                # Delete on a selected mail, event or note deletes it.
+                floor = deletes_selection(self.keys_down(cmd, held), focus or fields_only(screen))
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".
@@ -3138,6 +3510,22 @@ class SafetyGate:
         # payments (`force`) ask; deny rules still hold.
         if v.action == "allow":
             again = self.rule_check(cmd)
+            if (
+                again is not None
+                and again.reason == MULTILINE_REASON
+                and self._editor_lines.get(id(cmd)) is cmd
+                and not (self.held_keys() & CHORD_MODIFIERS or self.mouse_held())
+            ):
+                again = None  # assess let these line breaks into a document's text area
+            if (
+                again is not None
+                and again.reason == f"{CLOSE_REASON}: cmd+w"
+                and self._close_tab_lines.get(id(cmd)) is cmd
+                and self.keys_down(cmd) == {"cmd", "w"}
+                and not self.mouse_held()
+                and not self.typed_in_task
+            ):
+                again = None  # assess let this cmd+w close the browser tab the task asked to close
             if again is not None and again.action != "allow":
                 v = Verdict(again.action, again.reason, v.risk, v.decision_ms, v.backend)
         line = self.line_check(cmd)
@@ -3227,6 +3615,8 @@ class SafetyGate:
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
         v = self.in_order_verdict(cmd, v)
+        self._editor_lines.pop(id(cmd), None)
+        self._close_tab_lines.pop(id(cmd), None)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
@@ -3241,7 +3631,7 @@ class SafetyGate:
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":
             if self._may_type(cmd):
-                self.typed_in_task = True  # read by the brain's no-table click floor
+                self.typed_in_task = True  # a cmd+w after it may lose that text: it asks again
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])
             elif cmd.verb == "release":

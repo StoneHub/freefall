@@ -204,6 +204,13 @@ def test_italian_send_buttons_ask(name):
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("task", ["Clean up the Trash", "Vide la corbeille", "Empty the recycle bin"])
+def test_a_short_empty_asks_in_a_task_about_a_bin(platform, task):
+    ok, asked = asks(platform, [element(platform, 1, "button", "Empty")], context=task, confirmations=True)
+    assert ok and any("empties" in r for r in asked), asked
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
 def test_a_short_empty_elsewhere_still_follows_the_score(platform):
     # No bin on the screen, in the app or in the task: the decider decides.
     assert not asks(platform, [element(platform, 1, "button", "Empty")], context="Clear the form", confirmations=True)[

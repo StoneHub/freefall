@@ -5,22 +5,6 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct VoiceAndSpeechStabilityTests {
-    // MARK: - MicStreamer route changes
-
-    @Test func micStreamerHandlesConfigChangeCleanly() {
-        let mic = MicStreamer()
-        let fmt = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
-        let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 480)!
-        buf.frameLength = 480
-        mic.handle(buf)
-        #expect(mic.converter != nil)
-
-        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: mic.engine)
-        #expect(!mic.running)
-        #expect(mic.converter == nil)
-        mic.stop()
-    }
-
     // MARK: - AppleOnDeviceSpeech timeout
 
     @Test func onDeviceRecognitionTimeoutCancelsTaskAndResumesOnce() async {

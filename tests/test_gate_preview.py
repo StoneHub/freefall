@@ -88,6 +88,7 @@ def test_a_declined_line_shows_its_target_but_never_reaches_the_client(monkeypat
         app=None,
         screen=(),
         blind="",
+        focus=(),
         request=None,
     ):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)

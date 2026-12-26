@@ -143,7 +143,7 @@ def test_live_prompt_and_act_tool_include_macos_guidance():
     assert 'drag @"from" @"to"' in act_tool.description
     assert 'click @"target" right' in act_tool.description
     if sys.platform != "win32":
-        assert "Spotlight (cmd+space)" in LIVE_PROMPT
+        assert "Never press cmd+space or cmd+tab" in LIVE_PROMPT
         assert "menu bar" in LIVE_PROMPT and "cmd+shift+/" in LIVE_PROMPT
 
 

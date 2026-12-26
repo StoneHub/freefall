@@ -38,14 +38,25 @@ private func makeState(
     s.startAudioWatch = { _ in {} }
     s.readPermissions = { permissions }
     s.recordReadiness = { _ in }
-    s.saveHistory = { _, _ in }
     s.ensureBrain = { _, _ in }
     var deactivations = 0
-    s.deactivateApp = { deactivations += 1 }
+    // Freefall in front, over an app that comes forward when asked.
+    var front = s.ownPID
+    s.frontmostPID = { front }
+    s.processIdentity = { ProcessIdentity(pid: $0, startSec: 1, startUsec: 0) }
+    s.appActivated(4242)
+    s.activateApp = { pid in
+        deactivations += 1
+        front = pid
+        return true
+    }
+    s.sendAsk = { _, _, _ in }
     var hides = 0
-    s.hideCommandBox = { hides += 1 }
+    s.closeCommandBox = { hides += 1 }
     if connected {
-        s.session = ClientSession(config: SessionConfig())
+        var cfg = SessionConfig()
+        cfg.mode = mode
+        s.session = ClientSession(config: cfg)
         s.status = .connected
     } else {
         s.status = .off
@@ -89,13 +100,6 @@ private func makeDelegate() -> (AppDelegate, AppState, NSStatusItem, () -> Void)
     #expect(disconnected.status == .connecting)
     #expect(discHides() == 1)
     #expect(discDeact() == 1)
-
-    let (badURL, badDeact, badHides, clean2) = makeState(connected: false)
-    defer { clean2() }
-    badURL.brainURL = "not a valid url"
-    badURL.ask("open Help menu")
-    #expect(badHides() == 0)
-    #expect(badDeact() == 0)
 }
 
 @MainActor @Test func nonDriveAndReplaySubmitsLeaveCommandBoxAndFocusAlone() {

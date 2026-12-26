@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from brain_host import as_brain_host
+from owner_only import WINDOWS, open_up, owner_only
 from PIL import Image
 
 from freefall.capture.gate import ChangeGate, downscale, encode_jpeg, fit_size
@@ -1018,7 +1019,7 @@ def test_prose_and_ordinary_windows_commands_pass(monkeypatch, text):
 )
 def test_start_after_at_assignment_and_cmd_keywords_is_denied(monkeypatch, text):
     """main matched start anywhere; a command position must keep these
-    (the second Windows review round on #420)."""
+    (the second Windows review of #420)."""
     from freefall.commands import Command
 
     as_brain_host(monkeypatch, "windows")
@@ -1132,11 +1133,13 @@ def test_run_logs_are_owner_only(tmp_path):
     from freefall.clock import SessionClock
     from freefall.telemetry import Telemetry, read_run
 
+    if WINDOWS:
+        open_up(tmp_path, "write")  # so runs/ is private only if Telemetry makes it so
     t = Telemetry(tmp_path / "runs", SessionClock())
     t.event("x", text="typed secret")
     t.close()
-    assert (tmp_path / "runs").stat().st_mode & 0o777 == 0o700
-    assert t.path.stat().st_mode & 0o777 == 0o600
+    assert owner_only(tmp_path / "runs", 0o700)
+    assert owner_only(t.path, 0o600)
     assert read_run(t.path)[0]["text"] == "typed secret"
 
 
@@ -1178,7 +1181,7 @@ def test_ring_wait_for_change():
 
 # $'...' inside $(...), `...`, ${...} and here-documents, wherever they stand
 # (inside double quotes, after a decoy $' in quotes): bash decodes them there
-# (review of #340, round 3). Each runs a denied command in bash 5.2.
+# (review of #340). Each runs a denied command in bash 5.2.
 @pytest.mark.parametrize(
     ("text", "action"),
     [

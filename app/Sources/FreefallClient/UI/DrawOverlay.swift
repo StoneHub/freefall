@@ -358,7 +358,6 @@ final class DrawPanel: NSPanel {
         ignoresMouseEvents = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
-        canHide = false  // the command box gives the keyboard back by hiding the app when nothing else works
         becomesKeyOnlyIfNeeded = true
         isMovable = false
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]

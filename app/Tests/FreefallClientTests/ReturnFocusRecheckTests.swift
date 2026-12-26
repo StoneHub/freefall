@@ -69,6 +69,31 @@ import Testing
         #expect(out != nil && out?.error != "stale_target")
     }
 
+    /// real-119: click the Theme select, press down, press return, written on
+    /// one frame. The reads before showed the window (the closed pop-up);
+    /// now focus is in the menu that pop-up opened. Return picks its item.
+    @MainActor @Test func returnInTheFocusedPopUpsOwnMenuGoesOn() async {
+        let menu = AXContainer(AXUIElementCreateApplication(90_003))
+        let s = session(fresh: menu)
+        s.readFocusOpener = { _ in Self.window }
+        planned(s, reads: [Self.window, menu])
+        let out = await run(s, "press return")
+        #expect(out != nil && out?.error != "stale_target")
+    }
+
+    /// The pop-up sits in another container than the reads (or there is no
+    /// pop-up menu): a menu or dialog that opened since is still refused.
+    @MainActor @Test func aMenuNotOpenedByThePopUpTheReadsSawIsRefused() async {
+        let menu = AXContainer(AXUIElementCreateApplication(90_003))
+        let s = session(fresh: menu)
+        s.readFocusOpener = { _ in Self.dialog }
+        planned(s, reads: [Self.window, Self.window])
+        #expect(await run(s, "press return")?.error == "stale_target")
+        let none = session(fresh: menu)
+        planned(none, reads: [Self.window, Self.window])
+        #expect(await run(none, "press return")?.error == "stale_target")
+    }
+
     @MainActor @Test func aDialogAlreadyOpenOnThePlannedFrameIsWhatTheGateSaw() async {
         let s = session(fresh: Self.dialog)
         planned(s, reads: [Self.dialog, Self.dialog])

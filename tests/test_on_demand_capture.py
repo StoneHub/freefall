@@ -160,7 +160,7 @@ def test_act_and_decide_wake_idle_client_when_ring_is_empty():
     asyncio.run(run())
 
 
-def test_run_task_instant_command_publishes_active_task_before_waiting_for_frame():
+def test_run_task_instant_command_wakes_the_capture_before_waiting_for_a_frame():
     async def run():
         ws = FakeWS()
         s = Session(Config(provider="fake", decider="fake"), ws)
@@ -170,10 +170,9 @@ def test_run_task_instant_command_publishes_active_task_before_waiting_for_frame
             assert s.ring.newest() is None
 
             await s.call("run_task", text="scroll down")
-            active = await wait_event(ws, "task.updated", state="active")
-            assert active["title"] == "scroll down"
+            await wait_event(ws, "computer.label.updated", label="Thinking")
 
-            # Client wakes on active task and delivers frame 1.
+            # The client wakes on that label and delivers frame 1.
             s.media(frame(1))
             cmds = await wait_event(ws, "computer.commands")
             await s.receive(

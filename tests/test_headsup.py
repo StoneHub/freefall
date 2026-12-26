@@ -55,7 +55,7 @@ def test_a_drive_task_from_an_mcp_client_counts_down_first(monkeypatch):
     async def run():
         async with client("dry-run", target=None) as (ws, s):
             monkeypatch.setattr(s, "validate_mode", lambda mode: None)
-            monkeypatch.setattr(s, "scripted_ok", lambda mode: True)
+            monkeypatch.setattr(s, "scripted_ok", lambda *_: True)
             lines = []
             client_task = asyncio.create_task(answer(ws, lines))
             t0 = asyncio.get_running_loop().time()
@@ -81,7 +81,7 @@ def test_stopping_the_countdown_starts_nothing(monkeypatch):
     async def run():
         async with client("dry-run", target=None) as (ws, s):
             monkeypatch.setattr(s, "validate_mode", lambda mode: None)
-            monkeypatch.setattr(s, "scripted_ok", lambda mode: True)
+            monkeypatch.setattr(s, "scripted_ok", lambda *_: True)
             lines = []
             client_task = asyncio.create_task(answer(ws, lines))
             work = asyncio.create_task(s.call("run_task", text="tidy up my notes", mode="drive"))

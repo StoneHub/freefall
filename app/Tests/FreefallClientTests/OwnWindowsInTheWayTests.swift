@@ -16,7 +16,7 @@ import Testing
         x.ownWindowWait = 0.05
         x.pointerLocation = { (0, 0) }
         x.frontmostPID = { 4242 }
-        x.ownWindowTakes = { _ in false }
+        x.ownWindowAt = { _ in false }
         x.ownWindowHasKeys = { false }
         x.typesIntoSecureField = { false }
         x.overlayYield = OverlayYield()
@@ -27,7 +27,7 @@ import Testing
         let poster = RecordingPoster()
         let x = executor(poster)
         var covered = true, asked = 0
-        x.ownWindowTakes = { p in covered && abs(p.x - 100) < 2 && abs(p.y - 200) < 2 }
+        x.ownWindowAt = { p in covered && abs(p.x - 100) < 2 && abs(p.y - 200) < 2 }
         x.clearOwnWindows = { asked += 1; covered = false }
         let out = x.execute(.click(x: 100, y: 200, button: .left, count: 1), mapping: mapping)
         #expect(out.ok && out.via == "hid-events")
@@ -38,16 +38,16 @@ import Testing
     @Test func aClickIsRefusedWhenTheWindowStays() {
         let poster = RecordingPoster()
         let x = executor(poster)
-        x.ownWindowTakes = { _ in true }
+        x.ownWindowAt = { _ in true }
         let out = x.execute(.click(x: 100, y: 200, button: .left, count: 1), mapping: mapping)
-        #expect(!out.ok && out.error?.hasPrefix("own_window_in_the_way") == true)
+        #expect(!out.ok && out.error == "stale_target" && out.observed["detail"] == Executor.ownWindowPoint)
         #expect(poster.log.isEmpty)
     }
 
     @Test func aDragIsCheckedWhereItEnds() {
         let poster = RecordingPoster()
         let x = executor(poster)
-        x.ownWindowTakes = { abs($0.x - 300) < 2 && abs($0.y - 300) < 2 }
+        x.ownWindowAt = { abs($0.x - 300) < 2 && abs($0.y - 300) < 2 }
         let out = x.execute(.drag(x1: 100, y1: 100, x2: 300, y2: 300), mapping: mapping)
         #expect(!out.ok && poster.log.isEmpty)
     }
@@ -66,7 +66,7 @@ import Testing
         stuck.ownWindowHasKeys = { true }
         for cmd in [Command.type(text: "hello"), .press(keys: ["return"])] {
             let out = stuck.execute(cmd, mapping: mapping)
-            #expect(!out.ok && out.error?.hasPrefix("own_window_has_keyboard") == true)
+            #expect(!out.ok && out.error == "stale_target")
         }
         #expect(stuckPoster.log.isEmpty)
     }
@@ -74,10 +74,9 @@ import Testing
     @Test func typingStopsWhenFreefallTakesTheKeyboardHalfWay() {
         let poster = RecordingPoster()
         let x = executor(poster)
-        var reads = 0
-        x.ownWindowHasKeys = { reads += 1; return reads > 2 }
+        x.ownWindowHasKeys = { !poster.log.isEmpty }
         let out = x.execute(.type(text: String(repeating: "a long sentence ", count: 20)), mapping: mapping)
-        #expect(!out.ok && out.error?.hasPrefix("own_window_has_keyboard") == true)
+        #expect(!out.ok && out.error == Executor.freefallTookKeys)
         #expect(x.held.isEmpty)
     }
 
@@ -95,7 +94,7 @@ import Testing
     @Test func dryRunNeverAsksForAnything() {
         let x = Executor(mode: .dryRun, poster: RecordingPoster())
         var asked = 0
-        x.ownWindowTakes = { _ in true }
+        x.ownWindowAt = { _ in true }
         x.ownWindowHasKeys = { true }
         x.clearOwnWindows = { asked += 1 }
         #expect(x.execute(.click(x: 100, y: 200, button: .left, count: 1), mapping: mapping).ok)
@@ -141,9 +140,10 @@ import Testing
         var now = 100.0
         yield.now = { now }
         c.yield = yield
+        c.pillYields = { false }  // other tests post Private Drive clicks meanwhile
         yield.setRunning(true)
         let here = Displays.pointer
-        model.setPillRect(CGRect(x: here.x - 2000, y: here.y - 2000, width: 4000, height: 4000), on: CGMainDisplayID())
+        model.pillRect = CGRect(x: here.x - 2000, y: here.y - 2000, width: 4000, height: 4000)
         c.step()
         #expect(!panel.ignoresMouseEvents)  // the user can press Stop
         #expect(!yield.done)

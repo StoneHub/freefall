@@ -148,6 +148,7 @@ def test_a_denied_shortcut_posts_nothing(monkeypatch):
         app=None,
         screen=(),
         blind="",
+        focus=(),
         request=None,
     ):
         return Verdict("deny", "test: denied", 1.0)

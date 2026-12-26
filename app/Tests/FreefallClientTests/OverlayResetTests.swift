@@ -100,20 +100,4 @@ import Testing
         model.finishTask(stopped: true, listening: true)
         #expect(model.state == .listening && model.labelText == "Listening")
     }
-
-    @Test func activePillRectIgnoresEmptyOrHiddenOrIdlePills() {
-        let model = BuddyModel()
-        model.pillRect = CGRect(x: 100, y: 100, width: 80, height: 26)
-        #expect(OverlayController.activePillRect(for: model) == nil, "idle state has no active pill")
-
-        model.set(state: .thinking)
-        #expect(OverlayController.activePillRect(for: model) == CGRect(x: 98, y: 98, width: 84, height: 30))
-
-        model.visible = false
-        #expect(OverlayController.activePillRect(for: model) == nil, "hidden buddy has no active pill")
-
-        model.visible = true
-        model.pillRect = CGRect(x: 100, y: 100, width: 0, height: 0)
-        #expect(OverlayController.activePillRect(for: model) == nil, "empty geometry never takes clicks")
-    }
 }
