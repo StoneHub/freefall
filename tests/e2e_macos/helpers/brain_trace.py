@@ -11,6 +11,8 @@ typed-text scrubbing) also gets:
   serial and cmd_id at that moment, and the last focus move (serial, time).
 - `trace_results`: each computer.command.results arrival, with its cmd ids,
   errors and the client's `observed` fields (open_via, opened_app, open_ms ...).
+- `trace_stale`: after a line the client refused because the screen changed,
+  the newest frames' numbers and the box around what changed in each.
 - `trace_app_menu`: each app.menu report (bundle, item counts, size in bytes
   of the whole message and of its data).
 - `trace_verdict`: each gate verdict, from assess (rules and risk score) and
@@ -38,6 +40,7 @@ import hashlib
 import json
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from freefall import cli
@@ -75,6 +78,10 @@ async def receive(self, msg):
         except (ValueError, AttributeError):
             pass
     out = await _receive(self, msg)
+    if kind == "media.frame.meta" and isinstance(data, dict):
+        frames = self.__dict__.setdefault("_trace_frames", deque(maxlen=24))
+        frames.append([data.get("seq"), data.get("changed_rect")])
+        return out
     if kind == "client.state":
         st = getattr(self, "state", {}) or {}
         _event(
@@ -111,6 +118,8 @@ async def receive(self, msg):
             errors=[r.get("error") for r in rows if r.get("error")],
             observed=[r.get("observed") for r in rows if isinstance(r.get("observed"), dict)],
         )
+        if any(r.get("error") == "stale_target" for r in rows):
+            _event(self, "trace_stale", frames=list(self.__dict__.get("_trace_frames", ())))
     return out
 
 
