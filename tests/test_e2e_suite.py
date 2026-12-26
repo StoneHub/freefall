@@ -71,7 +71,7 @@ def mac_brain(monkeypatch):
 @pytest.fixture(autouse=True)
 def quiet_host(monkeypatch):
     # The runner waits for idle CPU before a VM case: never for this machine's in a test.
-    monkeypatch.setattr(runner, "host_idle", lambda: 100)
+    monkeypatch.setattr(runner, "host_idle", lambda: 100, raising=False)
 
 
 SEED = suite.load_seed()
