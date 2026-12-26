@@ -62,7 +62,7 @@ struct HistoryView: View {
 
     func row(_ t: TaskRecord) -> some View {
         HStack(spacing: 8) {
-            StepGlyph(status: t.state == "active" ? .active : t.landed ? .done : .failed)
+            StepGlyph(status: t.historyStatus.glyph)
             VStack(alignment: .leading, spacing: 1) {
                 Text(t.title).font(T.body).lineLimit(1)
                 Text(t.started.formatted(date: .omitted, time: .shortened)).font(T.caption).foregroundStyle(P.ink3)
@@ -72,6 +72,7 @@ struct HistoryView: View {
         }
         .frame(height: 34)
         .accessibilityElement(children: .combine)
+        .accessibilityValue(t.historyStatus.label)
     }
 
     func detail(_ t: TaskRecord) -> some View {
@@ -100,6 +101,8 @@ struct HistoryView: View {
                         state.mode = .dryRun
                         state.ask(t.title, replay: true)  // never remembered: the title may be model text
                     }.buttonStyle(SecondaryButton())
+                        // A typing request saved as its length: nothing to replay.
+                        .disabled(t.titleIsRedacted)
                     Button("Copy log") {
                         let log = t.steps.map { "\($0.line)\t\(String(format: "%.2f s", $0.totalMs / 1000))" }.joined(separator: "\n")
                         NSPasteboard.general.clearContents()

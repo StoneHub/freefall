@@ -20,6 +20,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+import pytest
+
 from brain_host import as_brain_host
 
 from freefall.commands import Command
@@ -27,6 +29,7 @@ from freefall.safety import gate as g
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "clients/brain/gate/tests/fixtures/gate_cases.json"
+DELETES = ROOT / "clients/brain/gate/tests/fixtures/delete_cases.json"
 PATTERNS = ROOT / "clients/brain/gate/src/pypatterns.rs"
 REGENERATE = (
     "regenerate the fixture (dev repo: make parity-fixtures), then make test-gate-parity and list"
@@ -49,6 +52,9 @@ def _command(c: dict) -> Command:
     return Command(c["verb"], {k: v for k, v in c.items() if k != "verb"}, raw="")
 
 
+# 40 to 65 s under coverage (make ci-python) on a large Linux machine, more on
+# a CI runner, so the run's 2 minute limit is too close.
+@pytest.mark.timeout_s(300)
 def test_every_text_gets_the_same_deny_verdicts():
     bad = []
     for case in fixture()["texts"]:
@@ -60,6 +66,23 @@ def test_every_text_gets_the_same_deny_verdicts():
             bad.append((text, flags, got))
     assert not bad, f"{len(bad)} texts changed verdict; {REGENERATE}: {bad[:5]}"
     assert len(fixture()["texts"]) > 5_000
+
+
+def test_the_windows_prefilters_never_skip_a_match():
+    """windows_deny runs WINDOWS_DENY_COMMAND and WINDOWS_DENY_LAUNCH only on
+    a reading with a command word or an encoded-command switch
+    (WIN_COMMAND_WORD), and WINDOWS_DENY_LAUNCH only on one with a shell word
+    too (WIN_SHELL_WORD). On every fixture text
+    and reading, a pattern that matches must have its words, or the check
+    would skip a deny."""
+    skipped = []
+    for case in fixture()["texts"]:
+        for t in g.windows_deny_texts(case[0]):
+            if g.WINDOWS_DENY_COMMAND.search(t) and not g.WIN_COMMAND_WORD.search(t):
+                skipped.append(("command", t))
+            if g.WINDOWS_DENY_LAUNCH.search(t) and not (g.WIN_SHELL_WORD.search(t) and g.WIN_COMMAND_WORD.search(t)):
+                skipped.append(("launch", t))
+    assert not skipped, skipped[:5]
 
 
 def test_every_rule_case_gets_the_same_verdict(monkeypatch):
@@ -78,6 +101,31 @@ def test_every_rule_case_gets_the_same_verdict(monkeypatch):
             bad.append((c, got, r, o, x))
     assert not bad, f"{len(bad)} cases changed; {REGENERATE}: {bad[:5]}"
     assert sum("x" in c for c in fixture()["cases"]) > 300, "the quit and close cases are missing"
+
+
+def test_every_delete_floor_case_gets_the_same_reason():
+    """The Delete floor (deletes_selection): each fixture case's
+    keys and focused elements give the recorded reason, and the fixture holds
+    both outcomes for both keys."""
+    cases = json.loads(DELETES.read_text(encoding="utf-8"))["cases"]
+    bad = []
+    for c in cases:
+        focus = [e["el"] for e in c["f"]]
+        derived = [
+            {"role": el.get("role", ""), "subrole": el.get("subrole", ""), "secure": el.get("secure") is True}
+            for el in focus
+        ]
+        if derived != [{k: e[k] for k in ("role", "subrole", "secure")} for e in c["f"]]:
+            bad.append((c, "fields"))
+        if [e["d"] for e in c["f"]] != [g.element_describe(el) for el in focus]:
+            bad.append((c, "description"))
+        got = g.deletes_selection(set(c["k"]), focus) or None
+        if got != c["r"]:
+            bad.append((c, got))
+    assert not bad, f"{len(bad)} Delete floor cases changed; {REGENERATE}: {bad[:5]}"
+    for key in ("delete", "forwarddelete"):
+        mine = [c for c in cases if c["k"] == [key]]
+        assert any(c["r"] for c in mine) and any(c["r"] is None for c in mine)
 
 
 OFF_REASON = "risk 0.90 >= 0.5"  # the generator's confirm verdict
@@ -136,6 +184,21 @@ def _rust_raw(name: str) -> str:
     return m.group(2)
 
 
+def _rust_str(s: str) -> str:
+    """A Rust string literal: printable ASCII as is, anything else escaped.
+    Same encoding as the fixture generator, kept here so the test runs in a
+    tree without scripts/parity/."""
+    out = []
+    for ch in s:
+        if ch in '\\"':
+            out.append("\\" + ch)
+        elif " " <= ch <= "~":
+            out.append(ch)
+        else:
+            out.append(f"\\u{{{ord(ch):x}}}")
+    return '"' + "".join(out) + '"'
+
+
 def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("DENY_TEXT") == g.DENY_TEXT.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT") == g.WINDOWS_DENY_TEXT.pattern
@@ -143,12 +206,27 @@ def test_the_rust_gate_compiles_the_python_patterns():
     assert _rust_raw("WINDOWS_DENY_TEXT_V1") == g.WINDOWS_DENY_TEXT_V1.pattern
     assert _rust_raw("WINDOWS_DENY_TEXT_ANYWHERE") == g.WINDOWS_DENY_TEXT_ANYWHERE.pattern
     assert _rust_raw("INVISIBLE_MARKS") == g._INVISIBLE_MARKS
+    assert _rust_raw("WINDOWS_DENY_COMMAND") == g.WINDOWS_DENY_COMMAND.pattern
+    assert _rust_raw("WINDOWS_DENY_LAUNCH") == g.WINDOWS_DENY_LAUNCH.pattern
+    assert _rust_raw("WIN_SPLIT_VAR") == g._WIN_SPLIT_VAR.pattern
+    assert _rust_raw("PS_BUILT_CALL") == g._PS_BUILT_CALL.pattern
+    assert _rust_raw("PS_STRING") == g._PS_STRING
+    assert _rust_raw("WIN_COMMAND_WORD") == g.WIN_COMMAND_WORD.pattern
+    assert _rust_raw("WIN_SHELL_WORD") == g.WIN_SHELL_WORD.pattern
+    # The agent patterns (agent.rs) are exported as escaped string literals.
+    src = PATTERNS.read_text(encoding="utf-8")
+    for name in ("_FREEFALL_AGENT", "_CHECKS_OFF", "_QUOTED", "_COMMAND_END", "_CONTINUATION"):
+        literal = _rust_str(getattr(g, name).pattern)
+        assert f"pub const {name.lstrip('_')}: &str = {literal};" in src, name
 
 
 def _members(ranges) -> set[int]:
     return {cp for a, b in ranges for cp in range(a, b + 1)}
 
 
+# Every sweep over every code point: 105 to 180 s under coverage (make
+# ci-python) on a large Linux machine, over 2 minutes on a CI runner.
+@pytest.mark.timeout_s(600)
 def test_code_point_sweeps_are_unchanged():
     """Every sweep, on any Python: a code point is compared only when this
     Python reads it the way the fixture's Python did (word and space

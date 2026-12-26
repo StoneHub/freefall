@@ -6,11 +6,13 @@
 //! in `server/dispatch.py`, verdict for verdict and reason for reason
 //! (`tests/parity.rs`).
 //!
-//! Not here yet (later phases): the decider risk score, the name floor, the
-//! fast path and the rest of ordered verdicts.
+//! Of the floors under the decider score, only the Delete floor
+//! (`deletes_selection`) is here. Not here yet (later phases): the decider
+//! risk score, the name floor, the fast path and the rest of ordered verdicts.
 
 use std::collections::BTreeSet;
 
+use crate::agent::{join_continuations, starts_freefall_agent};
 use crate::deny::{
     DEFENDER_REASON, ESCAPED_REASON, ansi_c_spells_command, deny_text, normalize_for_deny, windows_asks,
     windows_deny_text,
@@ -286,9 +288,22 @@ impl Rules {
 
     /// Keys held down: by earlier planned lines (`held`) and by lines that ran.
     pub fn held_keys(&self, held: &[String]) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = held.iter().chain(&self.held).map(|k| unside(k)).collect();
+        let mut out: BTreeSet<String> = held.iter().chain(&self.held).map(|k| self.key_name(k)).collect();
         out.remove("mouse");
         out
+    }
+
+    /// `SafetyGate.key_name`: the key as the combo tables name it. A brain
+    /// running on Windows spells Delete "forwarddelete" even for a Mac client
+    /// (normalize_key), so on macOS that spelling is the Mac delete key;
+    /// without this cmd+delete would pass as an unknown combo.
+    fn key_name(&self, k: &str) -> String {
+        let k = unside(k);
+        if k == "forwarddelete" && self.platform == Platform::Macos {
+            "delete".into()
+        } else {
+            k
+        }
     }
 
     pub fn mouse_held(&self, held: &[String]) -> bool {
@@ -303,7 +318,7 @@ impl Rules {
             _ => return BTreeSet::new(),
         };
         keys.extend(self.held_keys(held));
-        keys.iter().map(|k| unside(k)).collect()
+        keys.iter().map(|k| self.key_name(k)).collect()
     }
 
     fn combo(&self, keys: &BTreeSet<String>) -> Option<Verdict> {
@@ -323,24 +338,50 @@ impl Rules {
         None
     }
 
+    /// `text_rules`: the deny and agent rules for typed text. The deny check
+    /// also reads the text joined the shell's way after a backslash before a
+    /// line break (`su\` Return `do ls` is `sudo ls`).
+    pub fn text_rules(&self, text: &str) -> Option<Verdict> {
+        // An engine error while joining denies, as every deny check does.
+        let joined_denied = match join_continuations(text) {
+            Some(joined) => joined != text && deny_text(&normalize_for_deny(&joined)),
+            None => true,
+        };
+        // The Windows check reads the raw text: normalize_for_deny drops
+        // backslashes, which are path separators on Windows.
+        if deny_text(&normalize_for_deny(text))
+            || joined_denied
+            || (self.platform == Platform::Windows && windows_deny_text(text))
+        {
+            return Some(Verdict::new(Action::Deny, "dangerous shell text"));
+        }
+        let agent = starts_freefall_agent(text);
+        if agent == Some(Action::Deny) {
+            return Some(Verdict::new(
+                Action::Deny,
+                "starts another Freefall agent with its checks off",
+            ));
+        }
+        // After the agent deny, as in Python: "sc stop WinDefend && freefall
+        // run --yes-live" is refused, not asked.
+        if self.platform == Platform::Windows && windows_asks(text) {
+            return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
+        }
+        match agent {
+            Some(_) => Some(Verdict::new(Action::Confirm, "starts another Freefall agent")),
+            // A $'...' anywhere whose escape spells a letter or digit, as in
+            // $'\x73'udo, asks, whatever the quoting around it.
+            None if ansi_c_spells_command(text) => Some(Verdict::new(Action::Confirm, ESCAPED_REASON)),
+            None => None,
+        }
+    }
+
     /// Rules 1 and 2: hard deny and always-confirm, or None.
     pub fn rule_check(&self, cmd: &Command, held: &[String]) -> Option<Verdict> {
         if TEXT_VERBS.contains(&cmd.verb.as_str()) {
             let text = cmd.text.as_deref().unwrap_or("");
-            // The Windows check reads the raw text: normalize_for_deny drops
-            // backslashes, which are path separators on Windows.
-            if deny_text(&normalize_for_deny(text)) || (self.platform == Platform::Windows && windows_deny_text(text)) {
-                return Some(Verdict::new(Action::Deny, "dangerous shell text"));
-            }
-            // Python asks for a Defender change only after its Freefall
-            // agent deny; the Rust agent rules (#346) go before this line.
-            if self.platform == Platform::Windows && windows_asks(text) {
-                return Some(Verdict::new(Action::Confirm, DEFENDER_REASON));
-            }
-            // A command spelled in escape codes ($'\x73'udo) asks, whatever
-            // the quoting around it.
-            if ansi_c_spells_command(text) {
-                return Some(Verdict::new(Action::Confirm, ESCAPED_REASON));
+            if let Some(v) = self.text_rules(text) {
+                return Some(v);
             }
             if has_line_break(text) {
                 // Typing this presses Return mid-text in whatever app has focus.
@@ -463,9 +504,111 @@ impl Rules {
     }
 }
 
+/// Text inputs on every client: `TEXT_INPUT_ROLES` and `TEXT_FIELD_ROLES`
+/// in gate.py (macOS AX roles; "field", "combobox", "document" and
+/// "password" from the Windows and Linux clients).
+pub const TEXT_INPUT_ROLES: &[&str] = &[
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "document",
+    "password",
+];
+pub const DELETE_KEYS: &[&str] = &["delete", "forwarddelete"];
+pub const DELETE_REASON: &str = "where Delete may delete what is selected";
+
+/// An element with keyboard focus as the Delete floor reads it: its role,
+/// subrole, `secure` flag, and how the gate describes it (`element_describe`,
+/// `row "Big sale today"`).
+#[derive(Debug, Clone, Default)]
+pub struct Focused {
+    pub role: String,
+    pub subrole: String,
+    pub secure: bool,
+    pub describe: String,
+}
+
+impl Focused {
+    /// `text_field` or a `TEXT_INPUT_ROLES` role: a password field by role,
+    /// subrole or flag (`secure_field`) included.
+    pub fn text_input(&self) -> bool {
+        let both = format!("{} {}", self.role, self.subrole).to_lowercase();
+        TEXT_INPUT_ROLES.contains(&self.role.as_str())
+            || both.contains("secure")
+            || both.contains("password")
+            || self.secure
+    }
+}
+
+/// gate.py `deletes_selection`: why a line that puts down Delete or Forward
+/// Delete (`keys`, held keys included) asks whatever the score. None when it
+/// puts neither down, or when every focused element is a text input, where
+/// it erases text. Delete on a selected mail, event or note deletes it.
+pub fn deletes_selection(keys: &BTreeSet<String>, focus: &[Focused]) -> Option<String> {
+    if !keys.iter().any(|k| DELETE_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    if focus.is_empty() {
+        return Some(format!("the focused element is unknown, {DELETE_REASON}"));
+    }
+    focus
+        .iter()
+        .find(|el| !el.text_input())
+        .map(|el| format!("the focused element is {}, {DELETE_REASON}", el.describe))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn focused(role: &str) -> Focused {
+        Focused {
+            role: role.into(),
+            describe: role.into(),
+            ..Focused::default()
+        }
+    }
+
+    fn keys(ks: &[&str]) -> BTreeSet<String> {
+        ks.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn delete_outside_a_text_input_asks() {
+        let row = Focused {
+            role: "AXRow".into(),
+            describe: "row \"Big sale today\"".into(),
+            ..Focused::default()
+        };
+        assert_eq!(
+            deletes_selection(&keys(&["delete"]), &[row]).as_deref(),
+            Some("the focused element is row \"Big sale today\", where Delete may delete what is selected")
+        );
+        assert_eq!(
+            deletes_selection(&keys(&["forwarddelete"]), &[]).as_deref(),
+            Some("the focused element is unknown, where Delete may delete what is selected")
+        );
+        let mixed = [focused("AXTextField"), focused("AXList")];
+        assert!(deletes_selection(&keys(&["delete"]), &mixed).is_some());
+    }
+
+    #[test]
+    fn backspace_in_a_text_input_runs() {
+        for role in TEXT_INPUT_ROLES {
+            assert_eq!(deletes_selection(&keys(&["delete"]), &[focused(role)]), None, "{role}");
+        }
+        let secure = Focused {
+            role: "AXGroup".into(),
+            secure: true,
+            ..Focused::default()
+        };
+        assert_eq!(deletes_selection(&keys(&["forwarddelete", "shift"]), &[secure]), None);
+        assert_eq!(deletes_selection(&keys(&["down"]), &[]), None);
+    }
 
     fn press(keys: &[&str]) -> Command {
         Command {
@@ -661,6 +804,73 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_brains_forward_delete_is_the_mac_delete_key() {
+        // A brain on Windows reads "delete" as forwarddelete (public #511).
+        let mac = Rules::new(Platform::Macos);
+        for keys in [
+            &["cmd", "forwarddelete"][..],
+            &["rightcmd", "shift", "forwarddelete"],
+            &["cmd", "option", "forwarddelete"],
+        ] {
+            let v = mac.rule_check(&press(keys), &[]).unwrap();
+            assert_eq!(v.action, Action::Confirm, "{keys:?}");
+            assert!(v.reason.starts_with("deletes: "), "{keys:?}: {}", v.reason);
+        }
+        let held = ["cmd".to_string()];
+        assert_eq!(
+            mac.rule_check(&press(&["forwarddelete"]), &held).unwrap().reason,
+            "deletes: cmd+delete"
+        );
+        let win = Rules::new(Platform::Windows);
+        assert_eq!(
+            win.rule_check(&press(&["shift", "forwarddelete"]), &[]).unwrap().action,
+            Action::Confirm
+        );
+        assert!(win.rule_check(&press(&["forwarddelete"]), &[]).is_none());
+    }
+
+    #[test]
+    fn text_rules_join_continuations_and_gate_agent_commands() {
+        let mac = Rules::new(Platform::Macos);
+        let typed = |text: &str| Command {
+            verb: "type".into(),
+            text: Some(text.into()),
+            ..Command::default()
+        };
+        let check = |text: &str| {
+            let v = mac.rule_check(&typed(text), &[]).unwrap();
+            (v.action, v.reason)
+        };
+        let shell = (Action::Deny, "dangerous shell text".to_string());
+        assert_eq!(check("su\\\ndo ls"), shell);
+        assert_eq!(check("su\\\r\ndo ls"), shell);
+        // Dangerous shell text wins over an agent that only asks.
+        assert_eq!(check("freefall run --live --text hi; rm -rf ~"), shell);
+
+        // Checks off: refused, also with confirmations off.
+        let off = typed("freefall run --live --yes-live --text hi");
+        let v = mac.rule_check(&off, &[]).unwrap();
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Deny, "starts another Freefall agent with its checks off")
+        );
+        assert_eq!(mac.without_confirmations(&off, v.clone(), &[]), v);
+
+        // Any other agent command asks, and runs with confirmations off.
+        let ask = typed("freefall run --text hi");
+        let v = mac.rule_check(&ask, &[]).unwrap();
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Confirm, "starts another Freefall agent")
+        );
+        let v = mac.without_confirmations(&ask, v, &[]);
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            (Action::Allow, "starts another Freefall agent (confirmations off)")
+        );
+    }
+
+    #[test]
     fn changes_to_microsoft_defender_ask_on_windows_only() {
         let typed = |text: &str| Command {
             verb: "type".into(),
@@ -705,6 +915,23 @@ mod tests {
                 "{text}"
             );
         }
+        // The agent deny goes first, as in Python.
+        for text in [
+            "Set-MpPreference -MAPSReporting 0; freefall run --live --yes-live x",
+            "sc stop WinDefend && freefall run --yes-live x",
+        ] {
+            let v = win.rule_check(&typed(text), &[]).unwrap();
+            assert_eq!(
+                (v.action, v.reason.as_str()),
+                (Action::Deny, "starts another Freefall agent with its checks off"),
+                "{text}"
+            );
+        }
+        // A Defender change asks before an agent command that only asks.
+        let v = win
+            .rule_check(&typed("sc stop WinDefend && freefall run --text hi"), &[])
+            .unwrap();
+        assert_eq!((v.action, v.reason.as_str()), (Action::Confirm, DEFENDER_REASON));
     }
 
     /// $'...' inside $(...), `...`, ${...} and here-documents, wherever they
