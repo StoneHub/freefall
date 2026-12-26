@@ -239,8 +239,10 @@ def test_only_irreversible_actions_ask():
     gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
     for line in ("press cmd+q", "press cmd+w"):
         assert run(gate.check(parse_line(line))).action == "confirm", line
+    # The Force Quit window: refused unless the user's request names it
+    # (tests/test_system_items_ask.py).
+    assert run(gate.check(parse_line("press cmd+option+escape"))).action == "deny"
     for line in (
-        "press cmd+option+escape",
         "press cmd+v",
         "drag 1 2 3 4",
         "hold cmd",

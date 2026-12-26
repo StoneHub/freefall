@@ -213,6 +213,12 @@ public final class ClientSession {
     var lastFocus: (role: String, title: String, context: String)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastRanCmd: String?  // cmd_id of the last command this client finished
+    var lastFinishedAt: Double?  // session clock, when `lastRanCmd` finished
+    /// The container (sheet, dialog, menu, popover, window) of each focus
+    /// read, so Return and Space are refused when focus moved into a new one
+    /// after the gate read it (`FocusGuard`). The reader is replaced in tests.
+    var focusGuard = FocusGuard<AXContainer>()
+    var readFocusContainer: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusContainer(of: $0) }
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
@@ -1158,12 +1164,16 @@ public final class ClientSession {
             readingFocus = true
             let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
             let after = lastRanCmd
+            let readContainer = readFocusContainer
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
+                let container = readContainer(app)
                 DispatchQueue.main.async {
-                    self?.lastFocus = f
-                    self?.lastFocusAfter = after
-                    self?.readingFocus = false
+                    guard let self else { return }
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
+                    self.focusGuard.record(container, at: self.clock.now())
+                    self.readingFocus = false
                 }
             }
         }
@@ -1964,15 +1974,53 @@ public final class ClientSession {
             let g = m.toGlobal(Double(pt.x), Double(pt.y))
             o.model.fly(to: CGPoint(x: g.x, y: g.y))
         }
+        let recheck = focusCheck(cmd, command, backend: backend)
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            // Return or Space: re-read focus right before posting. In a new
+            // sheet, dialog or window since the gate's read: post nothing.
+            if let check = recheck, !check.allowsNow() {
+                let refused = Self.focusMoved()
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, refused)
+                }
+                return
+            }
             let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
             }
         }
+    }
+
+    /// The focus check before a Return or Space line posts (`FocusGuard`),
+    /// taken on the main thread: the app to re-read, and the focus reads the
+    /// gate could have used, from the last one before the line's frame (else
+    /// before the previous command finished). nil for other lines, and for
+    /// dry-run, which posts nothing.
+    struct FocusCheck {
+        let app: NSRunningApplication?
+        let guardReads: FocusGuard<AXContainer>
+        let since: Double
+        let read: (NSRunningApplication?) -> AXContainer?
+        /// Reads focus now (call it on the executor queue) and compares.
+        func allowsNow() -> Bool { guardReads.allows(read(app), since: since) }
+    }
+
+    func focusCheck(_ cmd: WireCommand, _ command: Command, backend: Executor) -> FocusCheck? {
+        guard FocusGuard<AXContainer>.guards(command), backend !== simulation, backend.mode != .dryRun else { return nil }
+        let frameTime = cmd.frame_seq.flatMap { seq in history.entries.last(where: { $0.seq == seq })?.ts }
+        return FocusCheck(app: AXSearch.app(target: config.targetApp, bound: capturer?.bound), guardReads: focusGuard,
+                          since: frameTime ?? lastFinishedAt ?? -Double.infinity, read: readFocusContainer)
+    }
+
+    static func focusMoved() -> ExecOutcome {
+        var out = ExecOutcome(ok: false, error: "stale_target", via: "none")
+        out.localNote = "focus moved to a new sheet, dialog or window; nothing pressed"
+        return out
     }
 
     /// What the brain gets for one command: `error` and `observed` only,
@@ -2020,6 +2068,7 @@ public final class ClientSession {
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
+        lastFinishedAt = clock.now()
         // The state goes out before the result, so the next turn never plans
         // on the app that was in front before this command.
         if !busy { publishState(force: true) }
