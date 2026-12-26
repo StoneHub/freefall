@@ -66,10 +66,10 @@ def test_a_drawing_path_in_the_prompt_parses_and_runs_as_a_drag():
 # ---------------------------------------------------------------- turn limit
 
 
-def test_drive_gets_ten_turns_and_other_modes_keep_six():
+def test_drive_gets_fifteen_turns_and_other_modes_keep_six():
     cfg = Config()
-    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 10)
-    assert cfg.turns_for("drive") == 10
+    assert (DEFAULT_MAX_TURNS, DRIVE_MAX_TURNS) == (6, 15)
+    assert cfg.turns_for("drive") == 15
     for mode in ("dry-run", "background", "guide"):
         assert cfg.turns_for(mode) == 6
 
