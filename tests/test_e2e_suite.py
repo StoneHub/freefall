@@ -451,6 +451,11 @@ def test_tart_clones_of_one_runner_share_one_hardware_address():
     assert len(a.split(":")) == 6 and first & 0x02 and not first & 0x01  # locally administered, unicast
 
 
+def test_the_vms_brain_gets_only_the_model_servers_address_from_the_environment():
+    env = {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:1/v1", "FREEFALL_HOST": "x", "HOME": "/h"}
+    assert runner.base_urls(env) == {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:1/v1"}
+
+
 def test_tart_via_app_starts_the_brain_with_the_key_on_stdin_only(tmp_path):
     fake = FakeRunner({"ip freefall-e2e-case": tart.Completed(0, "192.168.64.7\n")})
     fed, spawned = [], []

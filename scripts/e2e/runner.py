@@ -724,6 +724,13 @@ def clean_env(env=None, stash: dict | None = None) -> list[str]:
     return gone
 
 
+def base_urls(env) -> dict[str, str]:
+    """The model servers' addresses this run was started with
+    (FREEFALL_<VENDOR>_BASE_URL), for the VM's brain: with --host-port, a
+    server on this Mac keeps its address there."""
+    return {k: v for k, v in env.items() if k.startswith("FREEFALL_") and k.endswith("_BASE_URL")}
+
+
 ROW_FIELDS = ("id", "passed", "checks", "planner", "decider", "machine_id", "via", "commit", "command")
 
 
@@ -832,7 +839,7 @@ def main(argv: list[str] | None = None) -> int:
         key = Path(args.ssh_key) if args.ssh_key else SSH_KEY
         # As the local backend: the keys this run was started with reach only
         # the VM's brain, and only when Freefall may act (--live).
-        env = dict(keys) if args.live else {}
+        env = {**keys, **base_urls(os.environ)} if args.live else {}
         if args.decider:
             env["FREEFALL_DECIDER"] = args.decider
         vm_backend = TartVM(
