@@ -303,3 +303,113 @@ def test_live_draw_smiley_face_and_spend_chart_with_stats():
             await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_copy_screen_takes_the_whole_frame():
+    # Live may not write pixel coordinates, so `copy X Y W H` was out of its
+    # reach and it told the user it cannot take screenshots.
+    async def run():
+        s = _session()
+        sent: list[str] = []
+
+        async def live_act(lines):
+            sent.extend(lines)
+            return [f"{line} (ok)" for line in lines]
+
+        s.live_act = live_act
+        await s.live_start()
+        try:
+            res = await s.live.tool_act(["copy screen", "Copy the whole screen", 'type "copy screen"'])
+            assert res["ok"] is True, res
+            assert sent == ["copy 0 0 1280 831", "copy 0 0 1280 831", 'type "copy screen"']
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_live_prompt_says_it_can_take_screenshots():
+    from freefall.live.agent import LIVE_PROMPT, TOOLS
+
+    assert "copy screen" in LIVE_PROMPT
+    assert "Never tell the user you cannot" in LIVE_PROMPT
+    assert "copy screen" in next(t for t in TOOLS if t.name == "act").description
+
+
+def test_log_keeps_words_never_marked_final_and_cut_off_replies():
+    from freefall.live.base import LiveEvent
+
+    async def run():
+        s = _session()
+        logged: list[dict] = []
+        await s.live_start()
+        a = s.live
+        a._log = lambda type_, **f: logged.append(dict(f, type=type_))
+        try:
+            for ev in (
+                LiveEvent("activity", active=True),
+                LiveEvent("transcript_in", text="my key is sk-test"),
+                LiveEvent("transcript_out", text="I can't"),
+                LiveEvent("interrupted"),
+                LiveEvent("transcript_in", text="secret123456"),
+                LiveEvent("activity", active=True),
+                LiveEvent("transcript_in", text="open mail", final=True),
+                LiveEvent("activity", active=True),
+                LiveEvent("transcript_in", text="thanks"),
+            ):
+                await a._on_event(ev)
+        finally:
+            await s.live_stop()
+        return [r for r in logged if r["type"] == "live_transcript"]
+
+    said = asyncio.run(run())
+    assert [r["role"] for r in said] == ["agent", "user", "user", "user"]
+    assert said[0]["text"] == "I can't" and said[0]["interrupted"] is True
+    assert "sk-test" not in said[1]["text"] and "secret123456" not in said[1]["text"]
+    assert [r["text"] for r in said[2:]] == ["open mail", "thanks"]
+
+
+def test_the_same_type_call_right_after_it_ran_does_not_type_twice():
+    from freefall.live.agent import REPEAT_S
+    from freefall.live.base import LiveEvent
+
+    async def run():
+        s = _session()
+        sent: list[str] = []
+
+        async def live_act(lines):
+            sent.extend(lines)
+            return [f"{line} ({'denied: no' if 'bad' in line else 'ok'})" for line in lines]
+
+        s.live_act = live_act
+        await s.live_start()
+        a = s.live
+        try:
+            both = await asyncio.gather(a.tool_act(['type "hi"']), a.tool_act(['type "hi"']))
+            assert [r["ok"] for r in both] == [True, True]
+            assert "already done" in both[1]["note"]
+            assert sent == ['type "hi"']
+
+            await a.tool_act(["press tab"])  # another field: the same text is meant
+            await a.tool_act(['type "hi"'])
+            assert sent == ['type "hi"', "press tab", 'type "hi"']
+
+            await a._on_event(LiveEvent("activity", active=True))  # "again"
+            await a.tool_act(['type "hi"'])
+            assert sent.count('type "hi"') == 3
+
+            a.last_act_t -= REPEAT_S
+            await a.tool_act(['type "hi"'])
+            assert sent.count('type "hi"') == 4
+
+            sent.clear()
+            for _ in range(2):  # keys repeat on purpose; a line that failed may be tried again
+                await a.tool_act(["press down"])
+                await a.tool_act(["press down"])
+                await a.tool_act(['type "bad"'])
+                await a.tool_act(['type "bad"'])
+            assert sent.count("press down") == 4 and sent.count('type "bad"') == 4
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
