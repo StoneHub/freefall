@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import shlex
@@ -1103,6 +1104,36 @@ def test_only_the_final_answer_counts():
     p = record.parse(events)
     assert p["answer"] == "I checked config.json"  # the say and the earlier done do not count
     assert "8000" not in p["answer"]
+
+
+def test_the_answer_card_counts_when_done_follows_it():
+    text = 'answer "Your dentist appointment is on Monday at 3:00 PM."\ndone "Answered."'
+    events = [
+        {"t": 0.0, "type": "task"},
+        {"t": 0.1, "type": "turn_done", "turn": 1, "text": text},
+        {"t": 0.2, "type": "run_done", "status": "done", "summary": "Answered."},
+    ]
+    assert record.parse(events)["answer"] == "Your dentist appointment is on Monday at 3:00 PM. Answered."
+
+
+def test_a_typed_word_in_the_answer_is_read_from_the_trace(tmp_path, monkeypatch):
+    from freefall import telemetry, typed_text
+    from freefall.clock import SessionClock
+
+    path = Path(__file__).parent / "e2e_macos" / "helpers" / "brain_trace.py"
+    spec = importlib.util.spec_from_file_location("brain_trace", path)
+    bt = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bt)
+    monkeypatch.setattr(telemetry.Telemetry, "event", bt.log_event)
+    typed_text.remember("renew passport")
+    tel = telemetry.Telemetry(tmp_path, SessionClock(), session_id="s")
+    tel.event("turn_done", turn=1, text='answer "1. renew passport"\ndone "Added renew passport."')
+    tel.event("run_done", status="done", summary="Added renew passport.")
+    tel.close()
+    typed_text.forget_all()
+    log = (tmp_path / "s.jsonl").read_text()
+    assert "renew passport" not in log  # the log itself stays masked
+    assert record.parse(record.read_jsonl(log))["answer"] == "1. renew passport Added renew passport."
 
 
 # ------------------------------------------------------------------ the CLI

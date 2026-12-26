@@ -20,6 +20,11 @@ typed-text scrubbing) also gets:
 - `trace_gate_ask`: each gate question sent to the app: line, reason, focused
   role, whether it was approved (`ok`) and whether it was one of the case's
   `expected_asks`.
+- `trace_shown`: what the agent wrote or summed up (turn_done's text, run_done's
+  and list_done's summary) as the user saw it, as character codes: the log
+  itself masks every typed word, also in an answer, and a check that the
+  answer names what was typed could never pass. Test VM only: all its data is
+  the suite's own.
 
 Nothing changes what the brain decides, with one exception: a question the
 current case lists in `expected_asks` is answered yes (below). A trace error
@@ -36,6 +41,7 @@ import time
 from pathlib import Path
 
 from freefall import cli
+from freefall import telemetry as telemetry_mod
 from freefall.safety import gate as gate_mod
 from freefall.server import dispatch as dispatch_mod
 from freefall.server import session as session_mod
@@ -244,7 +250,19 @@ async def request(self, key, kind, timeout, **data):
     return await _request(self, key, kind, timeout, **data)
 
 
+SHOWN = {"turn_done": "text", "run_done": "summary", "list_done": "summary"}
+_log_event = telemetry_mod.Telemetry.event
+
+
+def log_event(self, type_, **fields):
+    _log_event(self, type_, **fields)
+    text = fields.get(SHOWN.get(type_, ""))
+    if isinstance(text, str) and text:
+        _log_event(self, "trace_shown", of=type_, chars=[ord(c) for c in text])
+
+
 def install() -> None:
+    telemetry_mod.Telemetry.event = log_event
     session_mod.Session.receive = receive
     session_mod.Session.request = request
     gate_mod.SafetyGate.assess = assess
