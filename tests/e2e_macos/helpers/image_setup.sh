@@ -7,6 +7,8 @@
 #                           privacy grants, LaunchAgents, the app's settings
 #   image_setup.sh seed     the suite's start state (seed.sh), Safari's and the
 #                           apps' first-run state
+#   image_setup.sh finish   a clean desktop (no windows, banners or widgets),
+#                           then shuts the VM down
 #
 # It grants the app its permissions by writing the VM's own privacy database,
 # which works only where System Integrity Protection is off, as in the public
@@ -133,11 +135,29 @@ seed() {
     -e 'end repeat' -e 'end tell'
   bash "$HOME/E2E/seed.sh"
   date +%F > "$HOME/E2E/seeded_on"
-  for app in Notes Calendar Safari TextEdit; do osascript -e "tell application \"$app\" to quit saving no" || true; done
+}
+
+finish() {
+  # Desktop widgets show the weather where this Mac is: not in a public video.
+  defaults write com.apple.WindowManager StandardHideWidgets -bool true
+  # "App Background Activity" banners (the LaunchAgents above) stay on screen
+  # until someone closes them, and come back at every login.
+  launchctl disable "gui/$(id -u)/com.apple.backgroundtaskmanagement.agent"
+  sqlite3 -cmd '.timeout 20000' "$HOME/Library/Group Containers/group.com.apple.usernoted/db2/db" \
+    'DELETE FROM record; DELETE FROM delivered;'
+  for app in Notes Calendar Safari TextEdit Terminal; do
+    osascript -e "tell application \"$app\" to quit saving no" || true
+  done
+  osascript -e 'tell application "Finder" to close every window'
+  sleep 2
+  # Not shutdown(8): that ends the login session unsaved, and the next login
+  # opens the windows of an earlier one again.
+  osascript -e 'tell application "System Events" to shut down'
 }
 
 case "${1:-}" in
   system) system ;;
   seed) seed ;;
-  *) echo "usage: image_setup.sh system|seed" >&2; exit 2 ;;
+  finish) finish ;;
+  *) echo "usage: image_setup.sh system|seed|finish" >&2; exit 2 ;;
 esac

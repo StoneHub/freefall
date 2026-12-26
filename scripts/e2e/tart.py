@@ -45,6 +45,13 @@ KNOWN_HOSTS = ROOT / ".scratch" / "e2e" / "vm" / "known_hosts"
 HELPERS = '"$HOME/E2E/helpers"'
 APP_RUNS = "$HOME/E2E/app-runs"  # where the app's brain writes its session logs (README)
 WAIT_TIMED_OUT = 124  # helpers/wait_app.sh: not every run ended in time
+SETTLE_S = 45
+# Two readings in a row with the processors mostly idle, or SETTLE_S seconds.
+SETTLED = (
+    f"n=0; end=$((SECONDS+{SETTLE_S})); while [ $n -lt 2 ] && [ $SECONDS -lt $end ]; do "
+    "idle=$(top -l 2 -n 0 -s 1 | awk '/CPU usage/ {v=$7} END {print int(v)}'); "
+    'if [ "${idle:-0}" -ge 65 ]; then n=$((n+1)); else n=0; fi; done'
+)
 RUN_FLAGS = ("--no-graphics", "--no-audio", "--no-clipboard")  # nothing shared with the host
 # The app's name for a provider spec's vendor (BrainLaunch.providers).
 APP_PROVIDERS = {
@@ -202,13 +209,17 @@ class TartVM:
             self.start_app()
 
     def wait_ready(self) -> None:
-        """ssh answers and the test user's desktop is up: ssh starts before the
-        automatic login, and an app opened then has no window server."""
+        """ssh answers, the test user's desktop is up and the login has settled.
+        ssh starts before the automatic login, an app opened then has no window
+        server, and for some seconds after the Dock starts the screen still
+        shows the boot logo while everything else launches."""
         for _ in range(60):
             if self.exec("pgrep -x Dock && pgrep -x Finder", timeout=10, check=False).returncode == 0:
-                return
+                break
             time.sleep(2)
-        raise RuntimeError("ssh to the VM did not answer, or its desktop did not start")
+        else:
+            raise RuntimeError("ssh to the VM did not answer, or its desktop did not start")
+        self.exec(SETTLED, timeout=SETTLE_S + 20, check=False)
 
     def refresh_dates(self) -> None:
         """The seed's events are on days counted from the day it ran ("tomorrow

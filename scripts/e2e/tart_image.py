@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ssh-key", type=Path, default=SSH_KEY)
     p.add_argument("--tart", default="tart")
     p.add_argument("--display", default="1440x900")
+    p.add_argument("--cpu", type=int, default=6)
     p.add_argument("--update", action="store_true", help="only copy the files into an existing base again, no setup")
     args = p.parse_args(argv)
     vm = TartVM(
@@ -111,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.base not in names:
         say(f"cloning {args.source}")
         sh([args.tart, "clone", args.source, args.base])
-        sh([args.tart, "set", args.base, "--display", args.display])
+        sh([args.tart, "set", args.base, "--display", args.display, "--cpu", str(args.cpu)])
     say("booting")
     boot(vm, make_key(args.ssh_key))
     try:
@@ -121,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
             for stage in ("system", "seed"):
                 say(f"image_setup.sh {stage}")
                 print(vm.exec(f"bash ~/E2E/helpers/image_setup.sh {stage}", timeout=1800).stdout)
-        vm.exec("sync; sudo shutdown -h now", check=False)
+        vm.exec("bash ~/E2E/helpers/image_setup.sh finish")
         vm.wait_stopped()
         say(f"{args.base} is ready")
     finally:
