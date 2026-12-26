@@ -1531,7 +1531,7 @@ public final class Executor {
         // so the brain can check it is in front under a translated name. In
         // Drive the next keys go to it, so there it has to be in front.
         if mode == .background, forward, case .app(let path) = target, let pid = runningPID(path),
-           let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
+           let app = NSRunningApplication(processIdentifier: pid), Self.isApp(app.bundleURL, at: path) {
             observed["opened_app"] = app.localizedName
         }
         if mode == .drive, case .app(let path) = target {
@@ -1546,7 +1546,7 @@ public final class Executor {
                     return ExecOutcome(ok: false, error: "open_not_frontmost: \(name) did not come to front", via: "workspace")
                 }
             }
-            if let app = NSRunningApplication(processIdentifier: pid), app.bundleURL?.path == path {
+            if let app = NSRunningApplication(processIdentifier: pid), Self.isApp(app.bundleURL, at: path) {
                 observed["opened_app"] = app.localizedName
             }
         }
@@ -1583,10 +1583,31 @@ public final class Executor {
 
     /// The running process for an app bundle path. Replaceable in tests.
     public var runningPID: (String) -> pid_t? = { path in
-        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
-        return NSWorkspace.shared.runningApplications.first {
-            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == url
-        }?.processIdentifier
+        pickPID(path, front: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                NSWorkspace.shared.runningApplications.map { ($0.bundleURL, $0.processIdentifier) })
+    }
+
+    /// Which running copy of the app at `path` counts: the one in front, else
+    /// one at that very path, else the only one a link leads to. Several copies
+    /// behind a link and none in front is nil: which app gets the next key must
+    /// not depend on the order macOS lists them in.
+    static func pickPID(_ path: String, front: pid_t?, _ apps: [(bundle: URL?, pid: pid_t)]) -> pid_t? {
+        let copies = apps.filter { isApp($0.bundle, at: path) }
+        if let front, copies.contains(where: { $0.pid == front }) { return front }
+        let exact = URL(fileURLWithPath: path).standardizedFileURL.path
+        if let there = copies.first(where: { $0.bundle?.standardizedFileURL.path == exact }) { return there.pid }
+        return copies.count == 1 ? copies[0].pid : nil
+    }
+
+    /// True when a running app's bundle is the one at `path`, links followed.
+    /// Safari is a link: /Applications/Safari.app points into a system volume,
+    /// where the running app says it is. Compared as text: two URLs of one
+    /// folder differ when only one ends in a slash, so `open "Safari"` never
+    /// found the Safari it had just opened.
+    static func isApp(_ running: URL?, at path: String) -> Bool {
+        func real(_ url: URL) -> String { url.resolvingSymlinksInPath().standardizedFileURL.path }
+        guard let running else { return false }
+        return real(running) == real(URL(fileURLWithPath: path))
     }
 
     /// The app a Background `open` launched that was not in the running list

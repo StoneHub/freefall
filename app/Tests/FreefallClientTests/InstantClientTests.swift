@@ -263,6 +263,31 @@ import Testing
         #expect(wire?.image?.png == "iVBORw0KGgo=" && wire?.image?.width == 30)
     }
 
+    /// Safari's own shape: the path `open` resolves is a link to the folder the
+    /// running app reports, by way of a second link.
+    @Test func aRunningAppIsFoundThroughALinkToItsBundle() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("open-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: dir) }
+        let real = dir.appendingPathComponent("Volumes/App/Browser.app", isDirectory: true)
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir.appendingPathComponent("Volumes/App/Other.app"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dir.path + "/Cryptex", withDestinationPath: "Volumes/App")
+        try fm.createSymbolicLink(atPath: dir.path + "/Browser.app", withDestinationPath: "Cryptex/Browser.app")
+        for running in [real, URL(fileURLWithPath: real.path, isDirectory: false)] {
+            #expect(Executor.isApp(running, at: dir.path + "/Browser.app"))
+            #expect(Executor.isApp(running, at: real.path))
+            #expect(!Executor.isApp(running, at: dir.path + "/Volumes/App/Other.app"))
+        }
+        #expect(!Executor.isApp(nil, at: real.path))
+        let link = dir.path + "/Browser.app", other = dir.appendingPathComponent("Volumes/App/Other.app")
+        #expect(Executor.pickPID(link, front: 9, [(other, 9), (real, 7)]) == 7)
+        // Several copies: the one in front, and none when no copy is in front.
+        #expect(Executor.pickPID(link, front: 8, [(real, 7), (real, 8), (other, 9)]) == 8)
+        #expect(Executor.pickPID(link, front: 9, [(real, 7), (real, 8), (other, 9)]) == nil)
+        #expect(Executor.pickPID(real.path, front: 9, [(real, 7), (real, 8), (other, 9)]) == 7)
+    }
+
     @Test func aTargetAppSessionOpensOnlyItsTarget() {
         let opens = Opens()
         let e = executor(.drive, target: "FixtureApp", opens: opens)
