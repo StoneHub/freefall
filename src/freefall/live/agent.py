@@ -49,14 +49,20 @@ LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {
 }. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 {_DEFAULT_TURN}
+You can switch apps, type into any app and take screenshots, all with act. Never tell the user you cannot do something on this computer before you have tried it with act or task; if a try fails, say what failed.
+An ok result means the line ran, even when the newest frame does not show it yet.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    click @"target" right    double @"target"    drag @"from" @"to"
     move @"target"     scroll @"target" 0 5     open "App Name"     open "https://..."
     type "text"        press enter              press {_MOD}+a       wait 300
+    copy screen        (takes a screenshot: a picture of the whole screen goes to the clipboard)
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
-  To fill a field: click @"the field", then type "text", then press enter if it should submit.{
+  To fill a field: click @"the field", then type "text", then press enter if it should submit.
+  To put a screenshot in a chat or document: copy screen, then open the app if it is not in front, click @"the message box", press {
+    _MOD
+}+v. Press enter only if the user asked to send it.{
     ""
     if sys.platform == "win32"
     else '''
@@ -133,7 +139,7 @@ TOOLS = [
     ToolSpec(
         "act",
         'Run Freefall command lines in order (click @"target", click @"target" right, drag @"from" @"to", '
-        'type "text", press KEY, scroll, wait, open "https://..."; on a Mac open "App Name" '
+        'type "text", press KEY, scroll, wait, copy screen to take a screenshot, open "https://..."; on a Mac open "App Name" '
         'to launch or switch apps). Use @"description" or a find ref instead of coordinates.',
         {
             "type": "object",
@@ -234,6 +240,19 @@ REF = re.compile(r'(?:(?<=^)|(?<=[\s(,]))@(?:"([^"]+)"|\'([^\']+)\'|(t\d+)\b)')
 # word right after it: `point "instruction"` is text and stays verbatim.
 REF_VERBS = POINTER | {"point"}
 RAW_TOLERANCE_PX = 16
+# The live model often sends the same call again as soon as it hears the first
+# one ran, before a frame shows it: the text was then typed twice. A batch with
+# one of these verbs, same as the one that just ran, is not run again until the
+# user speaks or REPEAT_S passes. Keys and scrolls repeat on purpose.
+REPEAT_VERBS = frozenset({"type", "open", "copy"})
+REPEAT_S = 6.0
+ALREADY_RAN = (
+    "already done: this same call ran a moment ago, so it was not run again. "
+    "To repeat it on purpose, put the line twice in one call"
+)
+# Live gives no pixel coordinates, so `copy X Y W H` is out of its reach: this
+# form takes the whole newest frame.
+COPY_SCREEN = re.compile(r"^\s*copy\s+(?:the\s+)?(?:(?:whole|full|entire)\s+)?screen\s*$", re.I)
 
 
 @dataclass
@@ -470,8 +489,10 @@ class LiveAgent:
         self._draw_group_seq = 0
         self._draw_kept_undo: list[tuple[set[str], int, dict[str, tuple[set[str], int]]]] = []
         self.last_act_t: float | None = None
+        self._last_batch: tuple[str, ...] = ()  # the last act batch that ran whole, until the user speaks
         self.agent_text = ""
         self.user_text = ""
+        self._heard_t = 0.0  # when the first words of user_text came
         self.closed = False
         self._started = False
         self._ended_logged = False
@@ -519,6 +540,14 @@ class LiveAgent:
         except OSError:
             pass
 
+    def _log_heard(self) -> None:
+        """Log an utterance that is over, once and whole (redact() misses a
+        secret split over two records). gemini-live-1 never marks one final:
+        it is over when the next one starts or the session ends."""
+        text, self.user_text = self.user_text, ""
+        if text.strip():
+            self._log("live_transcript", role="user", text=redact(text[-400:]), heard_t=round(self._heard_t, 3))
+
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
         prompt = LIVE_PROMPT
@@ -539,6 +568,8 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
+        if self._started and not self._ended_logged:
+            self._log_heard()
         self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
@@ -814,20 +845,22 @@ class LiveAgent:
             text = (self.user_text + ev.text) if not ev.final else ev.text
             # A final transcript is the whole utterance, so the next partial
             # starts a new caption, even with no speech start in between.
-            self.user_text = "" if ev.final else text
+            if not self.user_text:
+                self._heard_t = s.clock.now()
+            self.user_text = text
             verdict = self.echo.verdict(ev.text, s.clock.now()) if ev.final else "user"
             if verdict == "echo":
+                self.user_text = ""  # Freefall's own voice, not the user's words
                 await self._heard_echo(ev.text)
                 return
             if ev.final:
                 self.echo_turn = False
+                self._log_heard()
             self.trace.append({"t": round(s.clock.now(), 3), "user": text[-200:]})
             await s.emit("live.transcript", role="user", text=text[-400:], final=ev.final)
             if verdict == "tail":
                 await self._held_tail(ev.text)
             if ev.final:
-                if text.strip():
-                    self._log("live_transcript", role="user", text=redact(text[-400:]))
                 # The whole utterance, or its last piece ("wait, " + "stop"): a
                 # backend that sends the utterance in pieces gives it as args["last"].
                 if self.duplex and (is_stop(ev.text) or is_stop(ev.args.get("last") or "")):
@@ -848,7 +881,8 @@ class LiveAgent:
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
-                self.user_text = ""
+                self._log_heard()
+                self._last_batch = ()
                 self.echo_turn = False
                 self.speech_start_t = s.clock.now()
                 if self.duplex:
@@ -861,6 +895,8 @@ class LiveAgent:
             # after a barge-in: the speech that cut it may be that echo.
             self.echo.note(self.agent_text, s.clock.now(), played=self._reply_played)
             self._reply_played = False
+            if self.agent_text.strip():
+                self._log("live_transcript", role="agent", text=redact(self.agent_text[-400:]), interrupted=True)
             self.agent_text = ""
             self.playing_until = NOT_PLAYING
             self.metrics.interrupts += 1
@@ -1149,6 +1185,8 @@ class LiveAgent:
             parts.append(resolved[pos:])
             resolved = "".join(parts)
         frame = self.s.ring.newest()
+        if frame and COPY_SCREEN.match(resolved):
+            resolved = f"copy 0 0 {frame.width} {frame.height}"
         p = parse_line(resolved, width=frame.width if frame else None, height=frame.height if frame else None)
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
@@ -1193,6 +1231,9 @@ class LiveAgent:
         async with self.act_lock:
             if self.denials != denials:
                 return {"ok": False, "done": done, "error": QUEUED_AFTER_DENY}
+            if batch == self._last_batch and self.s.clock.now() - (self.last_act_t or 0.0) < REPEAT_S:
+                return {"ok": True, "done": done, "note": ALREADY_RAN}
+            self._last_batch = ()
             # One turn for the whole batch: a typed request, an instant
             # command or a delegated task cannot start between two lines
             # (while the next target is looked up) and act in the middle.
@@ -1222,6 +1263,8 @@ class LiveAgent:
                         if targets:
                             res["targets"] = targets
                         return res
+        if any((m := _VERB.match(l)) and m.group(1).lower() in REPEAT_VERBS for l in batch):
+            self._last_batch = batch
         res = {"ok": True, "done": done}
         if targets:
             res["targets"] = targets
