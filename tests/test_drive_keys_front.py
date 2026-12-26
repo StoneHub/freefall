@@ -316,3 +316,51 @@ def test_a_click_refused_as_stale_did_not_move_focus(monkeypatch):
             return (await next_line(ws))["line"]
 
     assert asyncio.run(run()) == 'type "hello"'
+
+
+async def typed_after_click(monkeypatch, wait, create=None, **result):
+    """The next line the client gets after `click 10 10` ends with `result`,
+    or None when none came in `wait` seconds, while no new front-app report
+    arrives; then the line it gets once one does."""
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, [["click 10 10"], ['type "hello"'], ['done "end"']], [])
+    async with client("drive", platform="macos", drive_consent=True, **(create or {})) as (ws, s):
+        s.cfg.provider = "openrouter:test/planner"
+        s.cfg.max_turns = 3
+        await send(ws, "client.state", held=[], frontmost_app="Notes")
+        await send(ws, "input.text.append", text="type hello in Notes")
+        c = await next_line(ws)
+        assert c["line"] == "click 10 10"
+        await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, **result)])
+        line = asyncio.create_task(next_line(ws))
+        for seq, color in ((18, "gray"), (19, "white")):
+            await asyncio.sleep(0.2)
+            await ws.send(frame(seq=seq, color=color))
+            await send(ws, "media.frame.meta", seq=seq, display=7)
+        await asyncio.wait({line}, timeout=wait)
+        before = line.result()["line"] if line.done() else None
+        await front(ws, "Notes")
+        return before, (await line)["line"]
+
+
+def test_a_click_refused_as_stale_did_not_move_focus(monkeypatch):
+    # The client refuses a stale click before posting it and, with nothing
+    # changed, sends no new report. The next type must not wait for one.
+    before, _ = asyncio.run(typed_after_click(monkeypatch, 5, ok=False, error="stale_target"))
+    assert before == 'type "hello"'
+
+
+def test_a_type_after_a_delivered_click_still_waits_for_the_front_app_report(monkeypatch):
+    # The safe direction: a click that reached the screen may have brought
+    # another app forward, so the type goes out only after a new report.
+    before, after = asyncio.run(typed_after_click(monkeypatch, 2, ok=True))
+    assert (before, after) == (None, 'type "hello"')
+
+
+def test_a_stale_click_in_private_drive_still_waits_for_the_front_app_report(monkeypatch):
+    # There the client brings the shared app forward first and only then finds
+    # another window under the pointer: the front app may have changed.
+    shared = dict(target_app="Notes", capture="app")
+    result = dict(ok=False, error="stale_target")
+    before, after = asyncio.run(typed_after_click(monkeypatch, 0.6, create=shared, **result))
+    assert (before, after) == (None, 'type "hello"')
