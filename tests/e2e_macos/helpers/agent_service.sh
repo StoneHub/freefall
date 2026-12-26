@@ -1,6 +1,6 @@
 #!/bin/bash
 # The agent service in the VM's GUI session (a LaunchAgent of the test user,
-# README "The agent in the VM"). Takes requests from ~/E2E/spool:
+# README "The macOS VM"). Takes requests from ~/E2E/spool:
 #
 #   live, dry-run  Freefall's CLI on the VM's own screen, one at a time. A
 #                  confirmation is never answered (stdin is closed), so the

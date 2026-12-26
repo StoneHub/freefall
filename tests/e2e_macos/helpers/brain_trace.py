@@ -1,4 +1,4 @@
-"""The app's brain with a gate and focus trace, for the e2e local backend only.
+"""The app's brain with a gate and focus trace, for the e2e local and tart backends only.
 
     python brain_trace.py serve --runs-dir DIR     (scripts/e2e_suite.py --backend local --trace-gate)
 
@@ -297,7 +297,7 @@ def main(argv: list[str], marker: Path = MARKER) -> int:
     if not is_test_vm(marker):
         print(
             f"brain_trace.py: refusing to run: {marker} is missing, so this is not the Freefall e2e test VM "
-            "(tests/e2e_macos/README.md, The agent in the VM)",
+            "(tests/e2e_macos/README.md, The macOS VM)",
             file=sys.stderr,
         )
         return 3

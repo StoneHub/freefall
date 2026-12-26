@@ -15,7 +15,7 @@ shell, with the same helpers as the Tart image (tests/e2e_macos/helpers):
 
 It types and clicks as the logged-in user and rewrites that user's files, so
 it refuses to start on any machine without the test VM marker
-(/etc/freefall-e2e-vm, README "The agent in the VM"), which no host has.
+(/etc/freefall-e2e-vm, README "The macOS VM"), which no host has.
 
 API keys reach only the processes started here, through their environment:
 the runner passes the keys it was started with (and nothing else) to the
@@ -93,7 +93,7 @@ class LocalMac(TartVM):
         if not is_test_vm(self.marker):
             raise NotTestVM(
                 f"refusing to run: {self.marker} is missing, so this is not the Freefall e2e test VM "
-                "(tests/e2e_macos/README.md, The agent in the VM)"
+                "(tests/e2e_macos/README.md, The macOS VM)"
             )
         if not self.python:
             self.python = str(self.home / "freefall" / ".venv" / "bin" / "python")

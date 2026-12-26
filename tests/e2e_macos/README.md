@@ -448,8 +448,9 @@ hash before unpacking; install only that version. Licence: Fair Source
 (FSL-1.1-ALv2); internal use, which includes testing our own app, is a
 permitted purpose. macOS's licence allows macOS guests on Apple hardware.
 
-Disk: the public macOS 27 image is a 34 GB download and takes 40 GB unpacked. The base VM and the clones share its blocks (APFS clones), so
-together they add a few GB. Keep 60 GB free on the host.
+Disk: the public macOS 27 image is a 34 GB download and takes 40 GB unpacked.
+The base VM and the clones share its blocks (APFS clones), so together they
+add a few GB. Keep 60 GB free on the host.
 
 ### Building the base image (once)
 
