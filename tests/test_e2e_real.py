@@ -176,6 +176,15 @@ def test_a_reload_counted_three_times_still_passes(tmp_path):
     assert "-ge 2" in real_words.guest_command("windows", node, "check")
 
 
+def test_screen_values_are_read_from_a_fetched_list():
+    # macOS 27: `repeat with e in (entire contents of front window)` walks nothing,
+    # so Calculator showing 7 and a scrolled document both failed their checks.
+    for word in ({"ax_value": {"app": "Calculator", "text": "7"}}, {"ax_scrolled": {"app": "TextEdit"}}):
+        command = vocab.guest_check(word)
+        assert "in (entire contents" not in command
+        assert command.index("set els to entire contents of front window") < command.index("repeat with e in els")
+
+
 def test_mac_commands_for_the_new_words():
     ax = vocab.guest_check({"ax_value": {"app": "Calculator", "text": "7"}})
     assert 'process "Calculator"' in ax and "grep -qxF -- 7" in ax  # 77 is not 7

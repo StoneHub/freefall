@@ -263,7 +263,8 @@ def _mac_ax_values(app: str) -> str:
     script = osascript(
         'set out to ""',
         f'tell application "System Events" to tell process {applescript_str(vocab.app_name(app))}',
-        "repeat with e in (entire contents of front window)",
+        "set els to entire contents of front window",  # macOS 27 walks no list that is not fetched first
+        "repeat with e in els",
         "try",
         "set v to value of e",
         "if v is not missing value then set out to out & (v as text) & linefeed",
@@ -284,7 +285,8 @@ def _mac_ax_scrolled(p) -> str:
     return is_true(
         osascript(
             f'tell application "System Events" to tell process {applescript_str(vocab.app_name(p["app"]))}',
-            "repeat with e in (entire contents of front window)",
+            "set els to entire contents of front window",
+            "repeat with e in els",
             "try",
             'if role of e is "AXScrollBar" then',
             'if value of attribute "AXOrientation" of e is "AXVerticalOrientation" then',
