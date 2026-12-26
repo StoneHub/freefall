@@ -293,6 +293,25 @@ import Testing
         }
         #expect(OwnWindowFilter.choose(includeOwn: true, drawVisible: true, drawWindows: draw) == .excludeWindows([]))
     }
+
+    /// The buddy breathes and the status pill counts for as long as a task
+    /// runs. In the frames, the box around them and one blinking caret covers
+    /// most of the screen, and every click older than 1.5 s was refused.
+    @Test func theBuddyAndItsPillsNeverReachTheModel() {
+        for drawVisible in [true, false] {
+            let f = OwnWindowFilter.choose(includeOwn: true, drawVisible: drawVisible, drawWindows: draw, overlayWindows: [60, 61])
+            #expect(!f.shows(60, isOurs: true) && !f.shows(61, isOurs: true), "drawVisible \(drawVisible)")
+            #expect(f.shows(popover, isOurs: true) && f.shows(other, isOurs: false))  // the rest of Freefall stays visible
+            #expect(f.shows(41, isOurs: true) == drawVisible)
+        }
+        let both = OwnWindowFilter.choose(includeOwn: true, drawVisible: true, drawWindows: draw, overlayWindows: [60, 61])
+        #expect(both.names(allIn: [60, 61, 7]) && !both.names(allIn: [60, 7]))  // a panel the system does not list yet
+        // Until it does, all of Freefall but its drawings is left out.
+        #expect(both.usable(listed: [60, 61, 7], drawings: draw) == both)
+        #expect(both.usable(listed: [60, 7], drawings: draw) == .excludeApp(except: draw))
+        let hidden = OwnWindowFilter.choose(includeOwn: false, drawVisible: true, drawWindows: draw, overlayWindows: [60, 61])
+        #expect(!hidden.shows(60, isOurs: true) && hidden.shows(41, isOurs: true))
+    }
 }
 
 @Suite struct AnswerBlockTests {

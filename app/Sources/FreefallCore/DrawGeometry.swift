@@ -471,14 +471,20 @@ public enum OwnWindowFilter: Equatable, Sendable {
     /// Show Freefall's windows, except these.
     case excludeWindows([UInt32])
 
-    /// `includeOwn`: the user lets the model see Freefall (popover, companion).
+    /// `includeOwn`: the user lets the model see Freefall (popover, settings).
     /// `drawVisible`: the model sees its own drawings (default on).
-    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32]) -> OwnWindowFilter {
+    /// `overlayWindows`: the buddy and its pills. They never stop moving (the
+    /// idle breath, the status text), and the stale-target check takes any
+    /// change between a target and another change as one on the target
+    /// (`FrameHistory.isStale`): in the frames they had nearly every click
+    /// refused on a screen that stood still. So the model never gets them.
+    public static func choose(includeOwn: Bool, drawVisible: Bool, drawWindows: [UInt32],
+                              overlayWindows: [UInt32] = []) -> OwnWindowFilter {
         switch (includeOwn, drawVisible) {
         case (false, true): return .excludeApp(except: drawWindows)
         case (false, false): return .excludeApp(except: [])
-        case (true, true): return .excludeWindows([])
-        case (true, false): return .excludeWindows(drawWindows)
+        case (true, true): return .excludeWindows(overlayWindows)
+        case (true, false): return .excludeWindows(overlayWindows + drawWindows)
         }
     }
 
@@ -488,6 +494,20 @@ public enum OwnWindowFilter: Equatable, Sendable {
         case .excludeApp(let except): return !isOurs || except.contains(id)
         case .excludeWindows(let ids): return !ids.contains(id)
         }
+    }
+
+    /// Whether every window this names is among `listed`, the windows the
+    /// system can put in a filter. A panel just made can be missing.
+    public func names(allIn listed: Set<UInt32>) -> Bool {
+        switch self {
+        case .excludeApp(let ids), .excludeWindows(let ids): return listed.isSuperset(of: ids)
+        }
+    }
+
+    /// This filter, or while it names a window that is not `listed`, one that
+    /// needs no names to keep the overlay out: all of Freefall, but `drawings`.
+    public func usable(listed: Set<UInt32>, drawings: [UInt32]) -> OwnWindowFilter {
+        names(allIn: listed) ? self : .excludeApp(except: drawings)
     }
 }
 

@@ -81,7 +81,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Diagnostics (target window changes, region switches), logged only,
     /// never sent to the brain.
     public var onLog: ((LogLine) -> Void)?
-    var stream: SCStream?
+    /// Set by the task that starts the capture, read and cleared by others.
+    var stream: SCStream? {
+        get { streamLock.withLock { _stream } }
+        set { streamLock.withLock { _stream = newValue } }
+    }
+    private let streamLock = NSLock()
+    private var _stream: SCStream?
     let queue = DispatchQueue(label: "freefall.capture")
     var gate = FrameGate()
     // The sample grid advances before masking and encoding. If a changed
@@ -179,6 +185,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         display = fullDisplay
         let me = ProcessInfo.processInfo.processIdentifier
         let filter: SCContentFilter
+        var ownWindows: OwnWindowFilter?  // what `filter` shows of Freefall; nil when that needs another look
         switch plan {
         case .targetApp:
             // Bind to this process instance (pid + start time) for the whole
@@ -195,8 +202,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         case .display:
             // Whole display: only in screen mode, never in Private mode.
             guard options.mode == .screen else { throw Self.stoppedError }
-            filter = Self.displayFilter(scDisplay, content: content, includeOwn: options.includeOwnWindows, me: me)
-            followDrawLayer(scDisplay)
+            (filter, ownWindows) = Self.displayFilter(scDisplay, content: content, includeOwn: options.includeOwnWindows, me: me)
+            followOwnWindows(scDisplay)
         case .refuse:
             throw Self.stoppedError  // handled above; never capture on refuse
         }
@@ -207,6 +214,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = s
         lastRegionCheck = clock.now()
         beginWatchdog(filter: filter)
+        // The overlay may have been built, or rebuilt, while the stream started.
+        if ownWindows != Self.ownWindowChoice(includeOwn: options.includeOwnWindows) {
+            await MainActor.run { self.filterRefresh?.request() }  // nil: not a full-display capture
+        }
         if stopped { stop() }  // stop() raced the asynchronous start
     }
 
@@ -450,37 +461,56 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// The whole display, with Freefall's own windows left out except the
     /// drawing layer while the model may see its drawings (OwnWindowFilter).
-    static func displayFilter(_ d: SCDisplay, content: SCShareableContent, includeOwn: Bool, me: pid_t) -> SCContentFilter {
+    /// With "Let the model see Freefall" on, only the buddy and its pills are.
+    /// `shows`: the filter wanted, or nil when `content` does not list all the
+    /// panels it names yet and all of Freefall is left out for now.
+    static func displayFilter(_ d: SCDisplay, content: SCShareableContent, includeOwn: Bool,
+                              me: pid_t) -> (filter: SCContentFilter, shows: OwnWindowFilter?) {
         let layer = OwnWindows.drawLayer()
-        let choice = OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: layer.visible, drawWindows: layer.ids)
+        let wanted = ownWindowChoice(includeOwn: includeOwn)
+        let listed = Set(content.windows.map(\.windowID))
+        let choice = wanted.usable(listed: listed, drawings: layer.visible ? layer.ids : [])
+        let shows = wanted.names(allIn: listed) ? wanted : nil
         switch choice {
         case .excludeApp(let except):
             let own = content.applications.filter { $0.processID == me }
             let keep = content.windows.filter { except.contains($0.windowID) }
-            return SCContentFilter(display: d, excludingApplications: own, exceptingWindows: keep)
+            return (SCContentFilter(display: d, excludingApplications: own, exceptingWindows: keep), shows)
         case .excludeWindows(let ids):
-            return SCContentFilter(display: d, excludingWindows: content.windows.filter { ids.contains($0.windowID) })
+            return (SCContentFilter(display: d, excludingWindows: content.windows.filter { ids.contains($0.windowID) }), shows)
         }
     }
 
-    var drawObserver: NSObjectProtocol?
+    static func ownWindowChoice(includeOwn: Bool) -> OwnWindowFilter {
+        let layer = OwnWindows.drawLayer()
+        return OwnWindowFilter.choose(includeOwn: includeOwn, drawVisible: layer.visible, drawWindows: layer.ids,
+                                      overlayWindows: OwnWindows.overlayWindows())
+    }
 
-    /// The drawing panels were rebuilt or the user hid or showed them to the
-    /// model: rebuild the filter of a running full-display capture.
-    func followDrawLayer(_ d: SCDisplay) {
+    var drawObserver: NSObjectProtocol?
+    var filterRefresh: LatestRefresh?
+
+    /// The drawing or buddy panels were rebuilt, or the user hid or showed the
+    /// drawings to the model: rebuild the filter of a running full-display capture.
+    func followOwnWindows(_ d: SCDisplay) {
         guard drawObserver == nil else { return }
         let includeOwn = options.includeOwnWindows
+        let refresh = LatestRefresh { [weak self] in
+            guard let self, let s = self.stream, !self.stopped else { return true }
+            guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            else { return false }
+            let (filter, shows) = Self.displayFilter(d, content: content, includeOwn: includeOwn,
+                                                     me: ProcessInfo.processInfo.processIdentifier)
+            guard self.stream === s, !self.stopped else { return true }  // stopped, or a new stream, meanwhile
+            guard (try? await s.updateContentFilter(filter)) != nil else { return false }
+            guard self.stream === s, !self.stopped else { return true }
+            self.setSnapshotFilter(filter)  // quiet-stream snapshots see the same windows
+            return shows != nil
+        }
+        filterRefresh = refresh
         drawObserver = NotificationCenter.default.addObserver(forName: DrawOverlayController.windowsChanged, object: nil,
-                                                              queue: .main) { [weak self] _ in
-            guard let self, let s = self.stream else { return }
-            Task {
-                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                else { return }
-                let me = ProcessInfo.processInfo.processIdentifier
-                let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn, me: me)
-                try? await s.updateContentFilter(filter)
-                self.setSnapshotFilter(filter)  // quiet-stream snapshots see the same windows
-            }
+                                                              queue: .main) { _ in
+            MainActor.assumeIsolated { refresh.request() }
         }
     }
 
@@ -659,7 +689,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func setSnapshotFilter(_ filter: SCContentFilter) {
-        queue.async { self.snapshotFilter = filter }
+        queue.async {
+            self.snapshotFilter = filter
+            self.filterGeneration &+= 1  // a snapshot on its way still shows the old windows
+        }
     }
 
     func startWatchdog() {
