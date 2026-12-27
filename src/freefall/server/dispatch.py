@@ -1690,7 +1690,11 @@ class SessionBrain(Brain):
         app the answer to `ax.query` names the app in front as it is read.
         None: not such a line, or no answer."""
         s = self.executor.s
-        if s.target_app or not getattr(s, "focus_moved_stale", False) or "ax.query" not in getattr(s, "capabilities", ()):
+        if (
+            s.target_app
+            or not getattr(s, "focus_moved_stale", False)
+            or "ax.query" not in getattr(s, "capabilities", ())
+        ):
             return None
         try:
             reply = await s.window_query()
