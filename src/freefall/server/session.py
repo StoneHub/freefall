@@ -449,6 +449,7 @@ class Session:
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
+        self.click_refused_t = 0.0  # a click the client refused as stale (SessionBrain.keys_elsewhere)
         self.held = set()
         # Text typed since the last Return, for the whole session: every task,
         # MCP act and Live act gets a fresh gate, and a command typed in one

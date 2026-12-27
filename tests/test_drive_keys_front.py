@@ -247,10 +247,10 @@ def test_a_refused_key_line_does_not_block_the_next_one(monkeypatch):
     assert lines == ["click 10 10", 'type "b"', 'done "typed"'], lines
 
 
-async def typed_after_click(monkeypatch, wait, create=None, **result):
+async def typed_after_click(monkeypatch, wait, create=None, then="Notes", **result):
     """The next line the client gets after `click 10 10` ends with `result`,
     or None when none came in `wait` seconds, while no new front-app report
-    arrives; then the line it gets once one does."""
+    arrives; then the line it gets once `then` is reported in front."""
     as_brain_host(monkeypatch, "macos")
     planner(monkeypatch, [["click 10 10"], ['type "hello"'], ['done "end"']], [])
     async with client("drive", platform="macos", drive_consent=True, **(create or {})) as (ws, s):
@@ -268,7 +268,7 @@ async def typed_after_click(monkeypatch, wait, create=None, **result):
             await send(ws, "media.frame.meta", seq=seq, display=7)
         await asyncio.wait({line}, timeout=wait)
         before = line.result()["line"] if line.done() else None
-        await front(ws, "Notes")
+        await front(ws, then)
         return before, (await line)["line"]
 
 
@@ -277,6 +277,14 @@ def test_a_click_refused_as_stale_did_not_move_focus(monkeypatch):
     # changed, sends no new report. The next type must not wait for one.
     before, _ = asyncio.run(typed_after_click(monkeypatch, 5, ok=False, error="stale_target"))
     assert before == 'type "hello"'
+
+
+def test_an_app_that_came_forward_and_made_the_click_stale_gets_no_keys(monkeypatch):
+    # What changed the screen may be another app in front, which the client
+    # reports only at its next look, up to 0.5 s after it refused the click.
+    result = dict(ok=False, error="stale_target")
+    before, after = asyncio.run(typed_after_click(monkeypatch, 0.1, then="Mail", **result))
+    assert before is None and after != 'type "hello"', (before, after)
 
 
 def test_a_type_after_a_delivered_click_still_waits_for_the_front_app_report(monkeypatch):
