@@ -563,3 +563,21 @@ def test_planner_history_keeps_the_last_twelve_with_their_names():
     Brain._note_element(b, parse_line("press #2", elements=table(SEARCH)), "ok")
     out = Brain._planner_history(b)
     assert len(out) == 12 and out[0] == "click 3 3 (ok)" and out[-1] == 'press #2 on button "Search" (ok)'
+
+
+def test_the_first_table_of_a_session_is_waited_for_once():
+    async def run():
+        s = ElementStore()
+        asyncio.get_running_loop().call_later(0.05, s.put, table(SEARCH, seq=5))
+        got = await s.wait_for(5, W, H, first=2)
+        assert got is not None and got.frame_seq == 5
+        # A client that never sends one costs the session one wait.
+        s, loop = ElementStore(), asyncio.get_running_loop()
+        t0 = loop.time()
+        assert await s.wait_for(5, W, H, first=0.1) is None
+        assert loop.time() - t0 >= 0.09
+        t0 = loop.time()
+        assert await s.wait_for(6, W, H, first=5) is None
+        assert loop.time() - t0 < 1
+
+    asyncio.run(run())

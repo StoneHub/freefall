@@ -31,7 +31,7 @@ from ..act.focus import (
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock, timing_header
 from .. import draw
-from ..elements import ElementTable
+from ..elements import FIRST_TABLE_WAIT_S, ElementTable
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -3494,7 +3494,11 @@ class Brain:
         # The element table read for this frame (the client sends it just
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
-        self.table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        self.table = (
+            await self.elements.wait_for(frame.seq, frame.width, frame.height, first=FIRST_TABLE_WAIT_S)
+            if self.elements
+            else None
+        )
         self._table_for = frame.seq
         # A new turn: lines that move focus have run, and client_focus() reads
         # their time against the client's reports instead.

@@ -35,7 +35,7 @@ from ..commands import (
 )
 from ..config import split_spec
 from ..open_links import SCHEME, planner_link
-from ..elements import _clean_text
+from ..elements import FIRST_TABLE_WAIT_S, _clean_text
 from ..platforms import resolve_platform
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
@@ -1895,7 +1895,11 @@ class SessionBrain(Brain):
             )
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
-        table = await self.elements.wait_for(frame.seq, frame.width, frame.height) if self.elements else None
+        table = (
+            await self.elements.wait_for(frame.seq, frame.width, frame.height, first=FIRST_TABLE_WAIT_S)
+            if self.elements
+            else None
+        )
         if check is not None:
             check(table)
         commands = [parse_line(line, width=frame.width, height=frame.height, elements=table) for line in lines]

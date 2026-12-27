@@ -6,6 +6,7 @@ No TCP, no model calls, no OS input.
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import pytest
@@ -176,3 +177,31 @@ def test_the_no_table_floor_holds_where_no_table_element_is_under_the_click():
     assert arrow.action == "confirm" and arrow.reason.startswith("no table element at this point")
     # A click on a listed field is judged by its name, as before.
     assert brain._blind_commit_verdict(parse_line("click 300 160"), Verdict("allow", "")).action == "allow"
+
+
+def test_the_first_click_waits_for_the_first_table(monkeypatch):
+    # The Mac app captures on demand: a task's first frame goes out just before
+    # its first turn, and the table is read after that frame. Judged without
+    # it, the first click has no name and always asks, on a plain field too.
+    from test_background_recovery import planner
+    from test_server import client
+
+    planner(monkeypatch, [["click 105 18"], ['done "ok"']], [])
+
+    async def run():
+        asks = dict(platform="macos", drive_consent=True, confirmations=False, capabilities=["ax.elements"])
+        async with client("drive", **asks) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "client.state", held=[], frontmost_app="Notes")
+            await send(ws, "input.text.append", text="click the search field")
+            await asyncio.sleep(0.2)
+            await send(ws, "ax.elements", **dict(payload(SEARCH), app="Notes"))
+            async with asyncio.timeout(5):
+                while True:
+                    m = await ws.recv()
+                    m = json.loads(m) if isinstance(m, str) else {"type": "media"}
+                    if m["type"] in ("computer.commands", "confirm.request"):
+                        return m["type"], m["data"]
+
+    kind, data = asyncio.run(run())
+    assert kind == "computer.commands" and data["cmds"][0]["line"] == "click 105 18", data

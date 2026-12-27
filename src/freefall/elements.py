@@ -260,6 +260,12 @@ def _element(e: Any, w: int, h: int) -> dict | None:
     return el
 
 
+# How long the first turn waits for a session's first table. A client that starts
+# capturing when a task arrives sends its first frame just before that turn, and
+# the table is read after the frame.
+FIRST_TABLE_WAIT_S = 1.5
+
+
 class ElementStore:
     """The newest table from the client, and a way to wait for one that
     matches a frame (the client reads AX right after it sends the frame)."""
@@ -269,6 +275,7 @@ class ElementStore:
         self._changed = asyncio.Event()  # frame updates, including unchanged tables
         self._replaced = asyncio.Event()  # Live lookups wait for new contents only
         self.received = 0
+        self._first_wait_over = False
 
     def put(self, table: ElementTable) -> None:
         self.latest = table
@@ -307,17 +314,24 @@ class ElementStore:
             await self._replaced.wait()
         return self.latest
 
-    async def wait_for(self, seq: int, width: int, height: int, timeout: float = 0.3) -> ElementTable | None:
+    async def wait_for(
+        self, seq: int, width: int, height: int, timeout: float = 0.3, first: float = 0.0
+    ) -> ElementTable | None:
         """The newest table for this frame size, waiting (bounded) for one
-        read at or after frame `seq` when the newest is older."""
+        read at or after frame `seq` when the newest is older. When the client
+        has sent none yet, waits up to `first` seconds for it, once: a client
+        that never sends any costs the session that wait and no more."""
         loop = asyncio.get_running_loop()
-        end = loop.time() + timeout
+        waits_for_first = self.received == 0 and first > 0 and not self._first_wait_over
+        if waits_for_first:
+            self._first_wait_over = True
+        end = loop.time() + (first if waits_for_first else timeout)
         while True:
             t = self.latest
             if t is not None and t.frame_seq >= seq:
                 break
             left = end - loop.time()
-            if left <= 0 or self.received == 0:
+            if left <= 0 or (self.received == 0 and not waits_for_first):
                 break
             self._changed.clear()
             try:
