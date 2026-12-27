@@ -771,9 +771,12 @@ impl AppOpener {
 
     fn start(program: &str, argument: &str) -> Result<(), String> {
         use std::os::unix::process::CommandExt;
-        // In a group of its own: a Ctrl+C in the terminal ends the run, not the app.
+        // In a group of its own: a Ctrl+C in the terminal ends the run, not the
+        // app. From the home folder, as from a menu: the file manager opens
+        // the folder it is started in.
         let mut child = Command::new(program)
             .arg(argument)
+            .current_dir(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

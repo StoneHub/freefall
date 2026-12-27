@@ -173,6 +173,19 @@ pub trait Source {
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
     fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
+    /// `info`, `children` and `text` of several objects, in their order. A
+    /// source that can asks for all of them at once: one after another, the
+    /// 121 elements of a file manager took 1.2 s, and the table was always
+    /// older than the picture.
+    fn infos(&mut self, objs: &[ObjRef]) -> Vec<Result<NodeInfo, String>> {
+        objs.iter().map(|o| self.info(o)).collect()
+    }
+    fn children_of(&mut self, objs: &[ObjRef]) -> Vec<Result<Vec<ObjRef>, String>> {
+        objs.iter().map(|o| self.children(o)).collect()
+    }
+    fn texts(&mut self, objs: &[ObjRef], max: i32) -> Vec<Option<String>> {
+        objs.iter().map(|o| self.text(o, max)).collect()
+    }
     /// Application name (the root accessible's Name), for `--private`.
     fn app_name(&mut self, app: &ObjRef) -> Option<String> {
         self.info(app).ok().map(|i| i.name)
@@ -188,8 +201,13 @@ pub trait Source {
 pub const MAX_NODES: usize = 3000;
 pub const MAX_DEPTH: usize = 48;
 pub const MAX_TEXT: i32 = 500;
-/// Actions tried in order for `press #N`.
-pub const PRESS_ACTIONS: [&str; 6] = ["click", "press", "activate", "toggle", "jump", "open"];
+/// How many elements the walk asks about at once.
+pub const BATCH: usize = 32;
+/// Actions tried in order for `press #N`. The last four are Firefox's names
+/// for what a click does to a tab, a list entry and a check box.
+pub const PRESS_ACTIONS: [&str; 10] = [
+    "click", "press", "activate", "toggle", "jump", "open", "switch", "select", "check", "uncheck",
+];
 
 /// The most actions read from one element: each is a D-Bus call, and an
 /// element offers a handful (a button 1, a check box 2).
@@ -263,6 +281,22 @@ pub fn target_apps(
     Ok(out)
 }
 
+/// An element the walk has yet to ask about.
+struct Waiting {
+    obj: ObjRef,
+    /// Its parent's place in the list of those seen.
+    parent: Option<usize>,
+    depth: usize,
+}
+
+struct Seen {
+    at: Waiting,
+    node: Accessible,
+    secure: bool,
+    /// Its text is to be read.
+    text: bool,
+}
+
 struct Walk<'a> {
     src: &'a mut dyn Source,
     target: TargetBinding,
@@ -289,17 +323,63 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
-        if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
-            return None;
+    /// The tree under `root`, read `BATCH` elements at a time in reading
+    /// order (so what the cap leaves out is at the end), and what it lists.
+    fn tree(&mut self, root: &ObjRef) -> Option<Accessible> {
+        let mut seen: Vec<Seen> = Vec::new();
+        let mut waiting = vec![Waiting {
+            obj: root.clone(),
+            parent: None,
+            depth: 0,
+        }];
+        while !waiting.is_empty() && self.nodes < MAX_NODES {
+            let take = BATCH.min(waiting.len()).min(MAX_NODES - self.nodes);
+            // The next in reading order are at the end.
+            let mut batch = waiting.split_off(waiting.len() - take);
+            batch.reverse();
+            self.nodes += batch.len();
+            let objs: Vec<ObjRef> = batch.iter().map(|w| w.obj.clone()).collect();
+            let first = seen.len();
+            for (w, info) in batch.into_iter().zip(self.src.infos(&objs)) {
+                let Ok(info) = info else { continue };
+                // The application root has no SHOWING state; below it, hidden
+                // subtrees (other tabs, closed menus) are skipped.
+                if w.depth > 0 && !has_state(&info.states, state::SHOWING) {
+                    continue;
+                }
+                seen.push(self.seen(w, &info));
+            }
+            // Password text: no Text call, no children.
+            let texts: Vec<usize> = (first..seen.len()).filter(|i| seen[*i].text).collect();
+            let objs: Vec<ObjRef> = texts.iter().map(|i| seen[*i].at.obj.clone()).collect();
+            for (i, text) in texts.into_iter().zip(self.src.texts(&objs, MAX_TEXT)) {
+                seen[i].node.text = text;
+            }
+            let parents: Vec<usize> = (first..seen.len())
+                .filter(|i| !seen[*i].secure && seen[*i].at.depth < MAX_DEPTH)
+                .collect();
+            let objs: Vec<ObjRef> = parents.iter().map(|i| seen[*i].at.obj.clone()).collect();
+            let mut next = Vec::new();
+            for (i, children) in parents.into_iter().zip(self.src.children_of(&objs)) {
+                let (bus, depth) = (seen[i].at.obj.bus.clone(), seen[i].at.depth + 1);
+                for obj in children.unwrap_or_default() {
+                    if obj.bus == bus || self.owned_by_target(&obj.bus) {
+                        next.push(Waiting {
+                            obj,
+                            parent: Some(i),
+                            depth,
+                        });
+                    }
+                }
+            }
+            next.reverse();
+            waiting.append(&mut next);
         }
-        self.nodes += 1;
-        let info = self.src.info(obj).ok()?;
-        // The application root has no SHOWING state; below it, hidden
-        // subtrees (other tabs, closed menus) are skipped.
-        if depth > 0 && !has_state(&info.states, state::SHOWING) {
-            return None;
-        }
+        self.assemble(seen)
+    }
+
+    /// One element that shows, before its text and children.
+    fn seen(&self, at: Waiting, info: &NodeInfo) -> Seen {
         let secure = info.secure();
         let rect = info
             .extents
@@ -307,56 +387,67 @@ impl Walk<'_> {
             .unwrap_or([0, 0, 0, 0]);
         let role_name = if secure {
             "password text".to_string()
+        } else if info.role_name == "menu" && !info.name.trim().is_empty() {
+            // "File" in a menu bar, or an entry that opens a submenu: the
+            // list of entries it opens is a "menu" too, without a name.
+            "menu item".to_string()
         } else {
             info.role_name.clone()
         };
         let (norm, _) = role(&role_name);
-        // Password text: no Text call, no children, never listed.
-        let text = if !secure && matches!(norm, "field" | "terminal") && info.has("Text") {
-            self.src.text(obj, MAX_TEXT)
-        } else {
-            None
-        };
-        let enabled = has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE);
-        let mut a = Accessible {
-            role_name,
-            name: info.name.clone(),
-            description: info.description.clone(),
-            text,
-            enabled,
-            focused: has_state(&info.states, state::FOCUSED),
-            rect,
-            dialog: !secure && is_dialog(info.role, &info.role_name),
-            children: Vec::new(),
-        };
-        if secure {
-            // Listed by role and frame only (focus #N, press #N, a confirmed
-            // type #N); its children are never asked for.
-            self.listed.push(Listed {
-                role: SECURE_ROLE.to_string(),
-                title: None,
-                label: None,
+        Seen {
+            at,
+            secure,
+            text: !secure && matches!(norm, "field" | "terminal") && info.has("Text"),
+            node: Accessible {
+                role_name,
+                name: info.name.clone(),
+                description: info.description.clone(),
+                text: None,
+                enabled: has_state(&info.states, state::ENABLED) || has_state(&info.states, state::SENSITIVE),
+                focused: has_state(&info.states, state::FOCUSED),
                 rect,
-                obj: obj.clone(),
+                dialog: !secure && is_dialog(info.role, &info.role_name),
+                children: Vec::new(),
+            },
+        }
+    }
+
+    /// Children into their parents (a parent always comes before them), and
+    /// every element listed in reading order.
+    fn assemble(&mut self, seen: Vec<Seen>) -> Option<Accessible> {
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); seen.len()];
+        for (i, s) in seen.iter().enumerate() {
+            if let Some(parent) = s.at.parent {
+                children[parent].push(i);
+            }
+        }
+        let mut order = Vec::with_capacity(seen.len());
+        let mut stack = if seen.is_empty() { vec![] } else { vec![0] };
+        while let Some(i) = stack.pop() {
+            order.push(i);
+            stack.extend(children[i].iter().rev());
+        }
+        for i in order {
+            let Seen { at, node, secure, .. } = &seen[i];
+            // A password field is listed by role and frame only (focus #N,
+            // press #N, a confirmed type #N).
+            self.listed.push(Listed {
+                role: if *secure { SECURE_ROLE } else { role(&node.role_name).0 }.to_string(),
+                title: if *secure { None } else { some(&node.name) },
+                label: if *secure { None } else { some(&node.description) },
+                rect: node.rect,
+                obj: at.obj.clone(),
             });
-            return Some(a);
         }
-        self.listed.push(Listed {
-            role: norm.to_string(),
-            title: some(&a.name),
-            label: some(&a.description),
-            rect,
-            obj: obj.clone(),
-        });
-        for child in self.src.children(obj).unwrap_or_default() {
-            if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
-                continue;
-            }
-            if let Some(c) = self.node(&child, depth + 1) {
-                a.children.push(c);
+        let mut nodes: Vec<Option<Accessible>> = seen.into_iter().map(|s| Some(s.node)).collect();
+        for i in (0..nodes.len()).rev() {
+            let own: Vec<Accessible> = children[i].iter().filter_map(|c| nodes[*c].take()).collect();
+            if let Some(node) = nodes[i].as_mut() {
+                node.children = own;
             }
         }
-        Some(a)
+        nodes.into_iter().next().flatten()
     }
 }
 
@@ -383,7 +474,7 @@ pub fn read_tree(
     };
     let mut roots = Vec::new();
     for app in &apps {
-        if let Some(a) = w.node(app, 0) {
+        if let Some(a) = w.tree(app) {
             roots.push(to_ax(&a, target));
         }
     }
@@ -449,6 +540,17 @@ pub mod tests {
             press_action_index(0, |_: i32| None, |_: i32| None, &PRESS_ACTIONS),
             None
         );
+    }
+
+    #[test]
+    fn what_firefox_calls_a_click_is_pressed() {
+        for name in ["switch", "select", "check", "uncheck"] {
+            let untranslated = |i: i32| ["expand", name].get(i as usize).map(|n| n.to_string());
+            assert_eq!(
+                press_action_index(2, untranslated, |_: i32| None, &PRESS_ACTIONS),
+                Some(1)
+            );
+        }
     }
 
     #[test]
@@ -937,6 +1039,81 @@ pub mod tests {
         };
         assert_eq!(dialog("OK").as_deref(), Some("Delete report? This cannot be undone."));
         assert_eq!(dialog("Go"), None);
+    }
+
+    #[test]
+    fn a_menu_is_listed_by_its_name_and_the_list_it_opens_is_not() {
+        let mut bus = FakeBus::fixture();
+        let menu = |name: &'static str| (if name.is_empty() { "/file/list" } else { "/file" }, name);
+        for ((path, name), rect, children) in [
+            (menu("File"), [110, 100, 40, 20], vec![obj(":1.5", "/file/list")]),
+            (menu(""), [110, 120, 100, 200], vec![obj(":1.5", "/file/open")]),
+        ] {
+            bus.add(obj(":1.5", path), "menu", 33, name, rect, children, None);
+        }
+        bus.add(
+            obj(":1.5", "/file/open"),
+            "menu item",
+            35,
+            "Open",
+            [110, 120, 100, 20],
+            vec![],
+            None,
+        );
+        bus.nodes
+            .get_mut(&obj(":1.5", "/w"))
+            .unwrap()
+            .1
+            .push(obj(":1.5", "/file"));
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let (roots, listed) = read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [400, 300]).unwrap();
+        let (table, _) = element_table(&roots, target, [400, 300]);
+        let menus: Vec<_> = table.iter().filter(|e| e.role == "menuitem").collect();
+        assert_eq!(
+            menus.iter().map(|e| e.title.as_deref()).collect::<Vec<_>>(),
+            [Some("File"), Some("Open")]
+        );
+        let file = find(&listed, "menuitem", Some(&"File".to_string()), None, [10, 0, 40, 20]).unwrap();
+        assert_eq!(file.obj, obj(":1.5", "/file"));
+    }
+
+    #[test]
+    fn a_tree_wider_than_a_batch_keeps_its_order_and_its_cap() {
+        // Each row holds one button: order, parents and the cap hold across
+        // batches, and what the cap leaves out is at the end.
+        let rows = MAX_NODES; // twice as many elements as are read
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7)]));
+        let mut bus = FakeBus::default();
+        bus.pids.insert(":1.5".into(), 10);
+        let row = |i: usize| obj(":1.5", &format!("/row/{i}"));
+        let button = |i: usize| obj(":1.5", &format!("/button/{i}"));
+        let at = |i: usize| [0, i as i32, 10, 10];
+        let root = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        bus.add(
+            root,
+            "application",
+            75,
+            "app",
+            [0, 0, 0, 0],
+            (0..rows).map(row).collect(),
+            None,
+        );
+        for i in 0..rows {
+            bus.add(row(i), "panel", 39, "", at(i), vec![button(i)], None);
+            bus.add(button(i), "push button", 43, &format!("b{i}"), at(i), vec![], None);
+        }
+        let (roots, listed) = read_tree(&mut bus, target, &probe, [0.0, 0.0, 10.0, 10.0], [10, 10]).unwrap();
+        assert_eq!((bus.info_reads.len(), listed.len()), (MAX_NODES, MAX_NODES));
+        let whole = roots[0].children.iter().filter(|r| r.children.len() == 1).count();
+        assert!(whole > rows / 3, "rows come with what they hold: {whole}");
+        for (i, r) in roots[0].children.iter().enumerate() {
+            assert_eq!(r.rect[1], i as i64, "in order");
+            assert!(r.children.iter().all(|b| b.title.as_deref() == Some(&format!("b{i}"))));
+        }
+        let first: Vec<_> = listed[1..5].iter().map(|l| l.obj.clone()).collect();
+        assert_eq!(first, [row(0), button(0), row(1), button(1)]);
     }
 
     #[test]

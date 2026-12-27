@@ -5,10 +5,14 @@
 //! Never run on real Linux by its author: cross-checked from macOS; the Xvfb
 //! end-to-end test exercises it against at-spi2-core and a GTK app.
 
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use zbus::Message;
 use zbus::blocking::Connection;
 use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
 
@@ -26,8 +30,37 @@ const COORD_SCREEN: u32 = 0;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// The brain tells the model to click there instead (RECOVERY_HINTS); any
+/// `bad_command` in drive mode ends the task.
+const NO_PRESS: &str = "no_press_action: the element has no press action";
+
 fn e<E: std::fmt::Display>(err: E) -> String {
     format!("at-spi: {err}")
+}
+
+type Reply = Result<Message, String>;
+type Call<'a> = Pin<Box<dyn Future<Output = Reply> + 'a>>;
+
+/// The replies to calls that are all out at the same time, in their order. An
+/// app answers one call per turn of its main loop, about 1 ms each: a tree
+/// read call by call was over a second old when it was done.
+fn all(mut calls: Vec<Call>) -> Vec<Reply> {
+    let mut replies: Vec<Option<Reply>> = calls.iter().map(|_| None).collect();
+    zbus::block_on(poll_fn(|cx| {
+        let mut waiting = false;
+        for (call, reply) in calls.iter_mut().zip(&mut replies).filter(|(_, r)| r.is_none()) {
+            match call.as_mut().poll(cx) {
+                Poll::Ready(r) => *reply = Some(r),
+                Poll::Pending => waiting = true,
+            }
+        }
+        if waiting { Poll::Pending } else { Poll::Ready(()) }
+    }));
+    replies.into_iter().flatten().collect()
+}
+
+fn read<R: DeserializeOwned + Type>(reply: Reply) -> Result<R, String> {
+    reply?.body().deserialize::<R>().map_err(e)
 }
 
 pub struct DbusSource {
@@ -83,6 +116,20 @@ impl DbusSource {
             .map_err(e)
     }
 
+    /// One of the calls for `all`.
+    fn ask<'a, B>(&'a self, o: &'a ObjRef, iface: &'a str, method: &'a str, body: B) -> Call<'a>
+    where
+        B: Serialize + DynamicType + 'a,
+    {
+        Box::pin(async move {
+            self.conn
+                .inner()
+                .call_method(Some(o.bus.as_str()), o.path.as_str(), Some(iface), method, &body)
+                .await
+                .map_err(e)
+        })
+    }
+
     fn prop<T>(&self, dest: &str, path: &str, iface: &str, name: &str) -> Result<T, String>
     where
         T: TryFrom<OwnedValue>,
@@ -131,39 +178,94 @@ impl Source for DbusSource {
     }
 
     fn info(&mut self, o: &ObjRef) -> Result<NodeInfo, String> {
-        let (b, p) = (o.bus.as_str(), o.path.as_str());
-        let interfaces: Vec<String> = self.call(b, p, ACCESSIBLE, "GetInterfaces", &())?;
-        let extents = if interfaces.iter().any(|i| i == COMPONENT) {
-            self.call::<_, (i32, i32, i32, i32)>(b, p, COMPONENT, "GetExtents", &(COORD_SCREEN,))
-                .ok()
-                .map(|(x, y, w, h)| [x, y, w, h])
-        } else {
-            None
+        self.infos(std::slice::from_ref(o)).remove(0)
+    }
+
+    fn infos(&mut self, objs: &[ObjRef]) -> Vec<Result<NodeInfo, String>> {
+        let prop = |o, name| self.ask(o, "org.freedesktop.DBus.Properties", "Get", (ACCESSIBLE, name));
+        let calls = objs.iter().flat_map(|o| {
+            [
+                self.ask(o, ACCESSIBLE, "GetInterfaces", ()),
+                self.ask(o, ACCESSIBLE, "GetRole", ()),
+                self.ask(o, ACCESSIBLE, "GetRoleName", ()),
+                self.ask(o, ACCESSIBLE, "GetState", ()),
+                prop(o, "Name"),
+                prop(o, "Description"),
+            ]
+        });
+        let mut replies = all(calls.collect()).into_iter();
+        let mut next = || replies.next().unwrap_or_else(|| Err("at-spi: no reply".into()));
+        let text = |reply| {
+            read::<OwnedValue>(reply)
+                .and_then(|v| String::try_from(v).map_err(e))
+                .unwrap_or_default()
         };
-        Ok(NodeInfo {
-            role: self.call(b, p, ACCESSIBLE, "GetRole", &())?,
-            role_name: self.call(b, p, ACCESSIBLE, "GetRoleName", &())?,
-            name: self.prop(b, p, ACCESSIBLE, "Name").unwrap_or_default(),
-            description: self.prop(b, p, ACCESSIBLE, "Description").unwrap_or_default(),
-            states: self.call(b, p, ACCESSIBLE, "GetState", &())?,
-            interfaces,
-            extents,
-        })
+        let mut infos: Vec<Result<NodeInfo, String>> = Vec::with_capacity(objs.len());
+        for _ in objs {
+            let (interfaces, role, role_name, states) = (next(), next(), next(), next());
+            let (name, description) = (text(next()), text(next()));
+            infos.push((|| {
+                Ok(NodeInfo {
+                    interfaces: read(interfaces)?,
+                    role: read(role)?,
+                    role_name: read(role_name)?,
+                    states: read(states)?,
+                    name,
+                    description,
+                    extents: None,
+                })
+            })());
+        }
+        // The frame, only of those that say they have one.
+        let framed: Vec<usize> = (0..objs.len())
+            .filter(|i| {
+                infos[*i]
+                    .as_ref()
+                    .is_ok_and(|n| n.interfaces.iter().any(|f| f == COMPONENT))
+            })
+            .collect();
+        let calls = framed
+            .iter()
+            .map(|i| self.ask(&objs[*i], COMPONENT, "GetExtents", (COORD_SCREEN,)));
+        for (i, reply) in framed.iter().zip(all(calls.collect())) {
+            if let (Ok(info), Ok((x, y, w, h))) = (&mut infos[*i], read(reply)) {
+                info.extents = Some([x, y, w, h]);
+            }
+        }
+        infos
     }
 
     fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
-        let kids: Vec<(String, OwnedObjectPath)> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetChildren", &())?;
-        Ok(kids
-            .into_iter()
-            .map(|(bus, path)| ObjRef {
-                bus,
-                path: path.as_str().to_string(),
-            })
+        self.children_of(std::slice::from_ref(o)).remove(0)
+    }
+
+    fn children_of(&mut self, objs: &[ObjRef]) -> Vec<Result<Vec<ObjRef>, String>> {
+        all(objs
+            .iter()
+            .map(|o| self.ask(o, ACCESSIBLE, "GetChildren", ()))
             .collect())
+        .into_iter()
+        .map(|reply| {
+            Ok(read::<Vec<(String, OwnedObjectPath)>>(reply)?
+                .into_iter()
+                .map(|(bus, path)| ObjRef {
+                    bus,
+                    path: path.as_str().to_string(),
+                })
+                .collect())
+        })
+        .collect()
     }
 
     fn text(&mut self, o: &ObjRef, max: i32) -> Option<String> {
-        self.call(&o.bus, &o.path, TEXT, "GetText", &(0i32, max)).ok()
+        self.texts(std::slice::from_ref(o), max).remove(0)
+    }
+
+    fn texts(&mut self, objs: &[ObjRef], max: i32) -> Vec<Option<String>> {
+        all(objs.iter().map(|o| self.ask(o, TEXT, "GetText", (0i32, max))).collect())
+            .into_iter()
+            .map(|reply| read(reply).ok())
+            .collect()
     }
 
     fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
@@ -171,7 +273,7 @@ impl Source for DbusSource {
         // at-spi2-atk aborts the application on it (press_action_index).
         let count: i32 = self.prop(&o.bus, &o.path, ACTION, "NActions")?;
         if count <= 0 {
-            return Err("bad_command: the element has no action".into());
+            return Err(NO_PRESS.into());
         }
         // GetName(i) is the untranslated name `preferred` holds (#1142);
         // GetLocalizedName(i), in the desktop's language, only when it fails.
@@ -180,8 +282,7 @@ impl Source for DbusSource {
             |i: i32| -> Option<String> { self.call(&o.bus, &o.path, ACTION, "GetLocalizedName", &(i,)).ok() };
         // Only a known press-like action: the first action of an unknown
         // element could do anything (delete, expand, open a menu).
-        let index = press_action_index(count as usize, untranslated, localized, preferred)
-            .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
+        let index = press_action_index(count as usize, untranslated, localized, preferred).ok_or(NO_PRESS)?;
         let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
         if ok {
             Ok(())

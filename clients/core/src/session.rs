@@ -138,9 +138,12 @@ const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
-/// have moved focus (`FOCUS_REPORT_LAG_S` in server/dispatch.py), plus room
+/// have moved focus (`FOCUS_REPORT_LAG_S` in server/dispatch.py), and waits
+/// for it no longer than 1.8 s (`FOCUS_SETTLED_S`), so this leaves room
 /// for the result to reach it.
-pub const FOCUS_SETTLE: Duration = Duration::from_millis(1500);
+pub const FOCUS_SETTLE: Duration = Duration::from_millis(1300);
+/// How many pictures one capture takes while the windows keep moving.
+const FRONT_TRIES: usize = 3;
 
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
@@ -224,6 +227,8 @@ pub struct Client<T: Transport> {
     /// The `ax_focus` of the last `client.state` sent (None: none, as before
     /// the first report).
     reported_focus: Option<AxFocus>,
+    /// Full-screen Drive: the app in front the last `client.state` named.
+    reported_front: Option<String>,
     /// What [`Client::keep_alive`] read and did not act on, oldest first;
     /// `pump` hands it over before reading the socket again.
     unread: VecDeque<Result<Incoming, String>>,
@@ -295,6 +300,7 @@ impl<T: Transport> Client<T> {
             last_ran_at: None,
             focus_settled: true,
             reported_focus: None,
+            reported_front: None,
             unread: VecDeque::new(),
             frames_held: None,
             asker: None,
@@ -389,6 +395,7 @@ impl<T: Transport> Client<T> {
         }
         if self.opener.is_some() {
             capabilities.push(OPENS_APPS.to_string());
+            capabilities.push(NAMES_FOCUS_APP.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -507,9 +514,29 @@ impl<T: Transport> Client<T> {
         }
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
-        let captured = self.now();
-        let front = self.front();
-        let frame = self.b.capture.grab(display, &plan)?;
+        let settled = self.focus_settles_in().is_some_and(|left| left.is_zero());
+        let mut captured = self.now();
+        let mut front = self.front();
+        let mut frame = self.b.capture.grab(display, &plan)?;
+        // Full-screen Drive reads what is in front before the picture goes
+        // out: the brain waits only 0.3 s for the table of a frame, less than
+        // an app that has just opened takes, and asks before each step on a
+        // frame without one. Windows that moved meanwhile: a new picture.
+        let mut tree = None;
+        for again in (0..FRONT_TRIES).rev() {
+            let Some(f) = &front else { break };
+            tree = Some(self.b.ax.tree(f.binding, plan.region, [frame.width, frame.height]));
+            let now = self.front();
+            if now == front {
+                break;
+            }
+            tree = Some(Err("the windows changed while it was read".into()));
+            if again > 0 {
+                captured = self.now();
+                front = now;
+                frame = self.b.capture.grab(display, &plan)?;
+            }
+        }
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -549,49 +576,57 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
-        if let Some(target) = self.binding().or(front.as_ref().map(|f| f.binding)) {
-            self.send_table(target, front, seq, plan.region, size)?;
+        if let Some(front) = front {
+            match tree {
+                Some(Ok(tree)) => self.send_table(front.binding, tree, Some(front), seq, plan.region, size)?,
+                // The brain then asks before it clicks.
+                Some(Err(e)) => {
+                    self.log.push(format!("no element table: {e}"));
+                    self.forget_focus()?;
+                }
+                None => self.forget_focus()?,
+            }
+        } else if let Some(target) = self.binding() {
+            let tree = self.b.ax.tree(target, plan.region, size)?;
+            self.send_table(target, tree, None, seq, plan.region, size)?;
         } else if self.cfg.mode == Mode::Drive {
             self.forget_focus()?;
         }
+        self.focus_settled |= settled;
         Ok(true)
+    }
+
+    /// How long until the focus read after the last command counts: the time
+    /// for a frame, as the next line may be waiting for its report. None once
+    /// that frame was taken.
+    pub fn focus_settles_in(&self) -> Option<Duration> {
+        let ran = self.last_ran_at.filter(|_| !self.focus_settled)?;
+        Some(FOCUS_SETTLE.saturating_sub(ran.elapsed()))
     }
 
     /// Nothing can be read of the app in front: what had focus before says
     /// nothing about where the next key goes.
     fn forget_focus(&mut self) -> Result<(), String> {
-        if self.reported_focus.take().is_none() {
+        let known = (self.reported_focus.take(), self.reported_front.take());
+        if known == (None, None) {
             return Ok(());
         }
         let held = self.b.input.held();
         self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
     }
 
-    /// `front`: in full-screen Drive, the app in front as the frame was
-    /// taken. A tree that cannot be read there, or windows that moved while
-    /// it was read, send no table: the brain then asks before it clicks.
+    /// The table of `tree`, read for frame `seq`. `front`: in full-screen
+    /// Drive, the app in front as the frame was taken.
     fn send_table(
         &mut self,
         target: TargetBinding,
+        tree: Vec<AxNode>,
         front: Option<Front>,
         seq: u32,
         region: [f64; 4],
         size: [u32; 2],
     ) -> Result<(), String> {
-        let tree = match self.b.ax.tree(target, region, size) {
-            Ok(tree) => tree,
-            Err(e) if front.is_some() => {
-                self.log.push(format!("no element table: {e}"));
-                return self.forget_focus();
-            }
-            Err(e) => return Err(e),
-        };
-        if front.is_some() && self.front() != front {
-            self.log
-                .push("no element table: the windows changed while it was read".into());
-            return self.forget_focus();
-        }
-        self.report_focus(&tree, target)?;
+        self.report_focus(&tree, target, front.as_ref().map(|f| f.name.clone()))?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &elements);
         let covered = front
@@ -1233,7 +1268,10 @@ impl<T: Transport> Client<T> {
     ) -> Result<(), String> {
         let state = ClientState {
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
+            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope)
+                .or_else(|| self.reported_front.clone()),
+            frontmost_bundle: self.reported_front.clone(),
+            keys_bundle: self.reported_front.clone(),
             pointer,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             ax_focus: self.reported_focus.clone(),
@@ -1257,20 +1295,22 @@ impl<T: Transport> Client<T> {
     /// the brain's last one. The pointer is not tracked here: it is sent as
     /// (0, 0), which the brain does not read (a request's pointer comes with
     /// the request).
-    fn report_focus(&mut self, tree: &[AxNode], target: TargetBinding) -> Result<(), String> {
+    /// `front`: in full-screen Drive, the name of the app `tree` is of.
+    fn report_focus(&mut self, tree: &[AxNode], target: TargetBinding, front: Option<String>) -> Result<(), String> {
         let focus = privacy::focused_element(tree, target).map(|(role, title)| AxFocus {
             role,
             title,
             context: None,
             after_cmd: self.last_ran.clone(),
-            bundle: None,
+            bundle: front.clone(),
         });
         let settled = self.last_ran_at.is_none_or(|t| t.elapsed() >= FOCUS_SETTLE);
         let resend = !self.focus_settled && settled && focus.is_some();
-        if self.reported_focus == focus && !resend {
+        if self.reported_focus == focus && self.reported_front == front && !resend {
             return Ok(());
         }
         self.reported_focus = focus;
+        self.reported_front = front;
         self.focus_settled = settled;
         let held = self.b.input.held();
         self.send_state(held, Point { x: 0.0, y: 0.0 }, None)

@@ -158,6 +158,8 @@ fn client_payloads_fit_the_spec() {
         &ClientState {
             held: vec![],
             frontmost_app: None,
+            frontmost_bundle: None,
+            keys_bundle: None,
             pointer: Point { x: 1.0, y: 2.0 },
             drive_consent: Some(false),
             ax_focus: Some(brain::AxFocus {

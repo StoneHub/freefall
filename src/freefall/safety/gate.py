@@ -4095,7 +4095,9 @@ class SafetyGate:
         term = next((el for el in els if terminal_view(el, app if self.platform == "macos" else None)), None)
         if term is not None:
             return f"the focused element is {element_describe(term)}, where Return runs the line"
-        if not els and not under and may_run_shell_line(app):
+        # The lists name macOS apps: another system's app (a terminal under
+        # its own name) is not known to run no shell line.
+        if not els and not under and may_run_shell_line(app if self.platform == "macos" else None):
             # With a known front app that runs no shell line (Safari, Mail)
             # the focused-Return floor still asks, following the
             # confirmations switch as on main.

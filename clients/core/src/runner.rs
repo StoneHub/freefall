@@ -506,10 +506,12 @@ fn wait_for_task<T: Transport>(
         }
         // Coalesce a burst after its latest action. Let the regular check wait
         // at most one repaint, and never capture two frames back to back.
+        let settles = c.focus_settles_in().map(|left| now.saturating_add(left));
         let due = |response: Option<Duration>| {
             response
                 .unwrap_or(regular)
                 .min(regular.saturating_add(REPAINT))
+                .min(settles.unwrap_or(Duration::MAX))
                 .max(last_frame.saturating_add(REPAINT))
         };
         let timeout = remaining.min(due(response).saturating_sub(now));

@@ -33,6 +33,8 @@ pub struct FakeCapture {
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     /// The app in front (full-screen Drive).
     pub front: Rc<RefCell<Option<Front>>>,
+    /// What the next reads of it find first, one each: windows on the move.
+    pub moving: Rc<RefCell<Vec<Front>>>,
 }
 
 impl FakeCapture {
@@ -54,6 +56,7 @@ impl FakeCapture {
             opens_during_grab: Rc::default(),
             hidden: Rc::default(),
             front: Rc::default(),
+            moving: Rc::default(),
         }
     }
 }
@@ -80,7 +83,11 @@ impl Capture for FakeCapture {
         self.windows.clone()
     }
     fn front(&self) -> Option<Front> {
-        self.front.borrow().clone()
+        let mut moving = self.moving.borrow_mut();
+        if moving.is_empty() {
+            return self.front.borrow().clone();
+        }
+        Some(moving.remove(0))
     }
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         self.password_managers.borrow().clone()
@@ -231,6 +238,7 @@ pub struct FakeHandles {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
     pub front: Rc<RefCell<Option<Front>>>,
+    pub moving: Rc<RefCell<Vec<Front>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -266,6 +274,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
         front: capture.front.clone(),
+        moving: capture.moving.clone(),
     };
     (
         Backends {

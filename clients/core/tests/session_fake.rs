@@ -1787,7 +1787,10 @@ fn desktop() -> (Client<MemTransport>, Brain, FakeHandles, User) {
     let create = brain.expect("session.create");
     assert_eq!(create["drive_consent"], true);
     assert!(create["target_app"].is_null());
-    assert_eq!(create["capabilities"], json!(["ax.query", "ax.elements", "open.apps"]));
+    assert_eq!(
+        create["capabilities"],
+        json!(["ax.query", "ax.elements", "open.apps", "focus.bundle"])
+    );
     *h.front.borrow_mut() = in_front(APP);
     *h.tree.borrow_mut() = vec![
         button("Save", [10, 10, 80, 30], true),
@@ -1850,6 +1853,58 @@ fn drive_lists_the_app_in_front_and_marks_what_another_window_covers() {
     *h.front.borrow_mut() = in_front(APP);
     *h.ax_fail.borrow_mut() = Some("timeout".into());
     assert!(table(&frame(&mut c, &mut brain)).is_none());
+}
+
+#[test]
+fn a_picture_goes_out_with_the_table_read_for_it() {
+    // An app that has just opened answers slowly, and its window still moves:
+    // the picture waits for the read, and is taken again after a move.
+    let (mut c, mut brain, h, _) = desktop();
+    let at = |x: f64| {
+        let mut f = in_front(APP).unwrap();
+        f.windows[1].0[0] = x;
+        f
+    };
+    *h.moving.borrow_mut() = vec![at(1.0), at(2.0), at(3.0), at(3.0)];
+    let sent = frame(&mut c, &mut brain);
+    let kinds: Vec<&str> = sent.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds, ["media", "media.frame.meta", "client.state", "ax.elements"]);
+    assert_eq!((*h.grabs.borrow(), h.ax_reads.borrow().len()), (3, 3));
+    assert_eq!(sent[3].1["frame_seq"], sent[1].1["seq"]);
+    // Windows that never stop: the picture goes out, and no table with it.
+    *h.moving.borrow_mut() = (0..9).map(|i| at(i as f64)).collect();
+    let sent = frame(&mut c, &mut brain);
+    assert!(sent.iter().any(|(k, _)| k == "media") && sent.iter().all(|(k, _)| k != "ax.elements"));
+    assert_eq!(*h.grabs.borrow(), 6);
+}
+
+#[test]
+fn drive_names_the_app_in_front_with_the_focus_read_in_it() {
+    let (mut c, mut brain, h, _) = desktop();
+    h.tree.borrow_mut()[0].focused = true;
+    let state = |sent: &[(String, Value)]| sent.iter().find(|(k, _)| k == "client.state").map(|(_, d)| d.clone());
+    let named = |s: &Value| {
+        [
+            s["frontmost_app"].clone(),
+            s["frontmost_bundle"].clone(),
+            s["keys_bundle"].clone(),
+            s["ax_focus"]["bundle"].clone(),
+        ]
+    };
+    let first = state(&frame(&mut c, &mut brain)).unwrap();
+    assert_eq!(named(&first), ["firefox"; 4].map(|n| json!(n)));
+    assert!(state(&frame(&mut c, &mut brain)).is_none(), "nothing new");
+    // Another app, also with nothing focused in it; then one that cannot be read.
+    h.tree.borrow_mut()[0].focused = false;
+    h.front.borrow_mut().as_mut().unwrap().name = "Thunar".into();
+    let other = state(&frame(&mut c, &mut brain)).unwrap();
+    assert_eq!(
+        named(&other),
+        [json!("Thunar"), json!("Thunar"), json!("Thunar"), Value::Null]
+    );
+    *h.ax_fail.borrow_mut() = Some("timeout".into());
+    let unread = state(&frame(&mut c, &mut brain)).unwrap();
+    assert_eq!(named(&unread), [Value::Null, Value::Null, Value::Null, Value::Null]);
 }
 
 #[test]

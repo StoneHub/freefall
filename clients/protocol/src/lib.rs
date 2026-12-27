@@ -122,6 +122,10 @@ pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 /// The client opens apps and web links for `open "..."`: the brain's prompt
 /// then lists the line on a platform where it otherwise does not.
 pub const OPENS_APPS: &str = "open.apps";
+/// Every `client.state` names the app keys go to and every `ax_focus` the app
+/// it was read in: the brain then waits for the field an earlier line of the
+/// same reply moved to, instead of asking before the Return that follows.
+pub const NAMES_FOCUS_APP: &str = "focus.bundle";
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -291,8 +295,16 @@ pub struct Point {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ClientState {
     pub held: Vec<String>,
-    /// The target's name when it is frontmost, else null: never another app's name.
+    /// The target's name when it is frontmost, else null: never another app's
+    /// name. In full-screen Drive, the name of the app in front.
     pub frontmost_app: Option<String>,
+    /// Full-screen Drive: the app in front, and the app keys go to (the same
+    /// one), by name; with `ax_focus.bundle` they are the `focus.bundle`
+    /// capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmost_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_bundle: Option<String>,
     pub pointer: Point,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drive_consent: Option<bool>,

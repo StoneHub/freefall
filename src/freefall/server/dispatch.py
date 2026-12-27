@@ -639,6 +639,8 @@ RECOVERY_HINTS = {
     # Windows, Background mode: refused before anything was sent to the app.
     "element_no_press": "that control has no press action, so nothing was pressed. Click it by its position, use "
     "another listed element that leads to the same place, or say so with say.",
+    # Linux, any mode: the same, on a control the toolkit names no press for.
+    "no_press_action": "that control has no press action, so nothing was pressed. Click it by its position instead.",
     "element_read_only": "that field cannot be written to, so nothing was typed. Look for another way to change it, "
     "or say so with say.",
     "background_drag": "the mouse button cannot be held down in Background mode on Windows, so nothing was drawn, "
@@ -668,6 +670,9 @@ FRONT_STALE_S = 0.4
 # focus and reach the brain, a line that needs focus waits until this long
 # after the line that moved it, and at most FOCUS_WAIT_S (SessionBrain.await_focus).
 FOCUS_SETTLED_S = FOCUS_REPORT_LAG_S + 0.6
+# The Linux client's comes with its next frame, after the whole window's
+# controls were read (0.4 s for a folder in list view, more for a web page).
+FOCUS_SETTLED_PC_S = FOCUS_SETTLED_S + 1.2
 FOCUS_WAIT_S = 0.6
 
 
@@ -787,6 +792,7 @@ DRIVE_HINTS = {
     "open_not_found": "no app or folder has that name on this computer. You get one more try: write open with "
     "the app's exact name if you know it (a spelling fix or its full name). Do not search the web, open a link or "
     "download anything instead. If it is not installed, tell the user with say and end with done.",
+    "no_press_action": RECOVERY_HINTS["no_press_action"],
 }
 
 
@@ -1416,7 +1422,9 @@ class SessionBrain(Brain):
         planning the line; with no report the gate asks, as without a wait."""
         s = self.executor.s
         t0 = time.monotonic()
-        deadline = min(getattr(s, "focus_moved_t", 0.0), t0) + FOCUS_SETTLED_S
+        mac = getattr(s, "platform", None) not in ("windows", "linux")
+        settled = FOCUS_SETTLED_S if mac else FOCUS_SETTLED_PC_S
+        deadline = min(getattr(s, "focus_moved_t", 0.0), t0) + settled
         # plan_app_now: a report that counts, read after the last line sent.
         while self.plan_app_now() is None and time.monotonic() < deadline and not self._stopping():
             await asyncio.sleep(0.05)
