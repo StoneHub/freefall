@@ -181,6 +181,9 @@ class WireGate(SafetyGate):
             confirmations=getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
+            # With confirmations off, a click or Return nobody could name
+            # follows that switch too, unless something points to risk.
+            unread_asks=getattr(session, "confirmations", True),
         )
 
         self.held = session.held
@@ -190,6 +193,10 @@ class WireGate(SafetyGate):
         """The session's target app: element tables come from it only."""
         target = getattr(self.s, "target_app", None)
         return target if isinstance(target, str) else None
+
+    def front_apps(self):
+        state = getattr(self.s, "state", None) or {}
+        return state.get("frontmost_app"), state.get("frontmost_bundle")
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the

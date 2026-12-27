@@ -56,6 +56,12 @@ the mouse in a task about a signature. Those ask every time, whatever the
 risk score. Quit and close shortcuts (CLOSE_COMBOS) still ask too, and the
 system items stay refused or asked. Deny rules still apply.
 
+`unread_asks=False` (only the server sets it, for a session with confirmations
+off) lets two lines follow that switch that upstream asks about every time: a
+click on something nobody could name, and a Return right after text this task
+typed (a shell line too). A sign of risk keeps the ask: see
+`_may_run_unread`. Everything else above is unchanged.
+
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
 the risk check; the Windows shell deny rules apply to a Windows client.
@@ -77,6 +83,7 @@ from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
+    MUTATING,
     NAME_KEYS,
     Command,
     command_element,
@@ -3098,6 +3105,19 @@ def _breaks_then_goes_on(text: str) -> bool:
     return False
 
 
+# Words of a shell line that deletes, overwrites, stops, installs, sends or
+# runs other code: a Return on one asks also where a Return may follow the
+# confirmations switch (SafetyGate._runs_unread). The deny rules come first.
+SHELL_ASKS = re.compile(
+    r"(?<![\w.-])(?:rm|rmdir|unlink|shred|truncate|dd|mv|chmod|chown|chflags|kill|killall|pkill|launchctl|crontab|"
+    r"defaults|diskutil|hdiutil|tccutil|security|osascript|ssh|scp|sftp|rsync|curl|wget|nc|mail|sendmail|eval|exec|"
+    r"source|sudo|su|doas|docker|kubectl|npm|pnpm|yarn|pip3?|uv|brew|gem|cargo|make)(?![\w.-])"
+    r"|\bgit\s+(?:.*\s)?(?:push|reset|clean|checkout|restore|rebase|branch|stash|rm|merge|pull)\b"
+    r"|\s-(?:delete|exec|execdir|[ce])\b|\s(?:-f|--force\S*)\b|>|\$\(|`",
+    re.IGNORECASE,
+)
+
+
 def lands_blind(cmd: Command) -> bool:
     """A line that lands on something the brain names from the screen: a
     pixel click, double click or drag, holding or releasing the mouse, Space
@@ -3233,8 +3253,12 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        unread_asks: bool = True,
     ):
         self.fast_path = fast_path
+        # False: with confirmations off, a click or Return whose target nobody
+        # could read runs unless something points to risk (_may_run_unread).
+        self.unread_asks = unread_asks
         # The user's own request (the task text, never screen or planner
         # text): a lock, sleep, log out, restart, shut down or force quit runs
         # only when it names that action (system_check). `assess` keeps the
@@ -3274,7 +3298,11 @@ class SafetyGate:
         # (typed_unknown) moved a selection or filled a field there, and
         # line_check does not ask for it.
         self._no_line_returns: dict[int, Command] = {}
+        # Lines assess found free of any sign of risk although nobody could
+        # read their target (_may_run_unread), by id until finalize.
+        self._unread_ok: dict[int, Command] = {}
         self.typed_in_task = False
+        self.typed_last = False  # the last line that acted typed text (finalize)
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
         self.line = TypedLine()
@@ -3966,10 +3994,73 @@ class SafetyGate:
             allow_fast = False
         v = await self._checked(cmd, v, frame, context, under, targets, held, allow_fast, app, screen, focus)
         if unread and v.action != "deny":
+            if self._may_run_unread(cmd, v, targets, held, app, screen):
+                if len(self._unread_ok) > 64:  # assessed and never finalized: they ask again
+                    self._unread_ok.clear()
+                self._unread_ok[id(cmd)] = cmd
             if v.action == "allow":
                 return Verdict("confirm", f"always asks: {unread}", v.risk, v.decision_ms, v.backend, force=True)
             return replace(v, force=True)
         return v
+
+    def front_apps(self) -> tuple[object, ...]:
+        """Names of the app in front, as the client reports it now."""
+        return ()
+
+    def _may_run_unread(
+        self,
+        cmd: Command,
+        v: Verdict,
+        targets: Sequence[dict],
+        held: Iterable[str],
+        app: str | None,
+        screen: Sequence[dict],
+    ) -> bool:
+        """With confirmations off and `unread_asks` False: may this line follow
+        the switch although nobody could read what it lands on? Only a click or
+        double click, or a plain Return (`_runs_unread` checks what it submits),
+        with nothing held, and only when nothing points to risk. It still asks:
+
+        - with no table at all, or no risk score, or a risky one;
+        - in a task about signing in, signing or paying;
+        - with a password field, or a card, pay or sign control, on the screen;
+        - with a system permission prompt in front, and in System Settings
+          unless a named control is under the click (a privacy switch).
+
+        Typed text, drags, held keys, Space and direct commands (`untasked`)
+        ask as before."""
+        if self.unread_asks or self.confirmations or self.untasked or not screen:
+            return False
+        if self.held_keys(held) or self.mouse_held(held):
+            return False
+        if cmd.verb == "press":
+            if [_unside(k) for k in cmd.args["keys"]] not in (["return"], ["enter"]):
+                return False
+        elif cmd.verb not in ("click", "double"):
+            return False
+        if v.risk is None or v.risk >= self.threshold or always_ask_category(self.request, _WEAK):
+            return False
+        if any(secure_field(e) for e in screen) or _strong_categories(screen) & {"payment", "signature"}:
+            return False
+        hosts = host_names(app, self.target_app(), *self.front_apps())
+        if hosts & perm.PROMPT_APPS:
+            return False
+        if hosts & perm.SETTINGS_APPS or any(h.startswith("com.apple.settings.") for h in hosts):
+            return any(element_name(e) for e in targets if isinstance(e, dict))
+        return True
+
+    def _runs_unread(self, cmd: Command, line: Verdict | None) -> bool:
+        """`_may_run_unread` let `cmd` through, checked again in command
+        order: nothing is held now, and a Return comes right after text this
+        task typed, which the gate saw whole and no rule on it asks or refuses
+        (`line`, from line_check, SHELL_ASKS, a risk word). A Return on its
+        own may press a dialog's default button."""
+        if self._unread_ok.get(id(cmd)) is not cmd or self.held_keys() or self.mouse_held():
+            return False
+        if cmd.verb != "press":
+            return True
+        typed = self.typed_line.strip()
+        return line is None and self.typed_last and bool(typed) and not (SHELL_ASKS.search(typed) or risky(typed))
 
     def submits(self, cmd: Command, held: Iterable[str] = ()) -> bool:
         """The line puts Return down: a press or hold of Return or of a
@@ -4180,7 +4271,7 @@ class SafetyGate:
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
-            if not v.force:
+            if not v.force or self._runs_unread(cmd, line):
                 return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 
@@ -4297,6 +4388,7 @@ class SafetyGate:
         self._editor_lines.pop(id(cmd), None)
         self._close_tab_lines.pop(id(cmd), None)
         self._no_line_returns.pop(id(cmd), None)
+        self._unread_ok.pop(id(cmd), None)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
@@ -4320,6 +4412,8 @@ class SafetyGate:
                 else:
                     self.held.discard(cmd.args["key"])
             self.track_line(cmd)
+            if cmd.verb in TEXT_VERBS or cmd.verb in MUTATING:
+                self.typed_last = cmd.verb in TEXT_VERBS
         return v
 
 
