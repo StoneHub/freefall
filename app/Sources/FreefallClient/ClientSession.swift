@@ -210,6 +210,7 @@ public final class ClientSession {
     /// after the gate read it (`FocusGuard`). The reader is replaced in tests.
     var focusGuard = FocusGuard<AXContainer>()
     var readFocusContainer: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusContainer(of: $0) }
+    var axTrusted: () -> Bool = { AXPermission.trusted }
     /// The focused pop-up button's container while keys go to its open menu
     /// (`FocusGuard.allows(opener:)`). Replaceable in tests.
     var readFocusOpener: (NSRunningApplication?) -> AXContainer? = { AXSearch.focusOpener(of: $0) }
@@ -1130,6 +1131,60 @@ public final class ClientSession {
         }
     }
 
+    /// After `open` in Drive, before its result goes out: wait until the
+    /// opened window has the keyboard, then send a picture.
+    ///
+    /// The result used to go out as soon as the app was in front. The model's
+    /// next picture was then often one of an app still opening, and the key
+    /// check (`FocusGuard`), which compares with the two focus reads before
+    /// that picture, met reads of the app used before: it refused every
+    /// Return, and every typed text with a space, of the turn after an `open`.
+    /// The check is the same as ever; now both reads are of the opened window.
+    enum OpenSettle {
+        static let every = 0.1
+        static let atMost = 2.5  // a cold launch of Notes took 2 s; an app with no focused element ends the wait here
+        static let picture = 0.5
+    }
+
+    /// Asks for the picture; replaceable in tests.
+    lazy var sendPicture: (@escaping () -> Void) -> Void = { [weak self] done in
+        guard let c = self?.capturer else { return done() }
+        c.sendNow(within: OpenSettle.picture) { DispatchQueue.main.async(execute: done) }
+    }
+
+    func settleOpen(ticket: UUID, then finish: @escaping () -> Void) {
+        guard axTrusted() else { return finish() }
+        var step = 0  // 0: reading focus, 1: waiting for the picture, 2: done
+        let finishOnce = { [weak self] in
+            guard let self, self.generation == ticket, step < 2 else { return }
+            step = 2
+            finish()
+        }
+        let picture = { [weak self] in
+            guard let self, self.generation == ticket, step == 0 else { return }
+            step = 1
+            self.sendPicture(finishOnce)
+            DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: finishOnce)
+        }
+        func read(after last: AXContainer?) {
+            let app = appForAX(nil, nil), container = readFocusContainer
+            DispatchQueue.global(qos: .utility).async {
+                let now = container(app)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == ticket, step == 0 else { return }
+                    self.focusGuard.record(now, at: self.clock.now())
+                    if now != nil && now == last { return picture() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.every) {
+                        if step == 0 { read(after: now) }
+                    }
+                }
+            }
+        }
+        read(after: nil)
+        // By its own timer: a read of an app that hangs may take seconds.
+        DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.atMost, execute: picture)
+    }
+
     func publishState(force: Bool = false) {
         guard mayTalk else { return }
         let front = Apps.frontmost
@@ -1661,6 +1716,11 @@ public final class ClientSession {
                 if out.ok, cmd.activate == true, self.config.mode == .background,
                    ["app", "folder"].contains(out.observed["open"] ?? "") {
                     self.events.log("cmd \(cmd.cmd_id): background open brought it forward (activate)")
+                }
+                // Drive's `open` changed the app in front (Private Drive's cannot).
+                if out.ok, out.observed["open"] != nil, backend.mode == .drive, self.config.targetApp == nil {
+                    self.settleOpen(ticket: ticket) { self.finish(cmd, out) }
+                    return
                 }
                 self.finish(cmd, out)
             }

@@ -642,10 +642,34 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             self.queue.async {
                 self.snapshotPending = false
                 // A stream callback since speaks for the screen itself; a
-                // filter change since (display move) makes the picture stale.
-                guard let pb, self.canSendFrames, self.lastCallback < asked, self.filterGeneration == generation else { return }
+                // filter change since (display move) makes the picture stale,
+                // and so does a frame sent since (`sendNow`).
+                guard let pb, self.canSendFrames, self.lastCallback < asked, self.lastSent < asked,
+                      self.filterGeneration == generation else { return }
                 // The pixels were taken after `asked`: that is the earliest they can date from.
                 self.process(pb, status: nil, displayTime: nil, captured: asked)
+            }
+        }
+    }
+
+    /// One fresh picture now, sent although nothing may have changed since the
+    /// last frame, unless a newer one went out meanwhile. One that takes longer
+    /// than `within` seconds is dropped: a frame counts as the screen at the
+    /// time it is sent. Then `done`, on the capture queue, also without one.
+    func sendNow(within: Double, then done: @escaping () -> Void) {
+        queue.async { [self] in
+            guard canSendFrames, !regionPending else { return done() }
+            let asked = clock.now(), generation = filterGeneration
+            snapshot(configuration(for: display)) { [weak self] pb in
+                guard let self else { return done() }
+                self.queue.async {
+                    if let pb, self.canSendFrames, self.filterGeneration == generation, self.lastSent < asked,
+                       self.clock.now() - asked < within {
+                        self.lastSent = -.infinity  // due, as after a whole heartbeat
+                        self.process(pb, status: nil, displayTime: nil, captured: asked)
+                    }
+                    done()
+                }
             }
         }
     }
