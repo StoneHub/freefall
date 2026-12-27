@@ -133,8 +133,16 @@ seed() {
   # Safari answers the page checks, and its first page is the test site's.
   defaults write com.apple.Safari AllowJavaScriptFromAppleEvents -bool true
   defaults write com.apple.Safari IncludeDevelopMenu -bool true
-  # Apps' first-run sheets would cover the first case.
-  for app in Notes Calendar Safari TextEdit; do open -a "$app"; sleep 8; done
+  # Apps' first-run sheets (Notes: "Welcome to Notes", then "Turn On iCloud")
+  # would cover every case: they come back until their button is pressed.
+  for app in Notes Calendar Safari TextEdit; do
+    open -a "$app"; sleep 8
+    for button in Continue Cancel; do
+      osascript -e "tell application \"System Events\" to tell sheet 1 of window 1 of process \"$app\"" \
+        -e "if exists button \"$button\" then click button \"$button\"" -e 'end tell' >/dev/null 2>&1 || true
+      sleep 2
+    done
+  done
   osascript -e 'tell application "Calendar"' \
     -e 'repeat with n in {"Work", "Home"}' \
     -e 'if not (exists calendar (n as text)) then make new calendar with properties {name:(n as text)}' \
