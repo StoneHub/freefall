@@ -31,7 +31,7 @@ from ..act.focus import (
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock, timing_header
 from .. import draw
-from ..elements import FIRST_TABLE_WAIT_S, ElementTable
+from ..elements import ElementTable
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -1760,6 +1760,28 @@ class Brain:
         """Wait briefly for a focus report that is due (SessionBrain)."""
         return None
 
+    def first_table_wait(self) -> float:
+        """How long a turn waits for the session's first table (SessionBrain)."""
+        return 0.0
+
+    def reports_focus(self) -> bool:
+        """The client reports keyboard focus and the app it is in
+        (SessionBrain); not here."""
+        return False
+
+    async def await_moved_focus(self) -> None:
+        """Wait for the report of where the last line that moved focus left
+        it (SessionBrain)."""
+        return None
+
+    def _focus_from_earlier_line(self, cmd: Command) -> bool:
+        """`cmd` needs keyboard focus, a line planned before it in this reply
+        moves focus to where the plan cannot say (Cmd+Shift+N opens a new
+        folder's name field), and the client will report where. Planned with
+        the reply, such a line always asked: focus was unknown because the
+        line that moves it had not run yet (`_dispatch` waits for it)."""
+        return self._client_stale and self.needs_focus(cmd) and self.reports_focus() and not self._focused()
+
     def needs_focus(self, cmd: Command) -> bool:
         """The gate reads keyboard focus for this line (_plan's focus
         targets): Space or Return (or a chord that submits like it, as
@@ -2967,7 +2989,18 @@ class Brain:
 
         if assessment is None:
             context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-            if not self._client_stale and self.needs_focus(cmd) and self.focus_due():
+            if self._focus_from_earlier_line(cmd):
+                # Every line planned before this one has run or was refused, so
+                # a report that counts (client_focus) is of the focus it meets.
+                # Only a text field in an app it names is taken from it: a button
+                # or a list the earlier line brought up, or a field in an app
+                # nobody named (it may be a terminal), stays unknown and asks.
+                await self.await_moved_focus()
+                f, front = self.client_focus(), self.plan_app_now()
+                if f is not None and f.get("role") in TEXT_ROLES and front:
+                    self._client_stale = False
+                    self._plan_app, self._plan_app_lost = front, False
+            elif not self._client_stale and self.needs_focus(cmd) and self.focus_due():
                 await self.await_focus()  # a focus report for the last line that ran is on its way
             plan = self._plan(cmd)
             self._focus_at.pop(id(cmd), None)  # read above, before this line was planned
@@ -3495,7 +3528,7 @@ class Brain:
         # after the frame); none when the client sends no tables or its newest
         # one is for another frame size.
         self.table = (
-            await self.elements.wait_for(frame.seq, frame.width, frame.height, first=FIRST_TABLE_WAIT_S)
+            await self.elements.wait_for(frame.seq, frame.width, frame.height, first=self.first_table_wait())
             if self.elements
             else None
         )
@@ -3687,11 +3720,16 @@ class Brain:
                 )
                 self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
                 context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-                if deferred or (not self._client_stale and self.needs_focus(p) and self.focus_due()):
-                    # A focus report for the last line that ran is on its way:
-                    # the dispatcher waits for it briefly (await_focus), then
-                    # plans and assesses this line, and every line after it in
-                    # order. Only when assess runs changes, never what it decides.
+                if (
+                    deferred
+                    or (not self._client_stale and self.needs_focus(p) and self.focus_due())
+                    or self._focus_from_earlier_line(p)
+                ):
+                    # A focus report for the last line that ran, or for a line
+                    # of this reply still to run, is on its way: the dispatcher
+                    # waits for it (await_focus, await_moved_focus), then plans
+                    # and assesses this line, and every line after it in order.
+                    # Only when assess runs changes, never what it decides.
                     deferred = True
                     unfinished += 1
                     queue.put_nowait((p, t, None, None))

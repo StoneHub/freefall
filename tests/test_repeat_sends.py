@@ -172,7 +172,7 @@ def test_a_click_whose_smallest_element_is_a_hidden_send_is_a_send():
         def for_frame(self, w, h):
             return parse_table(dict(table="t1", frame_seq=1, frame=[w, h], elements=[row], offscreen=[send]))
 
-        async def wait_for(self, seq, w, h, timeout=None):
+        async def wait_for(self, seq, w, h, **_):
             return self.for_frame(w, h)
 
     brain, _, asked, _ = _brain(['type "a"\nclick 100 100\n', 'type "b"\nclick 100 100\n'], max_turns=2)

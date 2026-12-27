@@ -1392,6 +1392,29 @@ class SessionBrain(Brain):
                 break
         self._log("focus_wait", waited_s=round(time.monotonic() - t0, 3), fresh=self.client_focus() is not None)
 
+    def first_table_wait(self) -> float:
+        """Only for a client that says it sends tables: any other never will."""
+        return FIRST_TABLE_WAIT_S if "ax.elements" in getattr(self.executor.s, "capabilities", ()) else 0.0
+
+    def reports_focus(self) -> bool:
+        state = self.executor.s.state
+        return "ax_focus" in state and "frontmost_bundle" in state
+
+    async def await_moved_focus(self) -> None:
+        """Wait until a report counts for the last line that moved focus, at
+        the latest when the client's settled one should have come. The line
+        waiting is in the same reply as the one that moved focus, so the
+        report is seldom older than FOCUS_REPORT_LAG_S yet: await_focus's
+        limit would end the wait before any could count. It only delays
+        planning the line; with no report the gate asks, as without a wait."""
+        s = self.executor.s
+        t0 = time.monotonic()
+        deadline = min(getattr(s, "focus_moved_t", 0.0), t0) + FOCUS_SETTLED_S
+        # plan_app_now: a report that counts, read after the last line sent.
+        while self.plan_app_now() is None and time.monotonic() < deadline and not self._stopping():
+            await asyncio.sleep(0.05)
+        self._log("focus_wait", waited_s=round(time.monotonic() - t0, 3), fresh=self.plan_app_now() is not None)
+
     async def _start_cmd(self, cmd, frame):
         s = self.executor.s
         s.serial += 1
@@ -1896,7 +1919,7 @@ class SessionBrain(Brain):
         # The table read for this frame, as a planner turn waits for it
         # (BrainLoop._turn): the client sends it just after the frame.
         table = (
-            await self.elements.wait_for(frame.seq, frame.width, frame.height, first=FIRST_TABLE_WAIT_S)
+            await self.elements.wait_for(frame.seq, frame.width, frame.height, first=self.first_table_wait())
             if self.elements
             else None
         )
