@@ -1146,10 +1146,10 @@ public final class ClientSession {
         static let picture = 0.5
     }
 
-    /// Asks for the picture; replaceable in tests.
-    lazy var sendPicture: (@escaping () -> Void) -> Void = { [weak self] done in
+    /// Asks for a picture, sent only while it is wanted; replaceable in tests.
+    lazy var sendPicture: (@escaping () -> Bool, @escaping () -> Void) -> Void = { [weak self] wanted, done in
         guard let c = self?.capturer else { return done() }
-        c.sendNow(within: OpenSettle.picture) { DispatchQueue.main.async(execute: done) }
+        c.sendNow(if: wanted) { DispatchQueue.main.async(execute: done) }
     }
 
     func settleOpen(ticket: UUID, then finish: @escaping () -> Void) {
@@ -1163,7 +1163,12 @@ public final class ClientSession {
         let picture = { [weak self] in
             guard let self, self.generation == ticket, step == 0 else { return }
             step = 1
-            self.sendPicture(finishOnce)
+            // Not late, and not once the user stopped (asked off the main thread).
+            let by = self.clock.now() + OpenSettle.picture
+            self.sendPicture({ [weak self] in
+                guard let self else { return false }
+                return self.generation == ticket && self.clock.now() < by
+            }, finishOnce)
             DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: finishOnce)
         }
         func read(after last: AXContainer?) {
@@ -1171,6 +1176,7 @@ public final class ClientSession {
             DispatchQueue.global(qos: .utility).async {
                 let now = container(app)
                 DispatchQueue.main.async { [weak self] in
+                    // A read that comes too late says nothing about the focus now.
                     guard let self, self.generation == ticket, step == 0 else { return }
                     self.focusGuard.record(now, at: self.clock.now())
                     if now != nil && now == last { return picture() }
