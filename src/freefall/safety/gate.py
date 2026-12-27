@@ -57,10 +57,10 @@ risk score. Quit and close shortcuts (CLOSE_COMBOS) still ask too, and the
 system items stay refused or asked. Deny rules still apply.
 
 `unread_asks=False` (only the server sets it, for a session with confirmations
-off) lets two lines follow that switch that upstream asks about every time: a
-click on something nobody could name, and a Return right after text this task
-typed (a shell line too). A sign of risk keeps the ask: see
-`_may_run_unread`. Everything else above is unchanged.
+off) lets lines follow that switch that upstream asks about every time: a click
+or a plain Space on something nobody could name, and a Return right after text
+this task typed, unless something points to risk (`_may_run_unread`).
+Everything else above is unchanged.
 
 `platform` is the client's OS (session.create; None: the brain's own OS).
 On Windows and Linux, Shift+Delete confirms and ctrl navigation combos skip
