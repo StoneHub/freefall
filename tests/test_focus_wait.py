@@ -14,6 +14,7 @@ import asyncio
 import time
 from types import SimpleNamespace
 
+from brain_host import as_brain_host
 from test_brain import make
 
 from freefall.commands import parse_line
@@ -165,3 +166,124 @@ def test_a_done_after_a_deferred_line_still_ends_the_reply():
     brain._dispatch = spy
     asyncio.run(brain.run("write a and b"))
     assert 'type "a\\nb"' in dispatched and "press return" not in dispatched, dispatched
+
+
+# A line that moves focus and the line that needs it, in one reply. The second
+# is judged once the first has run and the client has said where focus went.
+NEW_FOLDER = ["press cmd+shift+n", 'type "Trip Plans"', "press return"]
+
+
+def one_reply(monkeypatch, lines, report, app="com.apple.finder"):
+    """Run `lines` as one planner reply against a client that answers each
+    with `report(line, cmd_id)` as its settled focus, in `app` (None: no
+    report). Returns the lines that ran, then the first question, if any."""
+    import json
+
+    from test_background_recovery import planner
+    from test_elements import SEARCH, payload
+    from test_server import client, send
+
+    from freefall.server import dispatch
+
+    # The Mac client's settled report, sooner.
+    monkeypatch.setattr(dispatch, "FOCUS_REPORT_LAG_S", 0.1)
+    monkeypatch.setattr(dispatch, "FOCUS_SETTLED_S", 0.6)
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, [lines, ['done "ok"']], [])
+
+    async def run():
+        ran: list[str] = []
+        session = dict(platform="macos", drive_consent=True, confirmations=False, capabilities=["ax.elements"])
+        async with client("drive", **session) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+
+            async def state(focus, bundle="com.apple.finder"):
+                front = dict(frontmost_app="Finder" if bundle == "com.apple.finder" else "App", frontmost_bundle=bundle)
+                await send(ws, "client.state", held=[], ax_focus=focus, **front)
+
+            await state({"role": "AXList", "title": "icon view"})
+            await send(ws, "ax.elements", **dict(payload(SEARCH), app="Finder"))
+            await asyncio.sleep(0.45)  # past FRONT_STALE_S
+            await state({"role": "AXList", "title": "icon view"})
+            await send(ws, "input.text.append", text="make a folder named Trip Plans")
+            async with asyncio.timeout(10):
+                while True:
+                    m = await ws.recv()
+                    if not isinstance(m, str):
+                        continue
+                    m = json.loads(m)
+                    if m["type"] == "confirm.request":
+                        return ran, m["data"]
+                    if m["type"] == "task.updated" and m["data"].get("state") in ("done", "failed", "stopped"):
+                        return ran, None
+                    if m["type"] != "computer.commands":
+                        continue
+                    for c in m["data"]["cmds"]:
+                        ran.append(c["line"])
+                        await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, ok=True)])
+                        if focus := report(c["line"], c["cmd_id"]):
+                            await asyncio.sleep(0.15)
+                            await state(focus, app)
+                    if len(ran) == len(lines):
+                        return ran, None
+
+    return asyncio.run(run())
+
+
+def test_text_after_a_shortcut_in_one_reply_goes_to_the_field_it_opened(monkeypatch):
+    ran, asked = one_reply(monkeypatch, NEW_FOLDER, lambda line, cid: {"role": "AXTextField", "after_cmd": cid})
+    assert ran == NEW_FOLDER and asked is None, asked
+
+
+def test_text_after_a_shortcut_asks_when_no_report_comes(monkeypatch):
+    ran, asked = one_reply(monkeypatch, NEW_FOLDER, lambda line, cid: None)
+    assert ran == NEW_FOLDER[:1]
+    assert "the focused element is unknown" in str(asked), asked
+
+
+def test_text_after_a_shortcut_asks_on_a_report_from_before_it(monkeypatch):
+    old = {"role": "AXTextField", "after_cmd": "c_000000000000"}
+    ran, asked = one_reply(monkeypatch, NEW_FOLDER, lambda line, cid: old)
+    assert ran == NEW_FOLDER[:1]
+    assert "the focused element is unknown" in str(asked), asked
+
+
+def test_return_after_a_shortcut_asks_when_a_button_took_focus(monkeypatch):
+    # With confirmations off a named button would follow that switch, so only a
+    # text field ends "unknown" within a reply.
+    dialog = {"role": "AXButton", "title": "Delete", "context": "Delete all photos?"}
+    lines = ["press cmd+backspace", "press return"]
+    ran, asked = one_reply(monkeypatch, lines, lambda line, cid: dict(dialog, after_cmd=cid))
+    assert "press return" not in ran
+    assert "the focused element is unknown" in str(asked), asked
+
+
+def test_a_command_line_after_opening_a_terminal_in_one_reply_asks(monkeypatch):
+    # Opening it loses the app the keys go to: its text area must not pass for
+    # an ordinary field.
+    monkeypatch.setattr("freefall.server.dispatch.FRONT_STALE_S", 0.0)
+
+    def area(line, cid):
+        return {"role": "AXTextArea", "after_cmd": cid}
+
+    lines = ['open "Terminal"', "press return"]
+    ran, asked = one_reply(monkeypatch, lines, area, "com.apple.Terminal")
+    assert ran == lines[:1] and asked is not None
+    # The same field in a notes app follows the confirmations switch (off here).
+    lines = ['open "Notes"', "press return"]
+    ran, asked = one_reply(monkeypatch, lines, area, "com.apple.Notes")
+    assert ran == lines and asked is None, asked
+
+
+def test_a_field_in_an_app_nobody_named_stays_unknown(monkeypatch):
+    lines = ['open "Terminal"', "press return"]
+    ran, asked = one_reply(monkeypatch, lines, lambda line, cid: {"role": "AXTextArea", "after_cmd": cid}, None)
+    assert "press return" not in ran
+    assert "the focused element is unknown" in str(asked), asked
+
+
+def test_a_password_field_the_shortcut_opened_still_asks(monkeypatch):
+    lines = ["press cmd+shift+n", 'type "two words"']
+    ran, asked = one_reply(monkeypatch, lines, lambda line, cid: {"role": "AXSecureTextField", "after_cmd": cid})
+    assert ran == lines[:1]
+    assert "credentials" in str(asked), asked
