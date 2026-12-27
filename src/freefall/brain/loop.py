@@ -2654,13 +2654,7 @@ class Brain:
                     self._skip_stopped(cmd, timing, held, typed_state)
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
-        # A pixel click refused as stale was never posted, so focus stayed where
-        # it was and the client has nothing new to report. Not so for an element
-        # line, which may have clicked its field before it was refused, nor in
-        # private Drive, where the client brings the shared app to the front
-        # before it looks under the pointer (Executor.frontBeforePress).
-        unposted = cmd.verb in ("click", "double") and res.error == "stale_target" and not self.cfg.private_drive
-        if moves_focus(cmd) and not unposted:
+        if moves_focus(cmd):
             self._note_focus_moved()
             if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
                 # Focus may have left the password field (or Return sent it).
