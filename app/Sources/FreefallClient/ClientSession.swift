@@ -1204,7 +1204,7 @@ public final class ClientSession {
     }
 
     /// The front app's bundle id for client.state, only while a key line
-    /// would go to that same app (`keysPID`: `Executor.targetPID(at: nil)`).
+    /// would go to that same app (`keysPID`: `Executor.keysPIDNow()`).
     /// In Background mode keys go to the app last acted on, which need not be
     /// in front: a Return for a chat window behind must not borrow the
     /// exemption of the editor in front. Unknown or over 255 characters: nil.
@@ -1336,7 +1336,7 @@ public final class ClientSession {
         // Its bundle id under the same rule, and only while keys go to it:
         // the safety gate lets Return in a text area run only in a short list
         // of editor apps it names.
-        let keysPID = executor.targetPID(at: nil)
+        let keysPID = executor.keysPIDNow()
         s.frontmost_bundle = Self.reportedBundle(
             Self.reportedFrontmost(name: front?.bundleIdentifier, pid: front?.processIdentifier,
                                    hasTarget: config.isPrivate, targetPID: targetPID),

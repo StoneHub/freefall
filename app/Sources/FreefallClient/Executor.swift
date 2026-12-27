@@ -372,6 +372,16 @@ public final class Executor {
         return nil
     }
 
+    /// Where a key line would go, for a state report. In Drive without a
+    /// target app keys are real key events, which macOS gives to the app in
+    /// front, never to the app an element line last acted in (`lastPID`):
+    /// after `press #3` in one app and `open` of another, a report that still
+    /// named the first made the brain ask about focus it could read.
+    public func keysPIDNow() -> pid_t? {
+        if mode == .drive, targetApp == nil { return frontmostPID().flatMap { $0 == ownPID ? nil : $0 } }
+        return targetPID(at: nil)
+    }
+
     // MARK: - Execute
 
     /// Marks the time this executor acts, so nothing it posts can approve
