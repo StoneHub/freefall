@@ -17,6 +17,7 @@ No TCP, model or OS input: real WebSocket frames against a fake planner.
 """
 
 import asyncio
+import json
 
 import pytest
 
@@ -247,42 +248,82 @@ def test_a_refused_key_line_does_not_block_the_next_one(monkeypatch):
     assert lines == ["click 10 10", 'type "b"', 'done "typed"'], lines
 
 
-REFUSED = dict(ok=False, error="stale_target")
+async def show(ws, seq, color):
+    await ws.send(frame(seq=seq, color=color))
+    await send(ws, "media.frame.meta", seq=seq, display=7)
 
 
+async def next_line_answering(ws, app):
+    """The next line, with every `ax.query` before it answered as the Mac app
+    does: `app` is in front."""
+    while (m := json.loads(await ws.recv()))["type"] != "computer.commands":
+        if m["type"] == "ax.query":
+            await send(ws, "ax.result", query_id=m["data"]["query_id"], app=app, elements=[])
+    return m["data"]["cmds"][0]["line"]
+
+
+@pytest.mark.parametrize("refused_by", ["client", "brain"])
 @pytest.mark.parametrize(
-    "result, in_front, line",
+    "answer, line",
     [
-        (dict(ok=True), "Notes", 'type "hello"'),
-        (REFUSED, "Notes", 'type "hello"'),
-        (REFUSED, "Mail", 'done "end"'),  # it came forward and made the click stale: the type is refused
+        ("Notes", 'type "hello"'),
+        ("Mail", 'done "end"'),  # it came forward and made the click stale: the type is refused
+        (None, 'done "end"'),  # no app in front, or Freefall itself
     ],
 )
-def test_a_type_after_a_click_waits_for_the_front_app_report(monkeypatch, result, in_front, line):
-    # Also when the client refused the click: what changed the screen may be
-    # another app in front. The client then reports again, changed or not.
+def test_a_type_after_a_stale_click_asks_which_app_is_in_front(monkeypatch, refused_by, answer, line):
+    # Nothing was posted, so the client has nothing new to report, and it never
+    # saw a click refused in the brain. No report comes: the brain asks.
     as_brain_host(monkeypatch, "macos")
-    planner(monkeypatch, [["click 10 10"], ['type "hello"'], ['done "end"']], [])
+    seen = []
+    planner(monkeypatch, [["click 10 10"], ['type "hello"'], ['done "end"']], seen)
+    if refused_by == "brain":
+        monkeypatch.setattr(dispatch, "stale", lambda cmd, *a: cmd.verb == "click")
 
     async def run():
-        async with client("drive", platform="macos", drive_consent=True) as (ws, s):
+        create = dict(platform="macos", drive_consent=True, capabilities=["ax.query"])
+        async with client("drive", **create) as (ws, s):
             s.cfg.provider = "openrouter:test/planner"
             s.cfg.max_turns = 3
             await send(ws, "client.state", held=[], frontmost_app="Notes")
             await send(ws, "input.text.append", text="type hello in Notes")
-            c = await next_line(ws)
-            assert c["line"] == "click 10 10"
-            await send(ws, "computer.command.results", results=[dict(cmd_id=c["cmd_id"], at=1, **result)])
-            following = asyncio.create_task(next_line(ws))
-            for seq, color in ((18, "gray"), (19, "white")):
-                await asyncio.sleep(0.2)
-                await ws.send(frame(seq=seq, color=color))
-                await send(ws, "media.frame.meta", seq=seq, display=7)
-            await asyncio.wait({following}, timeout=0.4)
-            assert not following.done()
-            await front(ws, in_front)
-            await ws.send(frame(seq=20, color="black"))
-            await send(ws, "media.frame.meta", seq=20, display=7)
-            return (await following)["line"]
+            if refused_by == "client":
+                c = await next_line(ws)
+                assert c["line"] == "click 10 10"
+                refused = dict(cmd_id=c["cmd_id"], at=1, ok=False, error="stale_target")
+                await send(ws, "computer.command.results", results=[refused])
+            following = asyncio.create_task(next_line_answering(ws, answer))
+            for seq, color in ((18, "gray"), (19, "white"), (20, "black")):
+                await asyncio.sleep(0.4)
+                await show(ws, seq, color)
+            return await asyncio.wait_for(following, 5)
 
     assert asyncio.run(run()) == line
+    if answer == "Mail":
+        assert 'type "hello" did not run: Mail is in front, not Notes' in seen[2][1]
+
+
+def test_a_type_after_a_click_that_ran_waits_for_the_front_app_report(monkeypatch):
+    # The click may bring another app forward a moment later: only a report
+    # from after it counts, and the brain does not ask instead.
+    as_brain_host(monkeypatch, "macos")
+    planner(monkeypatch, [["click 10 10"], ['type "hello"'], ['done "end"']], [])
+
+    async def run():
+        create = dict(platform="macos", drive_consent=True, capabilities=["ax.query"])
+        async with client("drive", **create) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.max_turns = 3
+            await send(ws, "client.state", held=[], frontmost_app="Notes")
+            await send(ws, "input.text.append", text="type hello in Notes")
+            await ack(ws, await next_line(ws))
+            following = asyncio.create_task(next_line_answering(ws, "Notes"))
+            for seq, color in ((18, "gray"), (19, "white")):
+                await asyncio.sleep(0.2)
+                await show(ws, seq, color)
+            await asyncio.wait({following}, timeout=0.4)
+            assert not following.done()
+            await front(ws, "Notes")
+            return await asyncio.wait_for(following, 5)
+
+    assert asyncio.run(run()) == 'type "hello"'

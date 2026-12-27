@@ -1689,9 +1689,9 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
-    def _note_focus_moved(self) -> None:
-        """A line that may have moved keyboard focus just ran: older focus
-        reports from the client no longer count."""
+    def _note_focus_moved(self, stale: bool = False) -> None:
+        """A line that may have moved keyboard focus just ran, or was refused
+        as `stale`: older focus reports from the client no longer count."""
         self._focus_moved_t = time.monotonic()
 
     def focus_due(self) -> bool:
@@ -2911,7 +2911,7 @@ class Brain:
                     return
         timing.dispatched_t = res.posted_t if res.posted_t is not None else self.clock.now()
         if moves_focus(cmd):
-            self._note_focus_moved()
+            self._note_focus_moved(stale=res.error == "stale_target")
             if res.error is None and not (cmd.verb in ("type", "el_type") and leaves_field_at(cmd.args["text"]) < 0):
                 # Focus may have left the password field (or Return sent it).
                 self._secure_focus = False
