@@ -1346,7 +1346,7 @@ public final class ClientSession {
     /// The check is the same as ever; now both reads are of the opened window.
     enum OpenSettle {
         static let every = 0.1
-        static let atMost = 1.5  // an app with no focused element ends the wait here
+        static let atMost = 2.5  // a cold launch of Notes took 2 s; an app with no focused element ends the wait here
         static let picture = 0.5
     }
 
