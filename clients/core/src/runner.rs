@@ -6,17 +6,21 @@
 //!                  [--yes] [--show-password-managers]
 //! ```
 //!
+//! `--mode drive` (the real mouse and keyboard) only where the OS client
+//! allows it ([`parse_args_for`]): the Linux client, on an X display set up
+//! for it. It takes a typed yes of its own and shows every question.
+//!
 //! Password manager windows are blacked out of every frame unless
 //! `--show-password-managers` is given.
 //!
 //! Dry-run is the default. `--fake` uses the fake backends (fixture frame,
 //! scripted accessibility tree, input recorder): nothing on this machine is
 //! captured or touched. Without `--fake` the OS backends are used once they
-//! exist. A headless client denies every confirmation.
+//! exist. A client with no way to show a question denies every confirmation.
 
 use std::time::{Duration, Instant};
 
-use crate::backend::Backends;
+use crate::backend::{Asker, Backends, Opener};
 use crate::consent;
 use crate::disclosure;
 use crate::fakes;
@@ -42,7 +46,15 @@ pub struct Args {
     pub show_password_managers: bool,
 }
 
+/// [`parse_args_for`] a client that never drives.
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
+    parse_args_for(args, Err(NO_DRIVE))
+}
+
+const NO_DRIVE: &str = "drive mode needs the app's consent flow, which this headless client does not have";
+
+/// `drive`: whether `--mode drive` may run here, or why not.
+pub fn parse_args_for(args: &[String], drive: Result<(), &str>) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
@@ -53,6 +65,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         yes: false,
         show_password_managers: false,
     };
+    let mut seconds = None;
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
@@ -67,7 +80,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
                 return Err("--private was given more than once: a run shares one app".into());
             }
             "--private" => a.private = Some(value()?),
-            "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
+            "--seconds" => seconds = Some(value()?.parse().map_err(|_| "seconds must be a number")?),
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
@@ -75,17 +88,26 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
+    // TODO(drive): on Windows drive stays refused until (1) a consent flow
+    // exists and (2) the drive fixes from the #55 review have run on a real
+    // Windows desktop: held keys left out of the modifier guard and released on Esc
     // twice, takeover, a cut-short SendInput and exit (plan::Held,
     // Input::release_all, Client's Drop); takeover firing while a batch runs
     // (Client::poll_user before every command); drive points and keys
     // refused outside the target in Private mode (keys::require_on_target).
     // All are built and tested with fakes; none has run on Windows yet.
     if a.mode == Mode::Drive {
-        return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
+        drive?;
+        if a.fake || a.text.is_none() {
+            return Err("drive mode acts on the real screen: give it a request with --text, without --fake".into());
+        }
+        // Nothing keeps drive points and keys inside one app here.
+        if a.private.is_some() {
+            return Err("drive mode has the whole desktop: leave out --private, or use --mode background".into());
+        }
+        a.seconds = DRIVE_SECONDS;
     }
+    a.seconds = seconds.unwrap_or(a.seconds);
     // Background acts only on a bound app, and only --private binds one: a full
     // screen session would answer every acting line with no_target_app (#1155).
     if a.mode == Mode::Background && a.private.is_none() {
@@ -119,6 +141,10 @@ fn startup_private_display(
 ) -> Option<u32> {
     private_display(binding, displays, windows).or_else(|| (platform == Some("linux")).then_some(1))
 }
+
+/// `--seconds` in drive mode when not given: a task with a few questions to
+/// answer takes longer than the 30 s of a dry run.
+pub const DRIVE_SECONDS: u64 = 600;
 
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
@@ -221,6 +247,16 @@ pub struct RunHooks {
     /// the bundled brain). None: the token a launcher put in the environment
     /// for this brain URL, if any (`owner::from_env`).
     pub owner_token: Option<String>,
+    /// What `--mode drive` needs; without it drive is refused.
+    pub drive: Option<Drive>,
+}
+
+/// The mouse and keyboard given to the agent: the user's typed yes, a way to
+/// show them each question, and a way to open apps.
+pub struct Drive {
+    pub control: consent::ControlGate,
+    pub asker: Box<dyn Asker>,
+    pub opener: Box<dyn Opener>,
 }
 
 impl RunHooks {
@@ -232,6 +268,7 @@ impl RunHooks {
             user_events: Box::new(Vec::new),
             consent: None,
             owner_token: None,
+            drive: None,
         }
     }
 }
@@ -293,10 +330,18 @@ pub fn run_with_output(
             name: name.clone(),
         };
     }
+    if a.mode == Mode::Drive {
+        let drive = hooks.drive.as_mut().ok_or(NO_DRIVE)?;
+        drive.control.check(&mut output)?;
+        cfg.drive_consent = true;
+    }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let windows_probe = a.fake && a.text.is_none() && cfg.platform.as_deref() == Some("windows");
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
+    if let Some(drive) = hooks.drive.take() {
+        c.set_drive(drive.asker, drive.opener);
+    }
     let created = c.start(Duration::from_secs(5))?;
     // The Windows Start menu check shows its stdout: only the missing key
     // hint, nothing else, and like any bare launch it sends no frame.
@@ -1403,7 +1448,21 @@ mod tests {
             (Mode::DryRun, true, DEFAULT_BRAIN_URL)
         );
         assert!(parse_args(&s(&["--text", "  "])).is_err());
-        assert!(parse_args(&s(&["--mode", "drive"])).is_err());
+        // Drive: refused, unless the OS client allows it here, and then only
+        // for a request on the real, whole screen.
+        let drive = ["--mode", "drive", "--text", "hi"];
+        assert_eq!(parse_args(&s(&drive)).unwrap_err(), NO_DRIVE);
+        assert_eq!(
+            parse_args_for(&s(&drive), Err("not on this desktop")).unwrap_err(),
+            "not on this desktop"
+        );
+        let a = parse_args_for(&s(&drive), Ok(())).unwrap();
+        assert_eq!((a.mode, a.seconds), (Mode::Drive, DRIVE_SECONDS));
+        assert_eq!(parse_args(&s(&["--text", "hi"])).unwrap().seconds, 30);
+        let with = |extra: &[&str]| parse_args_for(&s(&[&drive[..], extra].concat()), Ok(()));
+        assert_eq!(with(&["--seconds", "5"]).unwrap().seconds, 5);
+        assert!(with(&["--fake"]).is_err() && with(&["--private", "firefox"]).is_err());
+        assert!(parse_args_for(&s(&["--mode", "drive"]), Ok(())).is_err(), "no request");
         assert!(
             parse_args(&s(&["--mode", "background"]))
                 .unwrap_err()

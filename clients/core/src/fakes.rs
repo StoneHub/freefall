@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Front, Input};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -31,6 +31,8 @@ pub struct FakeCapture {
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     /// What each grab blacked out (`CapturePlan::hidden_after_grab`).
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    /// The app in front (full-screen Drive).
+    pub front: Rc<RefCell<Option<Front>>>,
 }
 
 impl FakeCapture {
@@ -51,6 +53,7 @@ impl FakeCapture {
             plans: Rc::default(),
             opens_during_grab: Rc::default(),
             hidden: Rc::default(),
+            front: Rc::default(),
         }
     }
 }
@@ -75,6 +78,9 @@ impl Capture for FakeCapture {
     }
     fn windows(&self) -> Vec<WindowInfo> {
         self.windows.clone()
+    }
+    fn front(&self) -> Option<Front> {
+        self.front.borrow().clone()
     }
     fn password_manager_windows(&self) -> Vec<[f64; 4]> {
         self.password_managers.borrow().clone()
@@ -224,6 +230,7 @@ pub struct FakeHandles {
     pub plans: Rc<RefCell<Vec<CapturePlan>>>,
     pub opens_during_grab: Rc<RefCell<Vec<[f64; 4]>>>,
     pub hidden: Rc<RefCell<Vec<Vec<[f64; 4]>>>>,
+    pub front: Rc<RefCell<Option<Front>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -258,6 +265,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         plans: capture.plans.clone(),
         opens_during_grab: capture.opens_during_grab.clone(),
         hidden: capture.hidden.clone(),
+        front: capture.front.clone(),
     };
     (
         Backends {

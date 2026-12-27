@@ -1,6 +1,8 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use std::time::Duration;
+
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -14,6 +16,17 @@ pub struct Frame {
     /// The process the pixels came from: Some(binding) for a Private-mode
     /// frame built only from that process's windows, None for full screen.
     pub owner: Option<TargetBinding>,
+}
+
+/// The app in front of a shared whole screen: where the keys go in Drive.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Front {
+    pub binding: TargetBinding,
+    /// Shown to the model with the app's element table.
+    pub name: String,
+    /// Every shown top-level window, front to back, in global points; true
+    /// for this app's own. A place under another app's window is no target.
+    pub windows: Vec<([f64; 4], bool)>,
 }
 
 pub trait Capture {
@@ -44,6 +57,11 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// The app in front, read now. Default: None, for a backend that cannot
+    /// tell; a Drive session then sends no element table, so every click asks.
+    fn front(&self) -> Option<Front> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +112,31 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+}
+
+/// Puts the brain's question to the user, in a Drive session on a desktop
+/// someone looks at. Nothing the agent does may answer it: the session holds
+/// its queue while a question is open.
+pub trait Asker {
+    /// Show `question`; without an answer after `wait` it closes itself (a no).
+    fn ask(&mut self, question: &str, wait: Duration) -> Result<(), String>;
+    /// The answer, once there is one. Closed, timed out or failed is a no.
+    fn answer(&mut self) -> Option<bool>;
+    /// Take the question off the screen.
+    fn close(&mut self);
+}
+
+/// What `open "..."` opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    /// `observed.open`: "app" or "url".
+    pub kind: &'static str,
+    pub name: String,
+}
+
+/// Opens (or brings forward) an installed app, or a web link.
+pub trait Opener {
+    fn open(&mut self, target: &str) -> Result<Opened, String>;
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

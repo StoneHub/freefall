@@ -43,6 +43,66 @@ pub struct Gate {
     sharing: Option<String>,
 }
 
+/// The file the desktops the user gave control of live in, under `~/.freefall`.
+pub const CONTROL_FILE: &str = "client-control.json";
+
+/// Drive's own yes, before anything connects: the agent may move the mouse
+/// and type on one display. Kept per display, apart from the recipients, and
+/// never covered by `--yes`: control is given by a person at a terminal.
+pub struct ControlGate {
+    gate: Gate,
+    /// The display control is asked for, as the user knows it (`:7`).
+    display: String,
+}
+
+impl ControlGate {
+    pub fn new(path: Option<PathBuf>, display: &str, ask: Ask) -> Self {
+        ControlGate {
+            gate: Gate::new(path, false, ask),
+            display: display.into(),
+        }
+    }
+
+    /// The question on stderr, the answer from stdin, kept in
+    /// `~/.freefall/client-control.json`.
+    pub fn terminal(display: &str) -> Self {
+        let path = default_path().map(|p| p.with_file_name(CONTROL_FILE));
+        ControlGate::new(path, display, Box::new(ask_terminal))
+    }
+
+    /// Ok once the user typed yes for this display, now or on an earlier run.
+    pub fn check(&mut self, output: &mut dyn FnMut(String)) -> Result<(), String> {
+        let mut accepted = self.gate.accepted().unwrap_or_default();
+        if accepted.contains(&self.display) {
+            output(format!(
+                "control: allowed on display {} on an earlier run",
+                self.display
+            ));
+            return Ok(());
+        }
+        let question = format!(
+            "Freefall will move the mouse and type on display {}, in any app that is open or signed in there. \
+             It asks first before steps that could send, delete or pay, and before clicks on something it cannot \
+             name. Esc twice stops it. Type yes and Enter to allow this from now on, anything else to stop: ",
+            self.display
+        );
+        let answer = (self.gate.ask)(&question, &mut || {});
+        match answer.as_deref().map(|a| a.trim().to_ascii_lowercase()) {
+            Some(a) if a == "yes" || a == "y" => {}
+            Some(_) => return Err("nothing was done: you did not allow control".into()),
+            None => {
+                return Err("nothing was done: drive mode needs your yes once, typed in a terminal \
+                            (--yes does not cover it)"
+                    .into());
+            }
+        }
+        accepted.insert(self.display.clone());
+        self.gate.remember(accepted)?;
+        output(format!("control: allowed on display {}", self.display));
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct Stored {
     accepted: BTreeSet<String>,
@@ -363,6 +423,34 @@ mod tests {
             ["consent: accepted for OpenAI", "Freefall is sharing your full screen"]
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn control_needs_a_typed_yes_once_per_display() {
+        let d = dir("control");
+        let path = d.join(CONTROL_FILE);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let control = |display: &str, answer: Option<&str>| {
+            let (log, answer) = (asked.clone(), answer.map(String::from));
+            let ask = Box::new(move |q: &str, _idle: &mut dyn FnMut()| {
+                log.borrow_mut().push(q.to_string());
+                answer.clone()
+            });
+            ControlGate::new(Some(path.clone()), display, ask).check(&mut |_| {})
+        };
+        // Enter alone, a no and no terminal are no yes, and leave nothing behind.
+        for answer in [Some("\n"), Some("n\n"), Some("sure\n"), None] {
+            assert!(control(":7", answer).unwrap_err().starts_with("nothing was done"));
+        }
+        assert!(!path.exists());
+        assert!(asked.borrow()[0].contains("display :7"), "{:?}", asked.borrow());
+        control(":7", Some("Yes\n")).unwrap();
+        control(":7", None).unwrap();
+        assert_eq!(asked.borrow().len(), 5, "asked no more once allowed");
+        assert!(control(":0", None).is_err(), "another display asks again");
+        // The recipients' yes is another file: it gives no control.
+        assert_ne!(CONTROL_FILE, FILE);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

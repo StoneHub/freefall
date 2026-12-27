@@ -119,6 +119,10 @@ pub const BRAIN_TO_CLIENT: [&str; 20] = [
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
 pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
 
+/// The client opens apps and web links for `open "..."`: the brain's prompt
+/// then lists the line on a platform where it otherwise does not.
+pub const OPENS_APPS: &str = "open.apps";
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {

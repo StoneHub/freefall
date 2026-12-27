@@ -1488,6 +1488,7 @@ class Session:
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
+                opens_apps="open.apps" in self.capabilities and self.mode == "drive" and not self.local,
                 background=self.mode == "background",
                 private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Every app client but Private mode: the frame shows the whole

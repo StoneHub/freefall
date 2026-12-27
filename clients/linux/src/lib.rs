@@ -21,7 +21,12 @@
 //!   again for every bus name met while walking. Background mode acts through
 //!   Action, EditableText and Component.GrabFocus, never the pointer. Password
 //!   text is never read: the field is listed by role and frame only, and only
-//!   focused by element. Full-screen sessions do not touch AT-SPI at all.
+//!   focused by element. Full-screen sessions do not touch AT-SPI at all,
+//!   except in drive mode, which reads the app in front.
+//! - Drive mode (`--mode drive`, the real mouse and keyboard) on X11 only, and
+//!   only on the display named in `FREEFALL_DRIVE_DISPLAY` ([`drive_here`]):
+//!   a desktop set up for an agent. It needs a typed yes once per display and
+//!   shows the brain's questions in a window ([`ask`]).
 //!
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
@@ -32,6 +37,8 @@
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
 //! mapping, portal parsing) are pure and tested on any OS.
 
+pub mod apps;
+pub mod ask;
 pub mod atspi;
 pub mod ax;
 pub mod display;
@@ -59,11 +66,11 @@ pub mod pw;
 pub mod x11;
 
 use freefall_client_core::backend::Backends;
-use freefall_client_core::consent::Gate;
+use freefall_client_core::consent::{ControlGate, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{self, Args, Drive, FAKE_TARGET, RunHooks};
 use freefall_client_core::session::UserMonitor;
 
 use crate::monitor::{ChannelMonitor, StopMethods};
@@ -163,6 +170,10 @@ pub fn with_cause(why: String, cause: Option<String>) -> String {
 pub const MAX_WIDTH_USAGE: &str = "       [--max-width N]  scale screenshots down to at most N px wide (default 1920; \
      1280 helps a slow model on this computer, public #1225)";
 
+/// Drive mode, after the flags in `--help`.
+pub const DRIVE_USAGE: &str =
+    "       [--mode drive]  the real mouse and keyboard, only on the X display named in FREEFALL_DRIVE_DISPLAY";
+
 /// `freefall-linux stop`, after the flags in `--help`.
 pub const STOP_USAGE: &str = "freefall-linux stop     stop the running client on any desktop (or kill -USR1 <pid>)";
 
@@ -197,12 +208,41 @@ pub fn take_max_width(args: Vec<String>) -> Result<(Vec<String>, Option<u32>), S
     Ok((rest, width))
 }
 
+/// The X display drive mode may act on, set by whoever set that desktop up
+/// for an agent. Anywhere else (a person's own session, Wayland) it is refused.
+pub const DRIVE_DISPLAY: &str = "FREEFALL_DRIVE_DISPLAY";
+
+/// The display drive mode may act on in this session, or why it may not.
+pub fn drive_here(env: &dyn Fn(&str) -> Option<String>) -> Result<String, &'static str> {
+    const REFUSED: &str = "drive mode is off here: it runs only on an X display set up for an agent \
+         (FREEFALL_DRIVE_DISPLAY names that display)";
+    let set = |k: &str| env(k).filter(|v| !v.is_empty());
+    match (display::detect(env), set("DISPLAY"), set(DRIVE_DISPLAY)) {
+        (display::DisplayServer::X11, Some(here), Some(allowed)) if here == allowed => Ok(here),
+        _ => Err(REFUSED),
+    }
+}
+
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> {
+    let drive = match a.mode {
+        Mode::Drive => {
+            let display = drive_here(&|k| std::env::var(k).ok())?;
+            Some(Drive {
+                control: ControlGate::terminal(&display),
+                asker: Box::new(ask::ZenityAsker::installed()?),
+                opener: app_opener()?,
+            })
+        }
+        _ => None,
+    };
     let real = real_backends(a.mode, a.private.as_deref())?;
     // Plainly, before anything acts: what stops this run, and what is missing.
     for line in real.stops.lines() {
         output(line);
+    }
+    if a.mode == Mode::Drive && !real.stops.esc_twice {
+        return Err("drive mode needs Esc twice to stop it, and that did not start here".into());
     }
     let monitor = require_monitor(a.mode, real.monitor).map_err(|why| with_cause(why, real.monitor_error))?;
     let hooks = RunHooks {
@@ -212,6 +252,7 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         // What is shared, printed once the user said yes.
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
         owner_token: None,
+        drive,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -239,10 +280,11 @@ pub fn main() -> i32 {
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
-    let a = match runner::parse_args(&args) {
+    let drive = drive_here(&|k| std::env::var(k).ok()).map(|_| ());
+    let a = match runner::parse_args_for(&args, drive) {
         Ok(a) => a,
         Err(e) if e == runner::USAGE => {
-            println!("{e}\n{MAX_WIDTH_USAGE}\n{STOP_USAGE}");
+            println!("{e}\n{MAX_WIDTH_USAGE}\n{DRIVE_USAGE}\n{STOP_USAGE}");
             return 0;
         }
         Err(e) => {
@@ -291,6 +333,18 @@ pub fn stop_command(rest: &[String], path: Option<std::path::PathBuf>, output: &
             eprintln!("error: {err}");
             1
         }
+    }
+}
+
+/// What `open "..."` uses in drive mode.
+fn app_opener() -> Result<Box<dyn freefall_client_core::backend::Opener>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(x11::AppOpener::new(x11::X11::connect()?)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("the real Linux backends run on Linux only; use --fake here".into())
     }
 }
 
@@ -345,14 +399,17 @@ mod linux {
         let (keys_monitor, tx) = ChannelMonitor::new();
         let mut stops = StopMethods::default();
         let mut monitors = Vec::new();
-        // AT-SPI only in Private mode: full screen reads no app's tree, so it
-        // neither connects to the accessibility bus nor turns it on.
-        let mut atspi = match private {
-            Some(_) => Some(
+        // AT-SPI only in Private mode, and in drive mode for the app in front:
+        // any other full-screen session reads no app's tree, so it neither
+        // connects to the accessibility bus nor turns it on.
+        let mut atspi = if private.is_some() || mode == Mode::Drive {
+            let what = if private.is_some() { "Private" } else { "drive" };
+            Some(
                 atspi_dbus::DbusSource::connect()
-                    .map_err(|err| format!("Private mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
-            ),
-            None => None,
+                    .map_err(|err| format!("{what} mode needs the AT-SPI bus (at-spi2-core): {err}"))?,
+            )
+        } else {
+            None
         };
         match server {
             DisplayServer::None => Err("no graphical session (DISPLAY or WAYLAND_DISPLAY is not set)".into()),
@@ -577,6 +634,26 @@ mod tests {
         assert!(poll().is_empty());
         #[cfg(not(target_os = "linux"))]
         assert!(real_backends(Mode::DryRun, None).err().unwrap().contains("Linux only"));
+    }
+
+    #[test]
+    fn drive_runs_only_on_the_x_display_set_up_for_it() {
+        let here =
+            |vars: &[(&str, &str)]| drive_here(&|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
+        assert_eq!(here(&[("DISPLAY", ":7"), (DRIVE_DISPLAY, ":7")]), Ok(":7".into()));
+        for vars in [
+            &[("DISPLAY", ":7")][..],
+            &[("DISPLAY", ":0"), (DRIVE_DISPLAY, ":7")],
+            &[("DISPLAY", ""), (DRIVE_DISPLAY, "")],
+            &[(DRIVE_DISPLAY, ":7")],
+            &[
+                ("DISPLAY", ":7"),
+                (DRIVE_DISPLAY, ":7"),
+                ("WAYLAND_DISPLAY", "wayland-0"),
+            ],
+        ] {
+            assert!(here(vars).unwrap_err().contains("drive mode is off here"), "{vars:?}");
+        }
     }
 
     use freefall_client_core::Client;

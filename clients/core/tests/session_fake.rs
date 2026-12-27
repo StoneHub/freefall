@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, Input};
+use freefall_client_core::backend::{Asker, AxAction, Front, Input, Opened, Opener};
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::media;
 use freefall_client_core::plan::PlannedEvent;
@@ -1717,4 +1717,283 @@ fn a_target_hidden_from_the_first_capture_is_reported_too() {
         held[0].1["frames_held"],
         "the window is minimized or on another desktop"
     );
+}
+
+// ------------------------------------------------ Drive on the whole screen
+
+type Shared<T> = std::rc::Rc<std::cell::RefCell<T>>;
+
+/// The user at the desktop: what was asked, what they answer, what is closed.
+#[derive(Default, Clone)]
+struct User {
+    asked: Shared<Vec<String>>,
+    answer: Shared<Option<bool>>,
+    closed: Shared<u32>,
+    opened: Shared<Vec<String>>,
+}
+
+impl Asker for User {
+    fn ask(&mut self, question: &str, wait: Duration) -> Result<(), String> {
+        assert!(wait < Duration::from_secs(60), "gone before the brain stops waiting");
+        self.asked.borrow_mut().push(question.into());
+        Ok(())
+    }
+    fn answer(&mut self) -> Option<bool> {
+        self.answer.borrow_mut().take()
+    }
+    fn close(&mut self) {
+        *self.closed.borrow_mut() += 1;
+    }
+}
+
+impl Opener for User {
+    fn open(&mut self, target: &str) -> Result<Opened, String> {
+        self.opened.borrow_mut().push(target.into());
+        match target {
+            "Browser" => Ok(Opened {
+                kind: "app",
+                name: "Firefox".into(),
+            }),
+            _ => Err("open_not_found".into()),
+        }
+    }
+}
+
+const OTHER: TargetBinding = TargetBinding { pid: 7, start_time: 5 };
+
+fn in_front(binding: TargetBinding) -> Option<Front> {
+    Some(Front {
+        binding,
+        name: "firefox".into(),
+        // A panel lies over the bottom of the app's window.
+        windows: vec![([0.0, 700.0, 1280.0, 100.0], false), ([0.0, 0.0, 1280.0, 800.0], true)],
+    })
+}
+
+/// A full-screen Drive session with the app in front showing two buttons,
+/// the second under the panel.
+fn desktop() -> (Client<MemTransport>, Brain, FakeHandles, User) {
+    let user = User::default();
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-linux/0.3");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.3"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.set_drive(Box::new(user.clone()), Box::new(user.clone()));
+    c.start(Duration::from_secs(1)).unwrap();
+    let create = brain.expect("session.create");
+    assert_eq!(create["drive_consent"], true);
+    assert!(create["target_app"].is_null());
+    assert_eq!(create["capabilities"], json!(["ax.query", "ax.elements", "open.apps"]));
+    *h.front.borrow_mut() = in_front(APP);
+    *h.tree.borrow_mut() = vec![
+        button("Save", [10, 10, 80, 30], true),
+        button("Under", [10, 720, 80, 30], true),
+    ];
+    (c, brain, h, user)
+}
+
+fn frame(c: &mut Client<MemTransport>, brain: &mut Brain) -> Vec<(String, Value)> {
+    assert!(c.capture_once().unwrap());
+    drain(brain)
+}
+
+fn drive(id: &str, line: &str) -> Value {
+    json!({"cmd_id": id, "line": line, "frame_seq": 1, "mode": "drive"})
+}
+
+fn ask(c: &mut Client<MemTransport>, brain: &mut Brain, id: &str) {
+    brain.say(
+        "confirm.request",
+        json!({"confirm_id": id, "summary": "click Send", "countdown_s": 60}),
+    );
+    c.pump(T).unwrap();
+}
+
+/// Pump until the client answers `confirm_id`.
+fn answered(c: &mut Client<MemTransport>, brain: &mut Brain) -> (Value, Vec<String>) {
+    let mut before = Vec::new();
+    for _ in 0..100 {
+        c.pump(Duration::from_millis(10)).unwrap();
+        for (kind, data) in drain(brain) {
+            if kind == "confirm.reply" {
+                return (data, before);
+            }
+            before.push(kind);
+        }
+    }
+    panic!("no answer: {before:?}");
+}
+
+#[test]
+fn drive_lists_the_app_in_front_and_marks_what_another_window_covers() {
+    let (mut c, mut brain, h, _) = desktop();
+    let table = |sent: &[(String, Value)]| sent.iter().find(|(k, _)| k == "ax.elements").map(|(_, d)| d.clone());
+    let first = table(&frame(&mut c, &mut brain)).unwrap();
+    assert_eq!(first["app"], "firefox");
+    assert_eq!(first["elements"].as_array().unwrap().len(), 2);
+    assert_eq!(first["covered"], json!([2]), "the button under the panel");
+    assert_eq!(*h.ax_reads.borrow().last().unwrap(), APP);
+    // The same app with the same controls again: unchanged.
+    assert_eq!(table(&frame(&mut c, &mut brain)).unwrap()["unchanged"], true);
+    // The panel went away: a new table, although no control changed.
+    h.front.borrow_mut().as_mut().unwrap().windows.remove(0);
+    let third = table(&frame(&mut c, &mut brain)).unwrap();
+    assert!(third["unchanged"].is_null() && third["covered"].is_null(), "{third}");
+    // Nothing in front, or a tree that cannot be read: no table, so the
+    // brain asks before it clicks. The session goes on.
+    *h.front.borrow_mut() = None;
+    assert!(table(&frame(&mut c, &mut brain)).is_none());
+    *h.front.borrow_mut() = in_front(APP);
+    *h.ax_fail.borrow_mut() = Some("timeout".into());
+    assert!(table(&frame(&mut c, &mut brain)).is_none());
+}
+
+#[test]
+fn drive_forgets_the_focus_once_the_app_in_front_cannot_be_read() {
+    let (mut c, mut brain, h, _) = desktop();
+    h.tree.borrow_mut()[0].focused = true;
+    let focus = |sent: &[(String, Value)]| {
+        sent.iter()
+            .filter(|(k, _)| k == "client.state")
+            .map(|(_, d)| d["ax_focus"]["title"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(focus(&frame(&mut c, &mut brain)), [json!("Save")]);
+    *h.ax_fail.borrow_mut() = Some("timeout".into());
+    assert_eq!(focus(&frame(&mut c, &mut brain)), [Value::Null]);
+    assert!(focus(&frame(&mut c, &mut brain)).is_empty(), "said once");
+}
+
+#[test]
+fn an_element_line_never_reaches_a_look_alike_in_another_app() {
+    let (mut c, mut brain, h, _) = desktop();
+    frame(&mut c, &mut brain);
+    let press = |id: &str| {
+        let mut c = drive(id, "press #1");
+        c["element"] = json!({"table": "t1", "n": 1});
+        c
+    };
+    let r = command(&mut brain, &mut c, json!([press("e1")]));
+    assert_eq!(r[0]["ok"], true, "{r:?}");
+    // Another app came forward, with the same button in the same place.
+    *h.front.borrow_mut() = in_front(OTHER);
+    for node in h.tree.borrow_mut().iter_mut() {
+        node.owner = Some(OTHER);
+    }
+    let r = command(&mut brain, &mut c, json!([press("e2")]));
+    assert_eq!(r[0]["error"], "stale_target");
+    assert_eq!(h.acted.borrow().len(), 1);
+}
+
+#[test]
+fn drive_asks_before_keys_go_into_a_password_field_or_an_app_it_cannot_read() {
+    let (mut c, mut brain, h, _) = desktop();
+    frame(&mut c, &mut brain);
+    let typed = |c: &mut Client<MemTransport>, brain: &mut Brain, id: &str| {
+        command(brain, c, json!([drive(id, "type \"hello\"")]))[0].clone()
+    };
+    assert_eq!(typed(&mut c, &mut brain, "k1")["ok"], true);
+    let mut field = button("", [10, 100, 200, 30], true);
+    (field.role, field.title, field.secure, field.focused) = ("password".into(), None, true, true);
+    h.tree.borrow_mut().push(field);
+    assert_eq!(typed(&mut c, &mut brain, "k2")["error"], privacy::SECURE_FIELD);
+    h.tree.borrow_mut().pop();
+    *h.front.borrow_mut() = None;
+    assert_eq!(typed(&mut c, &mut brain, "k3")["error"], privacy::SECURE_FIELD);
+}
+
+#[test]
+fn a_question_goes_to_the_user_and_nothing_runs_or_is_seen_until_they_answer() {
+    let (mut c, mut brain, h, user) = desktop();
+    frame(&mut c, &mut brain);
+    // The agent holds a key as the question comes: it is let go first.
+    command(&mut brain, &mut c, json!([drive("h", "hold shift")]));
+    ask(&mut c, &mut brain, "q1");
+    assert_eq!(*user.asked.borrow(), ["click Send"]);
+    assert!(h.held.borrow().is_empty());
+    let posted = h.posted.borrow().len();
+    // A click sent meanwhile could land on the question: it waits.
+    brain.say("computer.commands", json!({"cmds": [drive("c1", "click 640 400")]}));
+    for _ in 0..5 {
+        c.pump(Duration::from_millis(5)).unwrap();
+    }
+    assert!(!c.capture_once().unwrap(), "no picture of the question");
+    // Moving the mouse to answer it is no takeover.
+    let mouse = |t| UserEvent {
+        kind: UserEventKind::MouseDown,
+        tag: 0,
+        t,
+    };
+    assert_eq!(c.on_user_event(mouse(1.0)).unwrap(), Decision::Ignore);
+    assert_eq!(h.posted.borrow().len(), posted);
+    assert!(drain(&mut brain).is_empty());
+    // The yes goes out with a fresh picture first, then the click runs.
+    *user.answer.borrow_mut() = Some(true);
+    let (reply, before) = answered(&mut c, &mut brain);
+    assert_eq!(reply, json!({"confirm_id": "q1", "approved": true}));
+    assert!(before.contains(&"media".to_string()), "{before:?}");
+    for _ in 0..5 {
+        c.pump(Duration::from_millis(5)).unwrap();
+    }
+    assert!(h.posted.borrow().len() > posted, "the click ran after the answer");
+    // A no is a no.
+    ask(&mut c, &mut brain, "q2");
+    *user.answer.borrow_mut() = Some(false);
+    assert_eq!(answered(&mut c, &mut brain).0["approved"], false);
+}
+
+#[test]
+fn a_question_closes_with_a_no_on_a_stop_a_newer_one_or_the_end_of_the_task() {
+    let no = |sent: Vec<(String, Value)>, id: &str| {
+        let reply = sent.iter().find(|(k, _)| k == "confirm.reply").unwrap();
+        assert_eq!(reply.1, json!({"confirm_id": id, "approved": false}));
+    };
+    // A newer question.
+    let (mut c, mut brain, _, user) = desktop();
+    ask(&mut c, &mut brain, "q1");
+    drain(&mut brain);
+    ask(&mut c, &mut brain, "q2");
+    no(drain(&mut brain), "q1");
+    assert_eq!(*user.closed.borrow(), 1);
+    // The task ended.
+    brain.say("computer.label.updated", json!({"label": "Paused"}));
+    c.pump(T).unwrap();
+    no(drain(&mut brain), "q2");
+    assert_eq!(*user.closed.borrow(), 2);
+    // Esc twice, also while a question is open.
+    ask(&mut c, &mut brain, "q3");
+    c.on_user_event(esc(10.0)).unwrap();
+    assert_eq!(c.on_user_event(esc(10.3)).unwrap(), Decision::KillAll);
+    no(drain(&mut brain), "q3");
+    assert!(c.stopped());
+    // Stopped: nothing is asked any more, and the answer is no.
+    ask(&mut c, &mut brain, "q4");
+    no(drain(&mut brain), "q4");
+    assert_eq!(user.asked.borrow().len(), 3);
+    // Exit takes an open question with it.
+    let (mut c, mut brain, _, user) = desktop();
+    ask(&mut c, &mut brain, "q5");
+    drop(c);
+    assert_eq!(*user.closed.borrow(), 1);
+}
+
+#[test]
+fn drive_opens_an_app_by_name_and_says_when_there_is_none() {
+    let (mut c, mut brain, h, user) = desktop();
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([drive("o1", "open \"Browser\""), drive("o2", "open \"Nope\"")]),
+    );
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "open", "open": "app", "opened_app": "Firefox"})
+    );
+    assert_eq!(r[1]["error"], "open_not_found");
+    assert_eq!(*user.opened.borrow(), ["Browser", "Nope"]);
+    assert!(h.posted.borrow().is_empty(), "no key or click for it");
 }

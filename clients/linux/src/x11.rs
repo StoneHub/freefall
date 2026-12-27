@@ -8,10 +8,11 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Capture, Frame, Input};
+use freefall_client_core::backend::{Capture, Frame, Front, Input, Opened, Opener};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
@@ -22,12 +23,14 @@ use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    self, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState, Window,
+    self, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat,
+    ImageOrder, MapState, Window,
 };
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use crate::apps;
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
@@ -46,6 +49,7 @@ struct Atoms {
     wm_pid: u32,
     wm_state: u32,
     wm_state_hidden: u32,
+    active_window: u32,
 }
 
 /// One X connection with what every backend needs from it.
@@ -69,6 +73,7 @@ impl X11 {
             wm_pid: atom(b"_NET_WM_PID")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+            active_window: atom(b"_NET_ACTIVE_WINDOW")?,
         };
         Ok(X11 {
             conn,
@@ -292,6 +297,65 @@ impl X11 {
             });
         }
         out
+    }
+
+    /// The window the window manager gave the keys to.
+    fn active(&self) -> Option<X11Window> {
+        let id = *self
+            .prop32(self.root, self.atoms.active_window, AtomEnum::WINDOW, 1)
+            .first()?;
+        if id == x11rb::NONE { None } else { self.describe(id) }
+    }
+
+    /// Ask the window manager to bring a window forward, as a taskbar does.
+    fn activate(&self, id: Window) -> Result<(), String> {
+        let event = ClientMessageEvent::new(32, id, self.atoms.active_window, [2, 0, 0, 0, 0]);
+        self.conn
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            )
+            .map_err(e)?;
+        self.conn.sync().map_err(e)
+    }
+
+    /// Every shown top-level window front to back with its frame, and whether
+    /// it belongs to `pid`: the server's own stacking, so panels, menus and
+    /// windows no window manager lists count too.
+    fn stack(&self, pid: u32) -> Vec<([f64; 4], bool)> {
+        let managed: HashMap<Window, Option<u32>> = self.list().into_iter().map(|w| (w.frame, w.pid)).collect();
+        let tops = self
+            .conn
+            .query_tree(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|t| t.children)
+            .unwrap_or_default();
+        tops.into_iter()
+            .rev()
+            .filter_map(|id| {
+                let attrs = self.conn.get_window_attributes(id).ok()?.reply().ok()?;
+                if attrs.map_state != MapState::VIEWABLE {
+                    return None;
+                }
+                let g = self.conn.get_geometry(id).ok()?.reply().ok()?;
+                let border = 2 * g.border_width as i32;
+                let rect = [
+                    g.x as f64,
+                    g.y as f64,
+                    (g.width as i32 + border) as f64,
+                    (g.height as i32 + border) as f64,
+                ];
+                let owner = managed.get(&id).copied().flatten().or_else(|| {
+                    self.prop32(id, self.atoms.wm_pid, AtomEnum::CARDINAL, 1)
+                        .first()
+                        .copied()
+                });
+                Some((rect, owner == Some(pid)))
+            })
+            .collect()
     }
 
     /// The names a window's app goes by: /proc name, executable, WM_CLASS.
@@ -650,6 +714,126 @@ impl Capture for X11Capture {
             width: canvas.width,
             height: canvas.height,
             owner,
+        })
+    }
+
+    fn front(&self) -> Option<Front> {
+        let w = self.x.active()?;
+        let pid = w.pid?;
+        let names = self.x.app_names(&w);
+        Some(Front {
+            binding: TargetBinding {
+                pid,
+                start_time: self.probe.start_time(pid)?,
+            },
+            // The window class reads best (Firefox), then the process name.
+            name: names.last().cloned().unwrap_or_default(),
+            windows: self.x.stack(pid),
+        })
+    }
+}
+
+// ------------------------------------------------------------------ open "..."
+
+/// How long an app may take to come to the front after `open`.
+const OPEN_WAIT: Duration = Duration::from_secs(12);
+const OPEN_POLL: Duration = Duration::from_millis(100);
+
+/// `open "..."` in drive mode: a running app is brought forward, an installed
+/// one started (`gtk-launch`), and a web link handed to `browser`.
+pub struct AppOpener {
+    x: X11,
+    apps: Vec<apps::App>,
+    browser: String,
+}
+
+impl AppOpener {
+    pub fn new(x: X11) -> AppOpener {
+        let env = |k: &str| std::env::var(k).ok();
+        AppOpener {
+            x,
+            apps: apps::installed(&apps::folders(&env), &env("XDG_CURRENT_DESKTOP").unwrap_or_default()),
+            browser: env("BROWSER")
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "xdg-open".into()),
+        }
+    }
+
+    /// The topmost window of an app that goes by one of `names`.
+    fn window_of(&self, names: &[String]) -> Option<Window> {
+        self.x
+            .list()
+            .iter()
+            .rev()
+            .find(|w| self.x.app_names(w).iter().any(|n| names.contains(&n.to_lowercase())))
+            .map(|w| w.id)
+    }
+
+    fn start(program: &str, argument: &str) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        // In a group of its own: a Ctrl+C in the terminal ends the run, not the app.
+        let mut child = Command::new(program)
+            .arg(argument)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|err| format!("open_failed: {program}: {err}"))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+
+    /// Wait until a window of `names`, or any window that was not in front
+    /// before, has the keys.
+    fn wait_in_front(&self, before: Option<Window>, names: &[String]) -> bool {
+        let deadline = Instant::now() + OPEN_WAIT;
+        let mut raised = false;
+        while Instant::now() < deadline {
+            let active = self.x.active();
+            let its_own = active
+                .as_ref()
+                .is_some_and(|w| self.x.app_names(w).iter().any(|n| names.contains(&n.to_lowercase())));
+            if its_own || active.is_some_and(|w| Some(w.id) != before) {
+                return true;
+            }
+            // It opened behind, or was open already: bring it forward, once.
+            if !raised && let Some(id) = self.window_of(names) {
+                raised = self.x.activate(id).is_ok();
+            }
+            std::thread::sleep(OPEN_POLL);
+        }
+        false
+    }
+}
+
+impl Opener for AppOpener {
+    fn open(&mut self, target: &str) -> Result<Opened, String> {
+        let before = self.x.active().map(|w| w.id);
+        if apps::is_web_link(target) {
+            Self::start(&self.browser, target.trim())?;
+            let program = self.browser.rsplit('/').next().unwrap_or_default().to_lowercase();
+            // The page's own loading is the next frame's business.
+            self.wait_in_front(before, &[program]);
+            return Ok(Opened {
+                kind: "url",
+                name: String::new(),
+            });
+        }
+        if target.contains("://") || target.contains('/') || target.starts_with("mailto:") {
+            return Err("bad_command: this client opens apps by name and web links only".into());
+        }
+        let app = apps::find(target, &self.apps)?.clone();
+        match self.window_of(&app.goes_by) {
+            Some(id) => self.x.activate(id)?,
+            None => Self::start("gtk-launch", &app.id)?,
+        }
+        if !self.wait_in_front(before, &app.goes_by) {
+            return Err(format!("open_not_frontmost: {} did not come to front", app.name));
+        }
+        Ok(Opened {
+            kind: "app",
+            name: app.name,
         })
     }
 }

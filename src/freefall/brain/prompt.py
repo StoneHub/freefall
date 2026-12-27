@@ -142,6 +142,19 @@ OPEN_COMMAND_LINE = (
     "copy X Y W H              (copy that part of the screenshot to the clipboard as a picture; paste it with press cmd+v)\n"
 )
 
+# The Linux client in drive mode opens apps and web links itself (capability
+# `open.apps`): the app menu and its search are not on every desktop, and a
+# click on a launcher asks.
+_LINUX_SEARCH_LINE = "- Press win (the Super key) to open the app search, ctrl+l"
+_LINUX_OPEN_LINE = (
+    '- To open an app or switch to one, write open "Name" (open "Firefox", open "Terminal"), never a click on a '
+    "launcher or a search for it. Press ctrl+l"
+)
+LINUX_OPEN_COMMAND_LINE = (
+    'open "Name"               (open an app, or switch to it: open "Firefox")\n'
+    'open "https://example.com"   (open a web page in the browser)\n'
+)
+
 # Background mode acts inside one app at a time without the user's focus or
 # pointer. Said every turn, because a model's habit is Spotlight first.
 BACKGROUND_HINT = (
@@ -265,6 +278,7 @@ def system_prompt(
     platform: str | None = None,
     language: str = "",
     app_client: bool = False,
+    opens_apps: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
 ) -> str:
@@ -272,6 +286,9 @@ def system_prompt(
 
     app_client: the Freefall app executes the lines (it has `open "Name"`):
     on macOS the prompt lists it and stops suggesting Spotlight.
+
+    opens_apps: the Linux client opens apps and links (capability
+    `open.apps`): the prompt lists `open` there too.
 
     pointer: add the `point "..."` line. Its instruction carries no
     coordinates, so it reads the same in every space.
@@ -291,6 +308,10 @@ def system_prompt(
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
+        )
+    elif opens_apps and not guide and platform == "linux":
+        prompt = prompt.replace(_LINUX_SEARCH_LINE, _LINUX_OPEN_LINE).replace(
+            "wait MS ", LINUX_OPEN_COMMAND_LINE + "wait MS ", 1
         )
     if not draw:
         prompt = prompt.replace(DRAW_SECTION, "")

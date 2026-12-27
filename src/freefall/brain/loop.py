@@ -434,6 +434,7 @@ class BrainConfig:
     draw_visible: bool = False
     # The Freefall app client runs the lines: it can `open "Name"` (prompt.py).
     app_client: bool = False
+    opens_apps: bool = False  # the client's `open.apps`: `open "Name"` works on Linux too
     # Background mode: input goes to one app's pid, so global shortcuts
     # (Spotlight, Start, the app switcher) never reach the system. They are
     # refused here with feedback, and the rest of that turn is skipped: its
@@ -3601,6 +3602,7 @@ class Brain:
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
+            opens_apps=self.cfg.opens_apps,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )

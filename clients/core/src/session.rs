@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{Asker, AxAction, Backends, Front, Opener};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -183,13 +183,13 @@ pub struct Client<T: Transport> {
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
-    tables: VecDeque<(String, Vec<AxElement>)>,
-    /// The last table sent, its gate-only rows (`privacy::gate_table`), and
-    /// the frame size: the same again goes out as `unchanged`.
-    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
+    /// The tables sent, each with the app instance it lists.
+    tables: VecDeque<(String, TargetBinding, Vec<AxElement>)>,
+    /// The last table sent: the same again goes out as `unchanged`.
+    last_table: Option<SentTable>,
     table_serial: u32,
     arbiter: InputArbiter,
-    /// Successful Background actions not yet answered with a fresh frame (public #549).
+    /// Successful Background and Drive actions not yet answered with a fresh frame (public #549).
     background_actions: u8,
     /// Commands not finished yet, the running one first.
     queue: VecDeque<WireCommand>,
@@ -230,7 +230,28 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Shows the brain's questions; None: `ConfirmPolicy` answers them.
+    asker: Option<Box<dyn Asker>>,
+    /// Opens apps and links for `open "..."` in Drive.
+    opener: Option<Box<dyn Opener>>,
+    /// The question on the screen now.
+    asking: Option<Asking>,
 }
+
+/// What a table said: its app, its elements, its gate-only rows
+/// (`privacy::gate_table`), the covered ones, and the frame size.
+type SentTable = (TargetBinding, Vec<AxElement>, Vec<AxElement>, Vec<u32>, [u32; 2]);
+
+/// A question the user is looking at.
+struct Asking {
+    confirm_id: String,
+    /// The answer and when it came: it goes out `ASK_SETTLE` later.
+    answered: Option<(bool, Instant)>,
+}
+
+/// How long after an answer the reply waits: the question's window is gone
+/// and the app behind it has the keys again.
+const ASK_SETTLE: Duration = Duration::from_millis(300);
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
 /// and Windows list a minimized window and one on another desktop alike.
@@ -276,7 +297,17 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            asker: None,
+            opener: None,
+            asking: None,
         }
+    }
+
+    /// Drive on a desktop someone looks at: `asker` shows the brain's
+    /// questions, `opener` opens apps and links. Call it before `start`.
+    pub fn set_drive(&mut self, asker: Box<dyn Asker>, opener: Box<dyn Opener>) {
+        self.asker = Some(asker);
+        self.opener = Some(opener);
     }
 
     /// Read the brain socket for up to `timeout` without acting on anything:
@@ -305,12 +336,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
-        if self.cfg.mode == Mode::Background {
+        if matches!(self.cfg.mode, Mode::Background | Mode::Drive) {
             self.background_actions = self.background_actions.saturating_add(1);
         }
     }
 
-    /// Successful Background actions since the last call, including those
+    /// Successful Background and Drive actions since the last call, including those
     /// before a refusal (public #549: each gets a fresh frame).
     pub(crate) fn take_background_actions(&mut self) -> u8 {
         std::mem::take(&mut self.background_actions)
@@ -326,6 +357,21 @@ impl<T: Transport> Client<T> {
         self.cfg.scope.binding()
     }
 
+    /// Drive on the whole screen: the app in front now. Its controls are the
+    /// ones read; None in any other session (no other app is ever read).
+    fn front(&self) -> Option<Front> {
+        if self.cfg.mode != Mode::Drive || self.binding().is_some() {
+            return None;
+        }
+        self.b.capture.front()
+    }
+
+    /// The app instance whose controls this session reads and acts on: the
+    /// bound one, or in full-screen Drive the one in front.
+    fn subject(&self) -> Option<TargetBinding> {
+        self.binding().or_else(|| self.front().map(|f| f.binding))
+    }
+
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         let mut modes = vec![Mode::DryRun];
@@ -337,8 +383,12 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        if target_app.is_some() || self.cfg.mode == Mode::Drive {
+            // Element tables: of the bound target, or in Drive of the app in front.
+            capabilities.push(CAPABILITIES[1].to_string());
+        }
+        if self.opener.is_some() {
+            capabilities.push(OPENS_APPS.to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -421,7 +471,8 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        // No picture of the question itself: the agent never sees or acts on it.
+        if self.stopped || self.guard.tripped().is_some() || self.asking.is_some() {
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -457,6 +508,7 @@ impl<T: Transport> Client<T> {
         // Commands run in this same loop, so every input acknowledged so far
         // was posted before this instant and none during the grab.
         let captured = self.now();
+        let front = self.front();
         let frame = self.b.capture.grab(display, &plan)?;
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
@@ -497,19 +549,57 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
-        if let Some(target) = self.binding() {
-            self.send_table(target, seq, plan.region, size)?;
+        if let Some(target) = self.binding().or(front.as_ref().map(|f| f.binding)) {
+            self.send_table(target, front, seq, plan.region, size)?;
+        } else if self.cfg.mode == Mode::Drive {
+            self.forget_focus()?;
         }
         Ok(true)
     }
 
-    fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
-        let tree = self.b.ax.tree(target, region, size)?;
+    /// Nothing can be read of the app in front: what had focus before says
+    /// nothing about where the next key goes.
+    fn forget_focus(&mut self) -> Result<(), String> {
+        if self.reported_focus.take().is_none() {
+            return Ok(());
+        }
+        let held = self.b.input.held();
+        self.send_state(held, Point { x: 0.0, y: 0.0 }, None)
+    }
+
+    /// `front`: in full-screen Drive, the app in front as the frame was
+    /// taken. A tree that cannot be read there, or windows that moved while
+    /// it was read, send no table: the brain then asks before it clicks.
+    fn send_table(
+        &mut self,
+        target: TargetBinding,
+        front: Option<Front>,
+        seq: u32,
+        region: [f64; 4],
+        size: [u32; 2],
+    ) -> Result<(), String> {
+        let tree = match self.b.ax.tree(target, region, size) {
+            Ok(tree) => tree,
+            Err(e) if front.is_some() => {
+                self.log.push(format!("no element table: {e}"));
+                return self.forget_focus();
+            }
+            Err(e) => return Err(e),
+        };
+        if front.is_some() && self.front() != front {
+            self.log
+                .push("no element table: the windows changed while it was read".into());
+            return self.forget_focus();
+        }
         self.report_focus(&tree, target)?;
         let (elements, truncated) = privacy::element_table(&tree, target, size);
         let offscreen = privacy::gate_table(&tree, target, size, &elements);
-        if self.last_table.as_ref() == Some(&(elements.clone(), offscreen.clone(), size))
-            && let Some((table, _)) = self.tables.back()
+        let covered = front
+            .as_ref()
+            .map_or(Vec::new(), |f| covered(&elements, f, region, size));
+        let sent = (target, elements, offscreen, covered, size);
+        if self.last_table.as_ref() == Some(&sent)
+            && let Some((table, _, _)) = self.tables.back()
         {
             let table = table.clone();
             return self.send(
@@ -527,21 +617,22 @@ impl<T: Transport> Client<T> {
                 },
             );
         }
+        let (_, elements, offscreen, covered, _) = sent.clone();
         self.table_serial += 1;
         let table = format!("t{}", self.table_serial);
-        self.tables.push_back((table.clone(), elements.clone()));
+        self.tables.push_back((table.clone(), target, elements.clone()));
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), offscreen.clone(), size));
+        self.last_table = Some(sent);
         self.send(
             ev::AX_ELEMENTS,
             &AxElements {
                 table,
                 frame_seq: seq,
                 frame: size,
-                app: None,
-                covered: None,
+                app: front.map(|f| f.name),
+                covered: (!covered.is_empty()).then_some(covered),
                 elements: Some(elements),
                 truncated: truncated.then_some(true),
                 unchanged: None,
@@ -553,6 +644,7 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.poll_question()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let incoming = match self.unread.pop_front() {
@@ -581,6 +673,7 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.drop_question()?;
                 }
                 self.labels.push(l.label.clone());
             }
@@ -593,17 +686,14 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                if self.put_question(r)? {
+                    return Ok(());
+                }
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 // The summary is the line asked about: a typed value prints as its length.
                 self.log
                     .push(without_typed_text(&format!("confirm {:?}: {}", approved, r.summary)));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                self.reply(r.confirm_id.clone(), approved)?;
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
@@ -633,9 +723,84 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
+    fn reply(&mut self, confirm_id: String, approved: bool) -> Result<(), String> {
+        self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id, approved })
+    }
+
+    /// Show the brain's question to the user. False: nothing can show it here
+    /// (no asker, or it failed), so `ConfirmPolicy` answers.
+    fn put_question(&mut self, r: &ConfirmRequest) -> Result<bool, String> {
+        // One at a time: the brain gave up on the one before.
+        self.drop_question()?;
+        if self.stopped || self.asker.is_none() {
+            return Ok(false);
+        }
+        // Nothing the agent holds may reach the question's window.
+        self.release_input();
+        // Gone before the brain stops waiting, so a late yes never counts.
+        let wait = Duration::from_secs_f64((r.countdown_s - 2.0).clamp(5.0, 600.0));
+        match self.asker.as_mut().map(|a| a.ask(&r.summary, wait)) {
+            Some(Ok(())) => {
+                self.log.push(without_typed_text(&format!("asked: {}", r.summary)));
+                self.asking = Some(Asking {
+                    confirm_id: r.confirm_id.clone(),
+                    answered: None,
+                });
+                Ok(true)
+            }
+            Some(Err(e)) => {
+                self.log.push(format!("the question could not be shown: {e}"));
+                Ok(false)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Pass the user's answer on, once the question is off the screen and a
+    /// fresh frame shows what is there now.
+    fn poll_question(&mut self) -> Result<(), String> {
+        let Some(asking) = self.asking.as_mut() else {
+            return Ok(());
+        };
+        if asking.answered.is_none() {
+            asking.answered = match self.asker.as_mut() {
+                Some(asker) => asker.answer().map(|yes| (yes, Instant::now())),
+                None => Some((false, Instant::now())),
+            };
+        }
+        let Some((approved, at)) = asking.answered else {
+            return Ok(());
+        };
+        if at.elapsed() < ASK_SETTLE {
+            return Ok(());
+        }
+        let confirm_id = std::mem::take(&mut asking.confirm_id);
+        self.asking = None;
+        self.log
+            .push(format!("answered: {}", if approved { "yes" } else { "no" }));
+        self.capture_once()?;
+        self.reply(confirm_id, approved)
+    }
+
+    /// Take an open question off the screen; the brain hears a no.
+    fn drop_question(&mut self) -> Result<(), String> {
+        let Some(asking) = self.asking.take() else {
+            return Ok(());
+        };
+        if let Some(asker) = self.asker.as_mut() {
+            asker.close();
+        }
+        self.reply(asking.confirm_id, false)
+    }
+
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        // While a question is open nothing runs, so no click or key of the
+        // agent's can answer it.
+        if self.asking.is_some() {
+            return self.send_results();
+        }
         while let Some(c) = self.queue.front().cloned() {
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
@@ -804,18 +969,17 @@ impl<T: Transport> Client<T> {
         })
     }
 
-    /// Whether keys would land in a password field of the bound target: the
-    /// last element line focused one, it has keyboard focus, or the last
-    /// click landed in one. Reads roles, frames and focus only (no value).
-    /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
-    /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// Whether keys would land in a password field of the bound target (in
+    /// full-screen Drive, of the app in front): the last element line focused
+    /// one, it has keyboard focus, or the last click landed in one. Reads
+    /// roles, frames and focus only (no value). Fails closed: a read that
+    /// fails (a timeout, a dead bus), no app to read, or no frame to read it
+    /// for counts as a password field.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
-        let Some(target) = self.binding() else {
+        let Some(target) = self.subject() else {
             return true;
         };
         let (clicked, m) = match self.clicked {
@@ -885,9 +1049,9 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; a client with
+    /// no launcher says so instead of acknowledging it.
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -897,11 +1061,25 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
+        if self.cfg.mode == Mode::Drive
+            && let Some(opener) = self.opener.as_mut()
+        {
+            let opened = opener.open(name)?;
+            // Another app has the keys now.
+            self.clicked = None;
+            self.secure_focus = false;
+            self.record_action();
+            let mut observed = json!({ "via": "open", "open": opened.kind });
+            if opened.kind == "app" {
+                observed["opened_app"] = json!(opened.name);
+            }
+            return Ok(observed);
+        }
         Err("bad_command: this client cannot open apps or folders yet".into())
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
-        let target = self.binding().ok_or("no_target_app")?;
+        let target = self.subject().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
             Line::PressElement { n } | Line::TypeElement { n, .. } | Line::FocusElement { n } => *n,
@@ -910,7 +1088,12 @@ impl<T: Transport> Client<T> {
         if n != r.n {
             return Err("bad_command: element id differs from the table reference".into());
         }
-        let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+        // In full-screen Drive another app can be in front by now: its look-alike is not the element.
+        let (_, _, table) = self
+            .tables
+            .iter()
+            .find(|(t, app, _)| *t == r.table && *app == target)
+            .ok_or("stale_target")?;
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
@@ -1007,7 +1190,8 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        // Answering a question is no takeover; Esc twice still stops.
+        let busy = interrupts && self.asking.is_none() && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
@@ -1018,6 +1202,7 @@ impl<T: Transport> Client<T> {
             }
         };
         let released = self.release_input();
+        self.drop_question()?;
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
@@ -1097,11 +1282,34 @@ impl<T: Transport> Client<T> {
     }
 }
 
-/// Exit, an error or a panic: never leave a key or button down.
+/// Exit, an error or a panic: never leave a key or button down, or a question
+/// on the screen.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         let _ = self.release_input();
+        if self.asking.take().is_some()
+            && let Some(asker) = self.asker.as_mut()
+        {
+            asker.close();
+        }
     }
+}
+
+/// The numbers of the listed elements a click at their centre would not
+/// reach: the window on top there is not the front app's own, or there is
+/// none the client knows.
+fn covered(elements: &[AxElement], front: &Front, region: [f64; 4], size: [u32; 2]) -> Vec<u32> {
+    let scale = [region[2] / size[0].max(1) as f64, region[3] / size[1].max(1) as f64];
+    let own_on_top = |e: &AxElement| {
+        let x = region[0] + (e.x as f64 + e.w as f64 / 2.0) * scale[0];
+        let y = region[1] + (e.y as f64 + e.h as f64 / 2.0) * scale[1];
+        front
+            .windows
+            .iter()
+            .find(|(r, _)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3])
+            .is_some_and(|(_, own)| *own)
+    };
+    elements.iter().filter(|e| !own_on_top(e)).filter_map(|e| e.n).collect()
 }
 
 #[cfg(test)]
