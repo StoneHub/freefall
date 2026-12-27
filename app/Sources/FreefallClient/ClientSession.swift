@@ -1335,6 +1335,53 @@ public final class ClientSession {
         static let settled = 1.5
     }
 
+    /// After `open` in Drive, before its result goes out: wait until the
+    /// opened window has the keyboard, then send a picture.
+    ///
+    /// The result used to go out as soon as the app was in front. The model's
+    /// next picture was then often one of an app still opening, and the key
+    /// check (`FocusGuard`), which compares with the two focus reads before
+    /// that picture, met reads of the app used before: it refused every
+    /// Return, and every typed text with a space, of the turn after an `open`.
+    /// The check is the same as ever; now both reads are of the opened window.
+    enum OpenSettle {
+        static let every = 0.1
+        static let atMost = 1.5  // an app with no focused element ends the wait here
+        static let picture = 0.5
+    }
+
+    /// Asks for the picture; replaceable in tests.
+    lazy var sendPicture: (@escaping () -> Void) -> Void = { [weak self] done in
+        guard let c = self?.capturer else { return done() }
+        c.sendNow { DispatchQueue.main.async(execute: done) }
+    }
+
+    func settleOpen(ticket: UUID, then finish: @escaping () -> Void) {
+        guard axTrusted() else { return finish() }
+        let deadline = clock.now() + OpenSettle.atMost
+        func picture() {
+            var waiting = true
+            let done = { [weak self] in
+                guard waiting else { return }
+                waiting = false
+                if let self, self.generation == ticket { finish() }
+            }
+            sendPicture(done)
+            DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: done)
+        }
+        func read(after last: AXContainer?) {
+            startFocusRead(of: appForAX(nil, nil)) { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                let now = self.focusGuard.reads.last?.container
+                if (now != nil && now == last) || !(self.clock.now() < deadline) { return picture() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.every) { [weak self] in
+                    if self?.generation == ticket { read(after: now) }
+                }
+            }
+        }
+        read(after: nil)
+    }
+
     func followFocus() {
         focusFollow?.invalidate()
         focusFollows += 1
@@ -2265,6 +2312,11 @@ public final class ClientSession {
                 if out.ok, cmd.activate == true, self.config.mode == .background,
                    ["app", "folder"].contains(out.observed["open"] ?? "") {
                     self.events.log("cmd \(cmd.cmd_id): background open brought it forward (activate)")
+                }
+                // Drive's `open` changed the app in front (Private Drive's cannot).
+                if out.ok, out.observed["open"] != nil, backend.mode == .drive, self.config.targetApp == nil {
+                    self.settleOpen(ticket: ticket) { self.finish(cmd, out) }
+                    return
                 }
                 self.finish(cmd, out)
             }

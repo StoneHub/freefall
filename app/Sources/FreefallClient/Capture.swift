@@ -684,6 +684,26 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// One fresh picture now, sent although nothing may have changed since the
+    /// last frame, unless a newer one went out meanwhile. Then `done`, on the
+    /// capture queue, also when there is no picture.
+    func sendNow(then done: @escaping () -> Void) {
+        queue.async { [self] in
+            guard canSendFrames, !regionPending else { return done() }
+            let asked = clock.now(), generation = filterGeneration
+            snapshot(configuration(for: display)) { [weak self] pb in
+                guard let self else { return done() }
+                self.queue.async {
+                    if let pb, self.canSendFrames, self.filterGeneration == generation, self.lastSent < asked {
+                        self.lastSent = -.infinity  // due, as after a whole heartbeat
+                        self.process(pb, status: nil, displayTime: nil, captured: asked)
+                    }
+                    done()
+                }
+            }
+        }
+    }
+
     private func beginWatchdog(filter: SCContentFilter) {
         queue.async { [self] in
             snapshotFilter = filter
