@@ -104,17 +104,18 @@ import Testing
         // screen pushes out the oldest, never refuses), the kept ones stay,
         // and the circles left are the newest ones, in order.
         let t0 = BuddyModel.now
-        await run(s, done, (0..<30).map { "circle 100 100 \($0 + 5)" })
+        let circles = DrawLimits.maxOnScreen - DrawLimits.maxKept + 14  // more than fit
+        await run(s, done, (0..<circles).map { "circle 100 100 \($0 + 5)" })
         let elapsed = BuddyModel.now - t0
-        try #require(done.value.count == kept + 30, "\(done.value.count - kept) of 30 circles acknowledged after \(elapsed) s")
-        #expect(done.value.suffix(30).allSatisfy { $0.1.ok }, "\(done.value.suffix(30).compactMap(\.1.error))")
+        try #require(done.value.count == kept + circles, "\(done.value.count - kept) of \(circles) circles acknowledged after \(elapsed) s")
+        #expect(done.value.suffix(circles).allSatisfy { $0.1.ok }, "\(done.value.suffix(circles).compactMap(\.1.error))")
         let store = try #require(s.overlay?.drawing.store)
         #expect(store.board.kept == DrawLimits.maxKept)
         #expect(store.items.count <= DrawLimits.maxOnScreen)
         // Each circle is 1 pt wider than the one before (1 px radius = 0.5 pt).
         let widths = store.items.filter { !$0.keep }.map { Double($0.place.rect.width) }
         let newest = try #require(widths.last)
-        #expect(abs(newest - 34) < 0.01, "the newest circle must stay: \(widths)")
+        #expect(abs(newest - Double(circles + 4)) < 0.01, "the newest circle must stay: \(widths)")
         #expect(!widths.isEmpty && widths.count <= DrawLimits.maxOnScreen - DrawLimits.maxKept)
         #expect(widths.enumerated().allSatisfy { abs($0.element - (newest - Double(widths.count - 1 - $0.offset))) < 0.01 },
                 "\(widths)")
