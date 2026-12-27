@@ -10,7 +10,8 @@ user over ssh with a key of its own (no host ssh config, keys or agent):
   tart stop <vm>; tart delete <vm>
 
 It stops and deletes only a VM it cloned itself: a file in that VM's own
-folder says so (MARK), and a name some other VM has is an error.
+folder says so (MARK), and a name some other VM has is an error, as is one
+another runner uses at the moment.
 
 Nothing is shared with the host: no folder, no sound and no clipboard (Tart
 shares the clipboard by default, and cases copy and paste).
@@ -41,6 +42,11 @@ from pathlib import Path
 from typing import Callable
 
 from . import vocab
+
+try:
+    import fcntl
+except ImportError:  # not a Mac: only the tests load this module there
+    fcntl = None
 
 TART_VERSION = "2.43.0"
 TART_SHA256 = "5816bc7d7c292bea1255a0f6a394d3765b07fe776ed899cf8e8de4459a2c1411"  # tart.tar.gz of that release
@@ -193,6 +199,7 @@ class TartVM:
     dated_seed: list[dict] = field(default_factory=list)  # the seed's event_create steps
     process: object = None  # `tart run`
     tunnel: object = None  # `ssh -N -R`
+    lock: object = None  # the open file that holds this VM name (_lock)
 
     def _do(self, argv: list[str], timeout: float = 120.0, check: bool = True) -> Completed:
         self.commands.append(argv)
@@ -204,6 +211,7 @@ class TartVM:
     def reset(self) -> None:
         """A fresh clone of the base image, booted, with ssh answering (and,
         via_app, the brain and the app up)."""
+        self._lock()
         self.stop()
         if self.name in self._names():
             raise RuntimeError(f"harness: a VM named {self.name} exists and this suite did not make it: use --vm-name")
@@ -255,7 +263,7 @@ class TartVM:
             self.commands.append(argv)
             self.tunnel = self.spawn(argv)
         vendor, _, model = self.provider.partition(":")
-        words = [APP_PROVIDERS.get(vendor, "Demo"), model] + (["trace"] if self.trace else [])
+        words = [APP_PROVIDERS[vendor], model] + (["trace"] if self.trace else [])
         argv = self.ssh_argv(f"{HELPERS}/start_app.sh " + " ".join(shlex.quote(w) for w in words))
         self.commands.append(argv)
         env = {**self.env, "FREEFALL_PROVIDER": self.provider}
@@ -275,11 +283,27 @@ class TartVM:
     def _names(self) -> list[str]:
         return self._do([self.tart, "list", "--quiet"]).stdout.split()
 
+    def _lock(self) -> None:
+        """One runner per VM name, until this process ends: a clone that is
+        there when it starts was left behind, not in use."""
+        if self.lock is None and fcntl is not None:
+            self.home.mkdir(parents=True, exist_ok=True)
+            lock = open(self.home / f"{MARK}-{self.name}.lock", "w")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock.close()
+                raise RuntimeError(f"harness: another run uses the VM name {self.name}: use --vm-name") from None
+            self.lock = lock
+
     def stop(self) -> None:
-        """Ends and deletes the clone; a VM the suite did not make is left alone."""
-        if self.made_as("clone"):
+        """Ends and deletes the clone; a VM the suite did not make is left
+        alone, and so is one of another run."""
+        if (self.lock is not None or fcntl is None) and self.made_as("clone"):
             self.halt()
-            self._do([self.tart, "delete", self.name], check=False)
+            # Read again: that took a while, and the name may be another VM's now.
+            if self.made_as("clone"):
+                self._do([self.tart, "delete", self.name], check=False)
 
     def screenshot(self) -> bytes | None:
         """The VM's screen as a PNG, or None when it cannot be read. Never the host's."""

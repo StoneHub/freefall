@@ -499,6 +499,38 @@ def test_tart_deletes_its_own_clone_and_not_a_later_vm_of_that_name(tmp_path, ta
     assert deleted == ["freefall-e2e-case"]
 
 
+def test_a_vm_that_takes_the_name_while_the_clone_stops_is_not_deleted(tmp_path, tart_home):
+    deleted, folder = [], tart_home / "vms" / "freefall-e2e-case"
+
+    def run(argv, timeout):
+        if argv[1] == "clone":
+            folder.mkdir(parents=True)
+        if argv[1] == "stop":  # meanwhile someone deletes the clone and makes a VM of that name
+            shutil.rmtree(folder)
+            folder.mkdir()
+        if argv[1] == "delete":
+            deleted.append(argv[2])
+        return tart.Completed(0, "192.168.64.7" if argv[1] == "ip" else "")
+
+    vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=run, spawn=lambda a: None)
+    vm.reset()
+    vm.stop()
+    assert deleted == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Tart runs on Macs only")
+def test_two_runs_never_share_a_vm_name(tmp_path):
+    first, second = FakeRunner({"ip ": tart.Completed(0, "192.168.64.7\n")}), FakeRunner()
+    names = dict(key=tmp_path / "k", known_hosts=tmp_path / "kh", spawn=lambda a: None)
+    vm = tart.TartVM(run=first, **names)
+    vm.reset()
+    other = tart.TartVM(run=second, **names)
+    with pytest.raises(RuntimeError, match="another run uses the VM name"):
+        other.reset()
+    other.stop()  # the runner's last step, also after an error
+    assert second.calls == [] and vm.made_as("clone")
+
+
 @pytest.mark.parametrize(
     "mark, args, why",
     [
@@ -528,6 +560,11 @@ def test_a_run_through_the_app_says_that_it_acts(tmp_path, monkeypatch, capsys):
     run = ["--backend", "tart", "--out", str(tmp_path / "out"), "--provider", "ollama:x"]
     assert runner.main([*run, "--via", "app", "--id", "finder-002-new-folder"]) == 2
     assert "add --live" in capsys.readouterr().err
+    # A name the app has no provider for, or its Demo, would not act.
+    for provider in ("claude:x", "fake:scripted"):
+        case = ["--live", "--via", "app", "--id", "finder-002-new-folder", "--provider", provider]
+        assert runner.main([*run, *case]) == 2
+        assert "needs --provider anthropic|" in capsys.readouterr().err
     # Followups are typed into the app, which only --via app starts.
     followups = next(c["id"] for c in BY_ID.values() if c.get("followups"))
     assert runner.main([*run, "--live", "--id", followups]) == 2
@@ -562,18 +599,21 @@ def test_a_base_image_that_does_not_come_up_is_shut_down(tmp_path, monkeypatch, 
     assert halted == ["freefall-e2e-base"]
 
 
-def test_the_vm_gets_only_the_keys_its_models_read():
+def test_the_vm_gets_only_what_its_models_read():
     from freefall.config import DEFAULT_KEY_ENVS
 
     assert all(list(names) == DEFAULT_KEY_ENVS[v] for v, names in runner.VENDOR_KEYS.items())
-    shell = {f"{n}_API_KEY": n for n in ("GEMINI", "OPENROUTER", "TYPESAFE", "OLLAMA", "APP_STORE", "SOMETHING_ELSE")}
+    keys = {f"{n}_API_KEY": n for n in ("GEMINI", "GOOGLE", "OPENROUTER", "TYPESAFE", "OLLAMA", "APP_STORE")}
+    shell = {
+        f"FREEFALL_{n}_BASE_URL": n for n in ("OLLAMA", "OPENAI", "ALLOW_CLEARTEXT")
+    }  # the last is a safety switch
 
     def sent(*specs):
-        return sorted(runner.spec_keys(shell, list(specs)))
+        return sorted(runner.model_env(list(specs), keys, shell))
 
-    assert sent("gemini:gemini-4-helium", "local") == ["GEMINI_API_KEY"]
+    assert sent("gemini:gemini-4-helium", "local") == ["GEMINI_API_KEY"]  # not the second name it goes by
     assert sent("fake:scripted", "") == []
-    assert sent("ollama:gemini-like:4b", "gemini-decision") == ["GEMINI_API_KEY", "OLLAMA_API_KEY"]
+    assert sent("ollama:gemini-like:4b") == ["FREEFALL_OLLAMA_BASE_URL", "OLLAMA_API_KEY"]
     assert sent("openrouter:typesafe/x", "jev:openrouter:typesafe/jev") == ["OPENROUTER_API_KEY"]
     assert sent("structured:openrouter:google/gemini-x") == ["OPENROUTER_API_KEY"]
     assert sent("typesafe:jev-1", "Gemini-Live:x") == ["GEMINI_API_KEY", "TYPESAFE_API_KEY"]
@@ -594,7 +634,7 @@ def test_every_model_name_freefall_knows_gets_its_own_key_and_no_other():
     module |= {f"gemini_{m}": "gemini" for m in ("live", "computer_use", "decisions")}
     for name, mod in {**VENDORS, **DECIDERS}.items():
         vendor = name if mod == "openai_compatible" else module.get(mod, mod)
-        assert sorted(runner.spec_keys(keys, [f"{name}:x"])) == sorted(DEFAULT_KEY_ENVS.get(vendor, [])), name
+        assert list(runner.model_env([f"{name}:x"], keys, {})) == DEFAULT_KEY_ENVS.get(vendor, [])[:1], name
 
 
 def test_tart_clones_of_one_runner_share_one_hardware_address():
@@ -614,11 +654,6 @@ def test_set_names_a_setting_of_the_vms_brain():
     for bad in ("max_edge", "app.a b=c", "app.x=1 2", "PATH=/x", "a=b\nOPENAI_API_KEY=x"):
         with pytest.raises(ValueError):
             runner.settings_env([bad])
-
-
-def test_the_vms_brain_gets_only_the_model_servers_address_from_the_environment():
-    env = {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:1/v1", "FREEFALL_HOST": "x", "HOME": "/h"}
-    assert runner.base_urls(env) == {"FREEFALL_OLLAMA_BASE_URL": "http://127.0.0.1:1/v1"}
 
 
 def test_tart_via_app_starts_the_brain_with_the_key_on_stdin_only(tmp_path):
@@ -653,15 +688,9 @@ def test_tart_via_app_starts_the_brain_with_the_key_on_stdin_only(tmp_path):
     # The model server on this Mac is reached over ssh, loopback to loopback.
     tunnel = spawned[1]
     assert tunnel[0] == "ssh" and tunnel[tunnel.index("-R") + 1] == "127.0.0.1:11434:127.0.0.1:11434"
-    failed = tart.TartVM(
-        key=tmp_path / "k",
-        run=fake,
-        feed=lambda *a: tart.Completed(1, "", "no session"),
-        spawn=lambda a: None,
-        via_app=True,
-    )
+    vm.feed = lambda *a: tart.Completed(1, "", "no session")
     with pytest.raises(RuntimeError, match="harness: the app did not start"):
-        failed.reset()
+        vm.reset()
 
 
 def test_tart_puts_the_seeds_dated_events_back_when_the_image_is_from_another_day(tmp_path):
@@ -1335,7 +1364,8 @@ def test_a_typed_word_in_the_answer_is_read_from_the_trace(tmp_path, monkeypatch
     monkeypatch.setenv("SOME_API_KEY", "not-a-real-key-0123456789")
     typed_text.remember("renew passport")
     tel = telemetry.Telemetry(tmp_path, SessionClock(), session_id="s")
-    tel.event("turn_done", turn=1, text='answer "1. renew passport"\ndone "Added renew passport."')
+    turn = 'type "swordfish"\nanswer "1. renew passport"\ndone "Added renew passport."'
+    tel.event("turn_done", turn=1, text=turn)
     tel.event("run_done", status="done", summary="Added renew passport.")
     tel.event("list_done", summary="The key is not-a-real-key-0123456789")
     tel.close()
@@ -1344,6 +1374,8 @@ def test_a_typed_word_in_the_answer_is_read_from_the_trace(tmp_path, monkeypatch
     assert "renew passport" not in log  # the log itself stays masked
     answer = "1. renew passport Added renew passport. The key is [redacted]"
     assert record.parse(record.read_jsonl(log))["answer"] == answer
+    shown = ["".join(map(chr, e["chars"])) for e in record.read_jsonl(log) if e["type"] == "trace_shown"]
+    assert len(shown) == 3 and "swordfish" not in "".join(shown)  # only what the user was told
 
 
 # ------------------------------------------------------------------ the CLI

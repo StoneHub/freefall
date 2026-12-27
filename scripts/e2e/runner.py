@@ -786,28 +786,27 @@ VENDOR_NAMES = {
     "claude": "anthropic",
     "jev": "typesafe",
 }
-# The brain's settings (--set) that name a model.
-SPEC_SETTINGS = ("FREEFALL_PROVIDER", "FREEFALL_DECIDER", "FREEFALL_GROUNDER", "FREEFALL_LIVE_PROVIDER")
+# The brain's settings (--set, --decider) that name a model beside --provider.
+SPEC_SETTINGS = ("FREEFALL_DECIDER", "FREEFALL_GROUNDER", "FREEFALL_LIVE_PROVIDER")
 
 
-def spec_keys(keys: dict[str, str], specs: list[str]) -> dict[str, str]:
-    """Of the keys this run was started with, those the models it names read:
-    no other key of the caller's shell goes into the VM."""
-    wanted: set[str] = set()
+def model_env(specs: list[str], keys: dict[str, str], env) -> dict[str, str]:
+    """What the VM's brain needs to reach the models it runs with, and nothing
+    else of the caller's shell: for each vendor the key its adapter reads (the
+    first one set, as config.api_key) and its server's address
+    (FREEFALL_<VENDOR>_BASE_URL; with --host-port, a server on this Mac)."""
+    out = {}
     for spec in specs:
         vendor, inner = (spec.lower().split(":") + [""])[:2]
         # Two deciders reach their model through another vendor, with its key only.
         if vendor == "structured" or (vendor in ("jev", "typesafe") and inner == "openrouter"):
             vendor = inner
-        wanted.update(VENDOR_KEYS.get(VENDOR_NAMES.get(vendor, vendor), ()))
-    return {k: v for k, v in keys.items() if k in wanted}
-
-
-def base_urls(env) -> dict[str, str]:
-    """The model servers' addresses this run was started with
-    (FREEFALL_<VENDOR>_BASE_URL), for the VM's brain: with --host-port, a
-    server on this Mac keeps its address there."""
-    return {k: v for k, v in env.items() if k.startswith("FREEFALL_") and k.endswith("_BASE_URL")}
+        vendor = VENDOR_NAMES.get(vendor, vendor)
+        out.update([(n, keys[n]) for n in VENDOR_KEYS.get(vendor, ()) if keys.get(n)][:1])
+        url = f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL"
+        if vendor and env.get(url):
+            out[url] = env[url]
+    return out
 
 
 def settings_env(pairs: list[str]) -> dict[str, str]:
@@ -927,6 +926,14 @@ def main(argv: list[str] | None = None) -> int:
         # The app is in Drive there: such a run would act and be recorded as one that did not.
         print("error: --via app lets Freefall act in the VM: add --live", file=sys.stderr)
         return 2
+    if args.backend == "tart" and args.via == "app":
+        from .tart import APP_PROVIDERS
+
+        # The app names its providers itself, and its Demo never acts.
+        real = sorted(set(APP_PROVIDERS) - {"fake"})
+        if args.provider.partition(":")[0] not in real:
+            print(f"error: --via app needs --provider {'|'.join(real)}:<model>, not {args.provider}", file=sys.stderr)
+            return 2
     out = Path(args.out) if args.out else ROOT / ".scratch" / "e2e" / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     records = []
@@ -942,11 +949,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         # As the local backend, the keys reach only the VM's brain, and only
         # when Freefall may act (--live); here only those its models read.
-        specs = [args.provider, args.decider or "", *(settings.get(name, "") for name in SPEC_SETTINGS)]
-        env = {**spec_keys(keys, specs), **base_urls(os.environ)} if args.live else {}
-        env.update(settings)
         if args.decider:
-            env["FREEFALL_DECIDER"] = args.decider
+            settings["FREEFALL_DECIDER"] = args.decider
+        specs = [args.provider, *(settings.get(name, "") for name in SPEC_SETTINGS)]
+        env = {**(model_env(specs, keys, os.environ) if args.live else {}), **settings}
         vm_backend = TartVM(
             base=args.vm_base,
             name=args.vm_name,

@@ -497,8 +497,8 @@ python3 scripts/e2e_suite.py --backend tart --via app --live \
 ```
 
 - The key goes to the VM's brain through ssh's standard input: never into the
-  image, a file or an argument. Only the keys that the `--provider` and
-  `--decider` models read go in. The runner takes every `*_API_KEY` and
+  image, a file or an argument. Only the key each model of the run reads
+  (`--provider`, `--decider`) and its `FREEFALL_<VENDOR>_BASE_URL` go in. The runner takes every `*_API_KEY` and
   `FREEFALL_FAKE_*` variable out of its own environment first.
 - `--set max_edge=1024` sets one of the brain's settings, `--set
   confirmations=false` also turns the app's switch off, and `--set
@@ -508,7 +508,8 @@ python3 scripts/e2e_suite.py --backend tart --via app --live \
   loopback port.
 - Two at a time: `--shard 1/2 --vm-name freefall-e2e-w1` and `--shard 2/2
   --vm-name freefall-e2e-w2` (Apple allows two macOS guests per Mac). The
-  runner deletes only clones it made; the name of any other VM is an error.
+  runner deletes only clones it made; the name of any other VM, or of one
+  another run is using, is an error.
 - Each result has `host_idle`, this Mac's idle CPU at the start and the end of
   the case. The runner waits for 30% before it starts one; `starved_ids` in
   the summary names those that ran short. Run them again before you count them.
