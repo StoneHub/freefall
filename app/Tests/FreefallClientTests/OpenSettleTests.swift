@@ -101,6 +101,23 @@ import Testing
         #expect(took >= ClientSession.OpenSettle.atMost - 0.1)
     }
 
+    /// A read that hangs ends neither the wait late nor the line twice.
+    @MainActor @Test func aHangingReadDoesNotOutlastTheDeadline() async {
+        let (s, log) = session([Self.window])
+        let hang = DispatchSemaphore(value: 0)
+        s.readFocus = { _ in
+            _ = hang.wait(timeout: .now() + 20)
+            return AXSearch.FocusRead(element: nil, container: Self.window)
+        }
+        let from = Date()
+        await open(s, log, limit: 15)
+        #expect(log.outcomes.count == 1 && log.pictures == 1)
+        #expect(Date().timeIntervalSince(from) < ClientSession.OpenSettle.atMost + 5)
+        for _ in 0..<4 { hang.signal() }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        #expect(log.outcomes.count == 1 && log.pictures == 1)
+    }
+
     @MainActor @Test func aPictureThatNeverComesDoesNotHoldTheResult() async {
         let (s, log) = session([Self.window])
         s.sendPicture = { _ in log.pictures += 1 }
@@ -127,22 +144,54 @@ import Testing
     }
 
     @Test func thePictureIsNewAlsoWhenNothingChanged() throws {
-        let (c, box) = try QuietStreamTests().capturer(quiet: 0)  // the stream speaks and a frame just went out
+        let (c, box) = try QuietStreamTests().capturer(quiet: 0)
+        let pb = try SecureFieldMaskTests.white()
+        // The stream has sent this very screen a moment ago.
+        c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: nil) }
+        c.queue.sync { c.process(pb, status: .complete, displayTime: nil, captured: nil) }
+        #expect(box.frames.count == 1)
         usleep(2000)
         let asked = c.clock.now()
         var done = 0
-        c.sendNow { done += 1 }
+        c.sendNow(within: 5) { done += 1 }
         c.queue.sync {}
         c.queue.sync {}
-        #expect(box.frames.count == 1 && done == 1)
-        #expect(box.frames.first.map { $0.ts >= asked } == true)
-        // A newer frame went out while it was taken: that one stands.
-        let (d, late) = try QuietStreamTests().capturer(quiet: 0, answer: false)
-        d.sendNow { done += 1 }
-        d.queue.sync {}
-        d.queue.sync { d.lastSent = d.clock.now() }
+        #expect(box.frames.count == 2 && done == 1)
+        #expect(box.frames.last.map { $0.ts >= asked && $0.seq > box.frames[0].seq } == true)
+    }
+
+    /// A frame counts as the screen at the time it is sent, so an old picture
+    /// must never go out late or after a newer one.
+    @Test func anOldPictureIsNeverSent() throws {
+        var done = 0
+        // Newer frame while it was taken.
+        let (c, late) = try QuietStreamTests().capturer(quiet: 0, answer: false)
+        c.sendNow(within: 5) { done += 1 }
+        c.queue.sync {}
+        c.queue.sync { c.lastSent = c.clock.now() }
         late.pending?(try SecureFieldMaskTests.white())
+        c.queue.sync {}
+        #expect(late.frames.isEmpty && done == 1)
+        // It took too long: `open` has answered without it.
+        let (d, slow) = try QuietStreamTests().capturer(quiet: 0, answer: false)
+        d.sendNow(within: 0.05) { done += 1 }
         d.queue.sync {}
-        #expect(late.frames.isEmpty && done == 2)
+        usleep(80_000)
+        slow.pending?(try SecureFieldMaskTests.white())
+        d.queue.sync {}
+        #expect(slow.frames.isEmpty && done == 2)
+        // The quiet stream asked first and is answered last.
+        let (e, quiet) = try QuietStreamTests().capturer(quiet: 1.5, answer: false)
+        e.queue.sync { e.quietTick() }
+        let first = quiet.pending
+        usleep(2000)
+        e.sendNow(within: 5) { done += 1 }
+        e.queue.sync {}
+        quiet.pending?(try SecureFieldMaskTests.white())
+        e.queue.sync {}
+        #expect(quiet.frames.count == 1 && done == 3)
+        first?(try SecureFieldMaskTests.white())
+        e.queue.sync {}
+        #expect(quiet.frames.count == 1)
     }
 }

@@ -1353,33 +1353,36 @@ public final class ClientSession {
     /// Asks for the picture; replaceable in tests.
     lazy var sendPicture: (@escaping () -> Void) -> Void = { [weak self] done in
         guard let c = self?.capturer else { return done() }
-        c.sendNow { DispatchQueue.main.async(execute: done) }
+        c.sendNow(within: OpenSettle.picture) { DispatchQueue.main.async(execute: done) }
     }
 
     func settleOpen(ticket: UUID, then finish: @escaping () -> Void) {
         guard axTrusted() else { return finish() }
-        let deadline = clock.now() + OpenSettle.atMost
-        func picture() {
-            var waiting = true
-            let done = { [weak self] in
-                guard waiting else { return }
-                waiting = false
-                if let self, self.generation == ticket { finish() }
-            }
-            sendPicture(done)
-            DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: done)
+        var step = 0  // 0: reading focus, 1: waiting for the picture, 2: done
+        let finishOnce = { [weak self] in
+            guard let self, self.generation == ticket, step < 2 else { return }
+            step = 2
+            finish()
+        }
+        let picture = { [weak self] in
+            guard let self, self.generation == ticket, step == 0 else { return }
+            step = 1
+            self.sendPicture(finishOnce)
+            DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: finishOnce)
         }
         func read(after last: AXContainer?) {
             startFocusRead(of: appForAX(nil, nil)) { [weak self] in
-                guard let self, self.generation == ticket else { return }
+                guard let self, self.generation == ticket, step == 0 else { return }
                 let now = self.focusGuard.reads.last?.container
-                if (now != nil && now == last) || !(self.clock.now() < deadline) { return picture() }
-                DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.every) { [weak self] in
-                    if self?.generation == ticket { read(after: now) }
+                if now != nil && now == last { return picture() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.every) {
+                    if step == 0 { read(after: now) }
                 }
             }
         }
         read(after: nil)
+        // By its own timer: a read of an app that hangs may take seconds.
+        DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.atMost, execute: picture)
     }
 
     func followFocus() {
