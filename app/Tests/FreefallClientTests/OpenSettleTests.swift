@@ -102,21 +102,29 @@ import Testing
         #expect(took >= ClientSession.OpenSettle.atMost - 0.1)
     }
 
-    /// A read that hangs ends neither the wait late nor the line twice.
+    /// A read that hangs ends neither the wait late nor the line twice, and
+    /// what it saw, long ago when it comes back, is not taken for the focus.
     @MainActor @Test func aHangingReadDoesNotOutlastTheDeadline() async {
         let (s, log) = session([Self.window])
-        let hang = DispatchSemaphore(value: 0)
+        let first = DispatchSemaphore(value: 0), others = DispatchSemaphore(value: 0)
         s.readFocus = { _ in
-            _ = hang.wait(timeout: .now() + 20)
+            log.taken += 1
+            if log.taken == 1 {
+                _ = first.wait(timeout: .now() + 20)
+                return AXSearch.FocusRead(element: nil, container: Self.dialog)
+            }
+            _ = others.wait(timeout: .now() + 20)
             return AXSearch.FocusRead(element: nil, container: Self.window)
         }
         let from = Date()
         await open(s, log, limit: 15)
         #expect(log.outcomes.count == 1 && log.pictures == 1)
         #expect(Date().timeIntervalSince(from) < ClientSession.OpenSettle.atMost + 5)
-        for _ in 0..<4 { hang.signal() }
+        first.signal()
         try? await Task.sleep(nanoseconds: 500_000_000)
         #expect(log.outcomes.count == 1 && log.pictures == 1)
+        #expect(!s.focusGuard.reads.contains { $0.container == Self.dialog })
+        for _ in 0..<4 { others.signal() }
     }
 
     @MainActor @Test func aPictureThatNeverComesDoesNotHoldTheResult() async {
@@ -181,6 +189,14 @@ import Testing
         slow.pending?(try SecureFieldMaskTests.white())
         d.queue.sync {}
         #expect(slow.frames.isEmpty && done == 2)
+        // Or it came in time, but masking and encoding it did not.
+        let (f, busy) = try QuietStreamTests().capturer(quiet: 0)
+        f.secureFields = { _ in usleep(120_000); return .mask([]) }
+        let sent = f.lastSent
+        f.sendNow(within: 0.1) { done += 1 }
+        f.queue.sync {}
+        f.queue.sync {}
+        #expect(busy.asked == 1 && busy.frames.isEmpty && done == 3 && f.lastSent == sent)
         // The quiet stream asked first and is answered last.
         let (e, quiet) = try QuietStreamTests().capturer(quiet: 1.5, answer: false)
         e.queue.sync { e.quietTick() }
@@ -190,7 +206,7 @@ import Testing
         e.queue.sync {}
         quiet.pending?(try SecureFieldMaskTests.white())
         e.queue.sync {}
-        #expect(quiet.frames.count == 1 && done == 3)
+        #expect(quiet.frames.count == 1 && done == 4)
         let old = try SecureFieldMaskTests.white()  // black: not what was sent since
         CVPixelBufferLockBaseAddress(old, [])
         memset(CVPixelBufferGetBaseAddress(old), 0, CVPixelBufferGetBytesPerRow(old) * 120)

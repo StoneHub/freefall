@@ -1291,7 +1291,9 @@ public final class ClientSession {
     /// command may have made stale, however late the read arrives. It also
     /// names the app it was read in (`bundle`): the report that first names
     /// a new front app still carries this read of the app before.
-    private func startFocusRead(of app: NSRunningApplication?, then done: @escaping () -> Void) {
+    /// Not `wanted` any more when it arrives: the read counts for nothing.
+    private func startFocusRead(of app: NSRunningApplication?, if wanted: @escaping () -> Bool = { true },
+                                then done: @escaping () -> Void) {
         focusReads.started += 1
         let id = focusReads.started
         let after = lastRanCmd
@@ -1304,7 +1306,7 @@ public final class ClientSession {
             let menu = readMenu(app)
             DispatchQueue.main.async {
                 // Private mode: nothing of a process that is no longer shared.
-                if let self, id > self.focusReads.applied, !self.config.isPrivate || (shared != nil && self.sharedProcess == shared) {
+                if let self, wanted(), id > self.focusReads.applied, !self.config.isPrivate || (shared != nil && self.sharedProcess == shared) {
                     self.focusReads.applied = id
                     self.lastFocusOf = shared
                     self.lastFocus = read.element
@@ -1371,8 +1373,9 @@ public final class ClientSession {
             DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: finishOnce)
         }
         func read(after last: AXContainer?) {
-            startFocusRead(of: appForAX(nil, nil)) { [weak self] in
-                guard let self, self.generation == ticket, step == 0 else { return }
+            let waiting = { [weak self] in self?.generation == ticket && step == 0 }
+            startFocusRead(of: appForAX(nil, nil), if: waiting) { [weak self] in
+                guard let self, waiting() else { return }
                 let now = self.focusGuard.reads.last?.container
                 if now != nil && now == last { return picture() }
                 DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.every) {

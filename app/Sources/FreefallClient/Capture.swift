@@ -687,26 +687,33 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// One fresh picture now, sent although nothing may have changed since the
-    /// last frame, unless a newer one went out meanwhile. One that takes longer
-    /// than `within` seconds is dropped: a frame counts as the screen at the
-    /// time it is sent. Then `done`, on the capture queue, also without one.
+    /// last frame, unless a newer one went out meanwhile. A frame counts as the
+    /// screen at the time it is sent, so one not on its way `within` seconds
+    /// from this call is dropped. Then `done`, on the capture queue, always.
     func sendNow(within: Double, then done: @escaping () -> Void) {
+        let asked = clock.now()
         queue.async { [self] in
             guard canSendFrames, !regionPending else { return done() }
-            let asked = clock.now(), generation = filterGeneration
+            let generation = filterGeneration
             snapshot(configuration(for: display)) { [weak self] pb in
                 guard let self else { return done() }
                 self.queue.async {
-                    if let pb, self.canSendFrames, self.filterGeneration == generation, self.lastSent < asked,
-                       self.clock.now() - asked < within {
+                    if let pb, self.canSendFrames, self.filterGeneration == generation, self.lastSent < asked {
+                        let before = self.lastSent
                         self.lastSent = -.infinity  // due, as after a whole heartbeat
+                        self.sendBy = asked + within
                         self.process(pb, status: nil, displayTime: nil, captured: asked)
+                        self.sendBy = nil
+                        if self.lastSent == -.infinity { self.lastSent = before }
                     }
                     done()
                 }
             }
         }
     }
+
+    /// The time after which `sendNow`'s picture is no longer sent (`emit`).
+    private var sendBy: Double?
 
     private func beginWatchdog(filter: SCContentFilter) {
         queue.async { [self] in
@@ -837,6 +844,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // The process may have exited while encoding: drop the frame.
         if let id, !boundAlive(id) { return }
         guard canSendFrames else { return }
+        if let sendBy, clock.now() >= sendBy { return }  // masking and encoding take time too
         if let digest = heartbeatDigest, let savedPixels {
             lastEncoded = (FrameInputs(layout: layout, digest: digest, pixels: savedPixels), jpeg, windows)
         }
