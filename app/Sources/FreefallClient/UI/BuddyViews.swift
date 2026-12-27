@@ -144,16 +144,19 @@ public struct LabelPill: View {
     public let text: String
     public var time: Double = 0
     public var onStop: () -> Void
+    /// At least this wide, Stop kept at the trailing edge (BuddyModel.holdWidth).
+    public var minWidth: CGFloat?
 
-    public init(state: BuddyState, text: String, time: Double = 0, onStop: @escaping () -> Void) {
+    public init(state: BuddyState, text: String, time: Double = 0, minWidth: CGFloat? = nil, onStop: @escaping () -> Void) {
         self.state = state
         self.text = text
         self.time = time
+        self.minWidth = minWidth
         self.onStop = onStop
     }
 
     public var body: some View {
-        let finished = state == .paused || state == .done || state == .error
+        let finished = Self.isOver(state, text: text)
         HStack(spacing: 7) {
             Circle().fill(state.dot).frame(width: 6, height: 6)
                 .opacity(state == .listening ? 0.55 + 0.45 * cos(2 * .pi * time / 1.2) : 1)
@@ -181,12 +184,21 @@ public struct LabelPill: View {
                 Color.clear.preference(key: StopFrameKey.self, value: g.frame(in: .named("overlay")))
             })
         }
+        // Its own size always: a held width never squeezes "Stop" to "St…".
+        .fixedSize()
         .padding(.leading, 10)
         .padding(.trailing, 2)
+        .frame(minWidth: minWidth, alignment: .trailing)
         .frame(height: Self.stopHit + 4)
         .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()
         .accessibilityElement(children: .contain)
+    }
+
+    /// The task behind the pill is over, so its button only closes the pill.
+    /// "Paused" is not over: its button still says Stop, and stops the task.
+    static func isOver(_ state: BuddyState, text: String) -> Bool {
+        state == .done || state == .error || (state == .paused && text == ClientSession.stoppedLabel)
     }
 
     /// The Stop button's hit area, points.

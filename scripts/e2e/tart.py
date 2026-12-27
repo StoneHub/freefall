@@ -34,6 +34,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -104,6 +105,76 @@ def passed_or_unreadable(node: dict, res: Completed, reads: list | None = None) 
         seen = [ln[:700] for ln in (res.stderr or "").splitlines() if ln.startswith("read: ")]
         reads.append({"check": node, "read": seen[-1] if seen else "read: nothing (no read line)"})
     return res.returncode == 0
+
+
+# The automatic login's desktop is up: the ssh user's Dock and Finder run.
+DESKTOP_UP = 'pgrep -u "$(id -u)" -x Dock >/dev/null && pgrep -u "$(id -u)" -x Finder >/dev/null'
+
+# The seed's Calendar events sit at day offsets from the day it ran ("Team
+# standup" tomorrow), so a base or image from another day starts those cases
+# with the events on the wrong days: "move tomorrow's standup" finds none,
+# while the oracle, which finds an event by its title, still passes. The day:
+# the local base's save (~/E2E/base/saved_at, UTC), else the seed script's
+# own record (~/E2E/seed_day, --print-seed). Then today, on the machine.
+SEED_DAY = (
+    'b="$HOME/E2E/base/saved_at"; '
+    'if [ -f "$b" ]; then date -r "$(date -j -u -f %Y-%m-%dT%H:%M:%SZ "$(cat "$b")" +%s)" +%F; '
+    'elif [ -f "$HOME/E2E/seed_day" ]; then cat "$HOME/E2E/seed_day"; fi; date +%F'
+)
+
+
+def uses_seed_dates(case: dict) -> bool:
+    """A case that reads or changes the seeded Calendar events: its app is
+    Calendar, or a step or check of it is an event word."""
+    if case.get("app") == "Calendar":
+        return True
+    text = json.dumps([case.get(k) for k in ("start", "check", "oracle", "task_checks")])
+    return '"event_' in text
+
+
+def seed_day_problem(out: str) -> str | None:
+    """SEED_DAY's output (the seed day, then today): a harness error when the
+    base was seeded on another day or the day is unknown, None when it is today."""
+    days = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
+    if len(days) < 2:
+        return (
+            "harness: the base has no seed day (~/E2E/base/saved_at or ~/E2E/seed_day), so its Calendar "
+            "events may be on the wrong days: seed it again (README, Building the base image)"
+        )
+    seeded, today = days[-2], days[-1]
+    if seeded != today:
+        return (
+            f"harness: the base was seeded on {seeded} and today is {today}: its Calendar events are on "
+            "the wrong days; seed and save the base again (README, Building the base image)"
+        )
+    return None
+
+
+# Exit codes of a check command that never answered: run_process's timeout and
+# missing program, and ssh's own failure.
+CHECK_ERROR_CODES = (124, 127, 255)
+# AppleScript errors where the check never got an answer from the app: not
+# running (-600), connection gone (-609), AppleEvent timed out (-1712), not
+# allowed to send it (-1743), could not launch (-10810).
+APPLE_EVENT_ERRORS = (-600, -609, -1712, -1743, -10810)
+
+
+def check_error(res: Completed) -> str | None:
+    """Why a check command could not answer, None when it answered (passed or
+    failed): it timed out, could not run, or its AppleScript could not reach
+    the app (APPLE_EVENT_ERRORS). Such a leaf reads as failed, so a
+    deliberate wrong run would look caught when the check only broke:
+    runner.run_oracle_local counts it as not caught. An error that means the
+    thing is not there (-1728 can't get, -1719 bad index) is an answer."""
+    err = (res.stderr or "").strip()
+    last = err.splitlines()[-1][:300] if err else ""
+    if res.returncode in CHECK_ERROR_CODES:
+        return last or f"exit {res.returncode}"
+    if res.returncode != 0 and "execution error" in err:
+        code = re.search(r"\((-?\d+)\)\s*$", last)
+        if code and int(code.group(1)) in APPLE_EVENT_ERRORS:
+            return last
+    return None
 
 
 def run_process(argv: list[str], timeout: float) -> Completed:
@@ -200,6 +271,7 @@ class TartVM:
     process: object = None  # `tart run`
     tunnel: object = None  # `ssh -N -R`
     lock: object = None  # the open file that holds this VM name (_lock)
+    check_errors: list = field(default_factory=list)  # check leaves that could not answer (check_error)
 
     def _do(self, argv: list[str], timeout: float = 120.0, check: bool = True) -> Completed:
         self.commands.append(argv)
@@ -235,11 +307,13 @@ class TartVM:
         server, and for some seconds after the Dock starts the screen still
         shows the boot logo while everything else launches."""
         for _ in range(60):
-            if self.exec("pgrep -x Dock && pgrep -x Finder", timeout=10, check=False).returncode == 0:
+            if self.exec(DESKTOP_UP, timeout=10, check=False).returncode == 0:
                 break
             time.sleep(2)
         else:
-            raise RuntimeError("ssh to the VM did not answer, or its desktop did not start")
+            raise RuntimeError(
+                "harness: ssh to the VM did not answer, or its desktop did not come up (no Dock and Finder)"
+            )
         self.exec(SETTLED, timeout=SETTLE_S + 20, check=False)
 
     def refresh_dates(self) -> None:
@@ -247,12 +321,13 @@ class TartVM:
         at 18:00"): in a base image made on another day, put them back."""
         if not self.dated_seed:
             return
-        if self.exec('test "$(cat ~/E2E/seeded_on 2>/dev/null)" = "$(date +%F)"', check=False).returncode == 0:
+        if seed_day_problem(self.exec(SEED_DAY, timeout=30, check=False).stdout) is None:
             return
         for step in self.dated_seed:
             title = vocab.split(step, "step")[1]["title"]
             self.exec(vocab.guest_step({"event_delete": {"title": title}}))
             self.exec(vocab.guest_step(step))
+        self.exec('date +%F > "$HOME/E2E/seed_day"')
 
     def start_app(self) -> None:
         if self.forwards:
@@ -365,10 +440,17 @@ class TartVM:
 
     def setup(self, case: dict) -> None:
         self.write_case(case)
+        if uses_seed_dates(case):
+            problem = seed_day_problem(self.exec(SEED_DAY, timeout=30, check=False).stdout)
+            if problem:
+                raise RuntimeError(problem)
         for step in case["start"]["steps"]:
             cmd = vocab.guest_step(step)
             if cmd:
                 self.exec(cmd)
+        problem = vocab.start_problem(case, self.check_leaf)
+        if problem:
+            raise RuntimeError(problem)
 
     @staticmethod
     def requests(case: dict) -> list[tuple[float, str]]:
@@ -423,4 +505,8 @@ class TartVM:
         command = vocab.guest_check(node)
         if command is None:
             raise ValueError(f"{node} reads the agent's record, not the VM")
-        return passed_or_unreadable(node, self.exec(command, timeout=60, check=False), self.page_reads)
+        res = self.exec(command, timeout=60, check=False)
+        why = check_error(res)
+        if why:
+            self.check_errors.append({"check": node, "error": why})
+        return passed_or_unreadable(node, res, self.page_reads)

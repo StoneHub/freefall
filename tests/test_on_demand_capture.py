@@ -6,6 +6,8 @@ Synthetic frames and fake WebSocket/models only: no real capture or OS input.
 import asyncio
 import json
 
+import pytest
+
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import IDLE_FRAME_STALE_S, Session
@@ -115,6 +117,7 @@ def test_input_text_append_waits_for_fresh_frame_instead_of_stale_pre_idle_frame
     asyncio.run(run())
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_act_and_decide_wake_idle_client_when_ring_is_empty():
     async def run():
         ws = FakeWS()

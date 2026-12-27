@@ -314,8 +314,8 @@ struct PillContent: View {
                         }
                 }
             case .label:
-                LabelPill(state: model.state, text: model.labelText, time: time, onStop: {
-                    if model.state == .paused || model.state == .done || model.state == .error {
+                LabelPill(state: model.state, text: model.labelText, time: time, minWidth: model.holdWidth, onStop: {
+                    if LabelPill.isOver(model.state, text: model.labelText) {
                         model.dismissFinishedPill()
                     } else if let onStop = model.onStop {
                         onStop()

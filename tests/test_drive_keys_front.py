@@ -45,6 +45,7 @@ async def next_line(ws):
     return (await until(ws, "computer.commands"))["cmds"][0]
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_a_type_after_another_app_took_focus_is_refused_never_posted(monkeypatch):
     as_brain_host(monkeypatch, "macos")
     seen = []
@@ -183,6 +184,7 @@ def test_a_drive_type_with_the_task_app_in_front_runs_at_once(monkeypatch):
     assert asyncio.run(run()) is False
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_a_report_read_after_the_click_counts_even_before_its_result(monkeypatch):
     # The client read the screen after the click ran (after_cmd names it) and
     # its report came just before the click's result: fresh, so the type
@@ -214,6 +216,7 @@ def test_a_report_read_after_the_click_counts_even_before_its_result(monkeypatch
     assert took < dispatch.FOCUS_REPORT_LAG_S - 0.2, f"the type waited {took:.2f} s"
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_a_refused_key_line_does_not_block_the_next_one(monkeypatch):
     # The refused type was never posted, so it moved no focus: a report the
     # client read after its last posted line (the click) is still fresh, and
@@ -248,6 +251,7 @@ def test_a_refused_key_line_does_not_block_the_next_one(monkeypatch):
     assert lines == ["click 10 10", 'type "b"', 'done "typed"'], lines
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_a_task_sent_from_the_command_box_types_into_the_app_behind_it(monkeypatch):
     # The box is still in front when the task starts, so the first report names
     # Freefall. Freefall is never the app the task types into: the type after
@@ -307,6 +311,7 @@ async def next_line_answering(ws, app):
     return m["data"]["cmds"][0]["line"]
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 @pytest.mark.parametrize("refused_by", ["client", "brain"])
 @pytest.mark.parametrize(
     "answer, line",
@@ -348,6 +353,7 @@ def test_a_type_after_a_stale_click_asks_which_app_is_in_front(monkeypatch, refu
         assert 'type "hello" did not run: Mail is in front, not Notes' in seen[2][1]
 
 
+@pytest.mark.usefixtures("unnamed_points_run")
 def test_a_type_after_a_click_that_ran_waits_for_the_front_app_report(monkeypatch):
     # The click may bring another app forward a moment later: only a report
     # from after it counts, and the brain does not ask instead.

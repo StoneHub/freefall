@@ -148,7 +148,6 @@ seed() {
     -e 'if not (exists calendar (n as text)) then make new calendar with properties {name:(n as text)}' \
     -e 'end repeat' -e 'end tell'
   bash "$HOME/E2E/seed.sh"
-  date +%F > "$HOME/E2E/seeded_on"
 }
 
 finish() {
