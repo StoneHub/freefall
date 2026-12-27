@@ -1,4 +1,5 @@
 import ApplicationServices
+import CoreVideo
 import Foundation
 import Testing
 @testable import FreefallClient
@@ -190,7 +191,11 @@ import Testing
         quiet.pending?(try SecureFieldMaskTests.white())
         e.queue.sync {}
         #expect(quiet.frames.count == 1 && done == 3)
-        first?(try SecureFieldMaskTests.white())
+        let old = try SecureFieldMaskTests.white()  // black: not what was sent since
+        CVPixelBufferLockBaseAddress(old, [])
+        memset(CVPixelBufferGetBaseAddress(old), 0, CVPixelBufferGetBytesPerRow(old) * 120)
+        CVPixelBufferUnlockBaseAddress(old, [])
+        first?(old)
         e.queue.sync {}
         #expect(quiet.frames.count == 1)
     }
