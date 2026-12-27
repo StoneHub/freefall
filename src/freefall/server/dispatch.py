@@ -1222,7 +1222,7 @@ class SessionBrain(Brain):
             return None
         return bundle
 
-    def _note_focus_moved(self):
+    def _note_focus_moved(self, stale=False):
         if self._keys_refused:
             # keys_elsewhere refused the line: it was never posted, so focus
             # did not move, and no client report will ever name its id.
@@ -1234,6 +1234,7 @@ class SessionBrain(Brain):
         s = self.executor.s
         s.focus_moved_t = self._focus_moved_t
         s.focus_moved_serial = s.serial
+        s.focus_moved_stale = stale
 
     def client_focus(self):
         """The focused element of the target app (the frontmost app without
@@ -1680,6 +1681,24 @@ class SessionBrain(Brain):
         else:
             self._key_app = None  # a link or a folder: the next fresh report names the app
 
+    async def _front_after_stale(self):
+        """The app in front, asked for when the last line that moves focus was
+        refused as stale. Nothing was posted, so the client may have nothing
+        new to report, and it never saw a line refused in the brain: no report
+        will name that line. But something changed the screen, maybe an app
+        that came forward, so no older report counts either. Without a target
+        app the answer to `ax.query` names the app in front as it is read.
+        None: not such a line, or no answer."""
+        s = self.executor.s
+        if s.target_app or not getattr(s, "focus_moved_stale", False) or "ax.query" not in getattr(s, "capabilities", ()):
+            return None
+        try:
+            reply = await s.window_query()
+        except Exception:
+            return None
+        name = reply.get("app") if isinstance(reply, dict) else None
+        return name if isinstance(name, str) and name else None
+
     async def keys_elsewhere(self, cmd) -> bool:
         """Drive: a press, type or key hold goes to the app in front. True
         (refuse the line, as a stale target) unless a fresh client report names
@@ -1701,8 +1720,8 @@ class SessionBrain(Brain):
         expected = s.target_app or self._key_app
         t0 = time.monotonic()
         deadline = t0 + FOCUS_REPORT_LAG_S
-        while True:
-            front = self.fresh_front()
+        front = asked = self.fresh_front() or await self._front_after_stale()
+        while not self._stopping():
             if front == OWN_APP and not s.target_app:
                 front = None  # its command box is still closing
             if front is not None and (expected is None or front.casefold() == expected.casefold()):
@@ -1717,10 +1736,11 @@ class SessionBrain(Brain):
                     waited_s=round(time.monotonic() - t0, 3),
                 )
                 return False
-            if time.monotonic() >= deadline or self._stopping():
+            if time.monotonic() >= deadline:
                 break
             await asyncio.sleep(0.05)
-        name = s.state.get("frontmost_app")
+            front = self.fresh_front()
+        name = front or asked or s.state.get("frontmost_app")
         shown = _clean_text(name)[:80] if isinstance(name, str) else ""  # the client's text, for the planner only
         self._log("keys_front", verb=cmd.verb, expected=expected, front=front, reported=shown, refused=True)
         self._keys_refused = True

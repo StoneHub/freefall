@@ -95,6 +95,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var missedChange = false
     var seq: UInt32 = 0
     var lastSent: Double = -1
+    /// When the pixels of the last sent frame were captured, at the latest.
+    var lastSentPixels: Double = -1
     /// Everything an encoded frame is made of. Two frames with equal inputs
     /// are the same picture.
     struct FrameInputs {
@@ -677,8 +679,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.snapshotPending = false
                 // A stream callback since speaks for the screen itself; a
                 // filter change since (display move) makes the picture stale,
-                // and so does a frame sent since (`sendNow`).
-                guard let pb, self.canSendFrames, self.lastCallback < asked, self.lastSent < asked,
+                // and so does a newer picture sent since (`sendNow`).
+                guard let pb, self.canSendFrames, self.lastCallback < asked, self.lastSentPixels < asked,
                       self.filterGeneration == generation else { return }
                 // The pixels were taken after `asked`: that is the earliest they can date from.
                 self.process(pb, status: nil, displayTime: nil, captured: asked)
@@ -687,10 +689,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// One fresh picture now, sent although nothing may have changed since the
-    /// last frame, unless a newer one went out meanwhile. A frame counts as the
-    /// screen at the time it is sent, so one not on its way `within` seconds
-    /// from this call is dropped. Then `done`, on the capture queue, always.
-    func sendNow(within: Double, then done: @escaping () -> Void) {
+    /// last frame, unless one with newer pixels went out meanwhile. A frame
+    /// counts as the screen at the time it is sent, so one that is ready when
+    /// it is not `wanted` any more (asked on the capture queue) is dropped.
+    /// Then `done`, on the capture queue, always.
+    func sendNow(if wanted: @escaping () -> Bool, then done: @escaping () -> Void) {
         let asked = clock.now()
         queue.async { [self] in
             guard canSendFrames, !regionPending else { return done() }
@@ -698,12 +701,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             snapshot(configuration(for: display)) { [weak self] pb in
                 guard let self else { return done() }
                 self.queue.async {
-                    if let pb, self.canSendFrames, self.filterGeneration == generation, self.lastSent < asked {
+                    if let pb, self.canSendFrames, self.filterGeneration == generation,
+                       self.lastSentPixels < asked, wanted() {
                         let before = self.lastSent
                         self.lastSent = -.infinity  // due, as after a whole heartbeat
-                        self.sendBy = asked + within
+                        self.sendIf = wanted
                         self.process(pb, status: nil, displayTime: nil, captured: asked)
-                        self.sendBy = nil
+                        self.sendIf = nil
                         if self.lastSent == -.infinity { self.lastSent = before }
                     }
                     done()
@@ -712,8 +716,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// The time after which `sendNow`'s picture is no longer sent (`emit`).
-    private var sendBy: Double?
+    /// Whether `sendNow`'s picture is still wanted once it is encoded (`emit`).
+    private var sendIf: (() -> Bool)?
 
     private func beginWatchdog(filter: SCContentFilter) {
         queue.async { [self] in
@@ -844,7 +848,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // The process may have exited while encoding: drop the frame.
         if let id, !boundAlive(id) { return }
         guard canSendFrames else { return }
-        if let sendBy, clock.now() >= sendBy { return }  // masking and encoding take time too
+        if let sendIf, !sendIf() { return }  // masking and encoding take time too
         if let digest = heartbeatDigest, let savedPixels {
             lastEncoded = (FrameInputs(layout: layout, digest: digest, pixels: savedPixels), jpeg, windows)
         }
@@ -997,6 +1001,8 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
+        // Unknown: before the callback that brought them.
+        lastSentPixels = captured ?? min(lastCallback, ts)
         framesSent += 1
         let layoutChanged = lastSentLayout.map { !$0.sameCoverage(as: layout) } ?? false
         lastSentLayout = layout

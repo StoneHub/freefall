@@ -1352,10 +1352,10 @@ public final class ClientSession {
         static let picture = 0.5
     }
 
-    /// Asks for the picture; replaceable in tests.
-    lazy var sendPicture: (@escaping () -> Void) -> Void = { [weak self] done in
+    /// Asks for a picture, sent only while it is wanted; replaceable in tests.
+    lazy var sendPicture: (@escaping () -> Bool, @escaping () -> Void) -> Void = { [weak self] wanted, done in
         guard let c = self?.capturer else { return done() }
-        c.sendNow(within: OpenSettle.picture) { DispatchQueue.main.async(execute: done) }
+        c.sendNow(if: wanted) { DispatchQueue.main.async(execute: done) }
     }
 
     func settleOpen(ticket: UUID, then finish: @escaping () -> Void) {
@@ -1369,7 +1369,12 @@ public final class ClientSession {
         let picture = { [weak self] in
             guard let self, self.generation == ticket, step == 0 else { return }
             step = 1
-            self.sendPicture(finishOnce)
+            // Not late, and not once the user stopped (asked off the main thread).
+            let by = self.clock.now() + OpenSettle.picture
+            self.sendPicture({ [weak self] in
+                guard let self else { return false }
+                return self.generation == ticket && self.clock.now() < by
+            }, finishOnce)
             DispatchQueue.main.asyncAfter(deadline: .now() + OpenSettle.picture, execute: finishOnce)
         }
         func read(after last: AXContainer?) {
@@ -2534,7 +2539,6 @@ public final class ClientSession {
         // A wait moves nothing: the line before it is still the one to follow.
         if !Self.isWait(cmd) { followFocus() }
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
-        if out.error == "stale_target" { reportAfterRefusal(cmd) }
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
         // it then shows the error without the name.
@@ -2570,21 +2574,6 @@ public final class ClientSession {
             updateCaptureActivity()
         }
     }
-
-    /// A line refused as stale posted nothing, so there may be nothing new to
-    /// report. But something else changed the screen, maybe an app that came
-    /// forward, and the brain sends no key until a report that came after the
-    /// line names the app in front. So report it now, changed or not; after
-    /// `refusedReport`, so that the brain has noted the result first.
-    func reportAfterRefusal(_ cmd: WireCommand) {
-        let ticket = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.refusedReport) { [weak self] in
-            guard let self, self.generation == ticket, self.lastRanCmd == cmd.cmd_id, !self.busy else { return }
-            self.reportStateNow()
-        }
-    }
-
-    static let refusedReport = 0.1
 
     // MARK: - Stop paths
 
