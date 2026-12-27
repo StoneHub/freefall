@@ -190,6 +190,24 @@ import Testing
         #expect(e.launchingPath != nil && e.lastPID == nil)  // asking changed nothing
     }
 
+    /// In Drive keys go to the app in front. The app an element line last
+    /// acted in (`lastPID`) says nothing about them once another one is in
+    /// front; in Background it does.
+    @Test func inDriveAReportNamesTheAppInFront() {
+        for (mode, keys) in [(InputMode.drive, pid_t(20)), (.background, 10)] {
+            let e = Executor(mode: mode)
+            e.lastPID = 10  // press #3 there
+            e.frontmostPID = { 20 }  // then `open` brought another app forward
+            #expect(e.keysPIDNow() == keys)
+        }
+        let own = Executor(mode: .drive)
+        own.lastPID = 10
+        own.frontmostPID = { ProcessInfo.processInfo.processIdentifier }
+        #expect(own.keysPIDNow() == nil)  // never Freefall, and never the app before it
+        own.frontmostPID = { nil }
+        #expect(own.keysPIDNow() == nil)
+    }
+
     /// More reads must not push out the ones the guard compares with: a read
     /// from before the frame that saw another window still refuses the key.
     @Test func theReadsBeforeAFrameOutlastALongTurn() {

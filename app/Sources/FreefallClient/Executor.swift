@@ -513,8 +513,13 @@ public final class Executor {
     /// Where a key line would go, for a state report: as `targetPID(at: nil)`,
     /// but it changes nothing and never waits for an app that is still
     /// launching (nil until it runs), since reports are made on the main thread.
+    /// In Drive without a target app keys are real key events, which macOS
+    /// gives to the app in front, never to the app an element line last acted
+    /// in: after `press #3` in one app and `open` of another, a report that
+    /// still named the first made the brain ask about focus it could read.
     public func keysPIDNow() -> pid_t? {
         if let name = targetApp { return Apps.find(name)?.processIdentifier }
+        if mode == .drive { return frontmostPID().flatMap { $0 == ownPID ? nil : $0 } }
         if let path = launchingPath { return runningPID(path) }
         if let last = lastPID { return last }
         return frontmostPID().flatMap { $0 == ownPID ? nil : $0 }
