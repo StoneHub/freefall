@@ -582,10 +582,6 @@ FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects
 # app's: a Finder list read while Mail came forward let a Return there run
 # on the score alone.
 FRONT_STALE_S = 0.4
-# The Mac client looks every 0.5 s, while no line runs, and reports what
-# changed. No report this long after a line was refused: the app in front is
-# still the one it named last.
-FRONT_LOOK_S = 0.8
 # The Mac client's settled focus report comes FOCUS_REPORT_LAG_S + 0.3 s after
 # a command ends (ClientSession's settled report delay); with time to read
 # focus and reach the brain, a line that needs focus waits until this long
@@ -1158,9 +1154,6 @@ class SessionBrain(Brain):
         s.focus_moved_t = self._focus_moved_t
         s.focus_moved_serial = s.serial
 
-    def _note_click_refused(self):
-        self.executor.s.click_refused_t = time.monotonic()
-
     def client_focus(self):
         """The focused element of the target app (the frontmost app without
         one) from the client's last client.state `ax_focus`: {role, title,
@@ -1606,9 +1599,6 @@ class SessionBrain(Brain):
         (refuse the line, as a stale target) unless a fresh client report names
         the app this task types into. A late report is waited for, up to
         FOCUS_REPORT_LAG_S, as a stale element press waits for its frame.
-        After a click refused as stale, another app may just have come
-        forward: the last report counts again once a new one came or the
-        client has had time to look (FRONT_LOOK_S).
         Only clients that report the front app (the Mac app): Windows and
         Linux send no front app, and their lines run as before. A release
         always runs."""
@@ -1627,9 +1617,7 @@ class SessionBrain(Brain):
         deadline = t0 + FOCUS_REPORT_LAG_S
         while True:
             front = self.fresh_front()
-            refused_t = getattr(s, "click_refused_t", 0.0)
-            looked = getattr(s, "state_t", 0.0) > refused_t or time.monotonic() >= refused_t + FRONT_LOOK_S
-            if looked and front is not None and (expected is None or front.casefold() == expected.casefold()):
+            if front is not None and (expected is None or front.casefold() == expected.casefold()):
                 if not s.target_app:
                     self._key_app = front
                 # App names and the verb only: never the line (typed text).

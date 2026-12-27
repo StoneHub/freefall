@@ -1864,6 +1864,7 @@ public final class ClientSession {
         lastRanCmd = cmd.cmd_id
         lastFinishedAt = clock.now()
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        if out.error == "stale_target" { reportAfterRefusal(cmd) }
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
         // it then shows the error without the name.
@@ -1876,6 +1877,21 @@ public final class ClientSession {
             DispatchQueue.main.async { [weak self] in self?.pump() }
         }
     }
+
+    /// A line refused as stale posted nothing, so there may be nothing new to
+    /// report. But something else changed the screen, maybe an app that came
+    /// forward, and the brain sends no key until a report that came after the
+    /// line names the app in front. So report it now, changed or not; after
+    /// `refusedReport`, so that the brain has noted the result first.
+    func reportAfterRefusal(_ cmd: WireCommand) {
+        let ticket = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.refusedReport) { [weak self] in
+            guard let self, self.generation == ticket, self.lastRanCmd == cmd.cmd_id, !self.busy else { return }
+            self.reportStateNow()
+        }
+    }
+
+    static let refusedReport = 0.1
 
     // MARK: - Stop paths
 
