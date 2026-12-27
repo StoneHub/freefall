@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, Front, Input, Opened, Opener};
 use freefall_client_core::plan::{Held, PlannedEvent};
-use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out};
+use freefall_client_core::privacy::{
+    CapturePlan, ProcessProbe, TargetBinding, WindowInfo, black_out, is_password_manager,
+};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
@@ -729,6 +731,10 @@ impl Capture for X11Capture {
             // The window class reads best (Firefox), then the process name.
             name: names.last().cloned().unwrap_or_default(),
             windows: self.x.stack(pid),
+            vault: {
+                let title = self.x.title(w.id);
+                names.iter().any(|n| is_password_manager(n, &title))
+            },
         })
     }
 }

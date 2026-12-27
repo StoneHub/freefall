@@ -27,6 +27,9 @@ pub struct Front {
     /// Every shown top-level window, front to back, in global points; true
     /// for this app's own. A place under another app's window is no target.
     pub windows: Vec<([f64; 4], bool)>,
+    /// A password manager (`privacy::is_password_manager`): its window is
+    /// blacked out in the picture, and nothing of it is read or named.
+    pub vault: bool,
 }
 
 pub trait Capture {

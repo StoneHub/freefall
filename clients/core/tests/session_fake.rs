@@ -1767,6 +1767,7 @@ fn in_front(binding: TargetBinding) -> Option<Front> {
         name: "firefox".into(),
         // A panel lies over the bottom of the app's window.
         windows: vec![([0.0, 700.0, 1280.0, 100.0], false), ([0.0, 0.0, 1280.0, 800.0], true)],
+        vault: false,
     })
 }
 
@@ -1905,6 +1906,26 @@ fn drive_names_the_app_in_front_with_the_focus_read_in_it() {
     *h.ax_fail.borrow_mut() = Some("timeout".into());
     let unread = state(&frame(&mut c, &mut brain)).unwrap();
     assert_eq!(named(&unread), [Value::Null, Value::Null, Value::Null, Value::Null]);
+}
+
+#[test]
+fn nothing_of_a_password_manager_in_front_is_read_or_named() {
+    let (mut c, mut brain, h, _) = desktop();
+    h.tree.borrow_mut()[0].title = Some("Bank of Otters login".into());
+    h.tree.borrow_mut()[0].focused = true;
+    h.front.borrow_mut().as_mut().unwrap().name = "keepassxc".into();
+    h.front.borrow_mut().as_mut().unwrap().vault = true;
+    let sent = frame(&mut c, &mut brain);
+    assert!(
+        sent.iter().any(|(k, _)| k == "media"),
+        "the picture, with its window black"
+    );
+    assert!(sent.iter().all(|(k, _)| k != "ax.elements"));
+    let raw = serde_json::to_string(&sent.iter().map(|(_, d)| d).collect::<Vec<_>>()).unwrap();
+    assert!(!raw.contains("Otters") && !raw.contains("keepassxc"), "{raw}");
+    assert!(h.ax_reads.borrow().is_empty());
+    let done = command(&mut brain, &mut c, json!([drive("k1", "type \"hello\"")]))[0].clone();
+    assert_eq!(done["error"], privacy::SECURE_FIELD, "keys need the user's yes");
 }
 
 #[test]

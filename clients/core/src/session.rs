@@ -364,12 +364,14 @@ impl<T: Transport> Client<T> {
     }
 
     /// Drive on the whole screen: the app in front now. Its controls are the
-    /// ones read; None in any other session (no other app is ever read).
+    /// ones read; None in any other session (no other app is ever read), and
+    /// for a password manager: no table, no name, and keys need the user's yes.
     fn front(&self) -> Option<Front> {
         if self.cfg.mode != Mode::Drive || self.binding().is_some() {
             return None;
         }
-        self.b.capture.front()
+        let hide = self.cfg.hide_password_managers;
+        self.b.capture.front().filter(|f| !(hide && f.vault))
     }
 
     /// The app instance whose controls this session reads and acts on: the
