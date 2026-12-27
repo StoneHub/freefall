@@ -4018,8 +4018,8 @@ class SafetyGate:
     ) -> bool:
         """With confirmations off and `unread_asks` False: may this line follow
         the switch although nobody could read what it lands on? Only a click or
-        double click, or a plain Return (`_runs_unread` checks what it submits),
-        with nothing held, and only when nothing points to risk. It still asks:
+        double click, a plain Space, or a plain Return (`_runs_unread` checks
+        what it submits), with nothing held, and only when nothing points to risk. It still asks:
 
         - with no table at all, or no risk score, or a risky one;
         - in a task about signing in, signing or paying;
@@ -4027,14 +4027,14 @@ class SafetyGate:
         - with a system permission prompt in front, and in System Settings
           unless a named control is under the click (a privacy switch).
 
-        Typed text, drags, held keys, Space and direct commands (`untasked`)
-        ask as before."""
+        Typed text, drags, held keys and direct commands (`untasked`) ask as
+        before."""
         if self.unread_asks or self.confirmations or self.untasked or not screen:
             return False
         if self.held_keys(held) or self.mouse_held(held):
             return False
         if cmd.verb == "press":
-            if [_unside(k) for k in cmd.args["keys"]] not in (["return"], ["enter"]):
+            if [_unside(k) for k in cmd.args["keys"]] not in (["return"], ["enter"], ["space"]):
                 return False
         elif cmd.verb not in ("click", "double"):
             return False
@@ -4057,7 +4057,7 @@ class SafetyGate:
         own may press a dialog's default button."""
         if self._unread_ok.get(id(cmd)) is not cmd or self.held_keys() or self.mouse_held():
             return False
-        if cmd.verb != "press":
+        if cmd.verb != "press" or [_unside(k) for k in cmd.args["keys"]] == ["space"]:
             return True
         typed = self.typed_line.strip()
         return line is None and self.typed_last and bool(typed) and not (SHELL_ASKS.search(typed) or risky(typed))

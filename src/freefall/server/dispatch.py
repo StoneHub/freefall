@@ -181,7 +181,7 @@ class WireGate(SafetyGate):
             confirmations=getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
-            # With confirmations off, a click or Return nobody could name
+            # With confirmations off, a click, Space or Return nobody could name
             # follows that switch too, unless something points to risk.
             unread_asks=getattr(session, "confirmations", True),
         )

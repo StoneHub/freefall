@@ -1,4 +1,4 @@
-"""With confirmations off, a click or Return nobody could name follows the
+"""With confirmations off, a click, Space or Return nobody could name follows the
 switch too (`unread_asks=False`, set by the server for app sessions), unless
 something points to risk (SafetyGate._may_run_unread).
 
@@ -103,8 +103,20 @@ def test_a_privacy_switch_is_still_refused_without_a_question():
     assert run([("click 500 500", plan)], front=("System Settings", None)) == (["deny"], [])
 
 
-@pytest.mark.parametrize("line", ["drag 100 100 500 500", "hold mouse", "press space", 'type "two words"'])
-def test_drags_holds_space_and_typed_text_still_ask(line):
+def test_a_space_nobody_could_place_follows_the_switch():
+    # Quick Look on the file just clicked in Finder.
+    lines = [("click 500 500", {"blind": UNNAMED}), ("press space", {"blind": NO_FOCUS})]
+    assert run(lines) == (["allow", "allow"], [])
+    assert run([("press space", {"blind": NO_FOCUS})], unread_asks=True) == (["deny"], ["press space"])
+    login = [*NOTES, {"role": "AXSecureTextField", "title": ""}]
+    assert run([("press space", {"blind": NO_FOCUS, "screen": login})]) == (["deny"], ["press space"])
+    assert run([("press space", {"blind": NO_FOCUS, "targets": [{"role": "AXButton", "title": "Delete"}]})])[0] == [
+        "deny"
+    ]
+
+
+@pytest.mark.parametrize("line", ["drag 100 100 500 500", "hold mouse", "hold space", 'type "two words"'])
+def test_drags_holds_and_typed_text_still_ask(line):
     why = UNNAMED if line.startswith(("drag", "hold")) else NO_FOCUS
     assert run([(line, {"blind": why})]) == (["deny"], [line])
 
