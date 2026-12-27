@@ -9,8 +9,8 @@ user over ssh with a key of its own (no host ssh config, keys or agent):
   ssh <user>@<ip> -- <start steps, the agent, the pass check>
   tart stop <vm>; tart delete <vm>
 
-It stops and deletes only a VM it cloned itself: a file beside the ssh key
-says so (`clone-<vm>`), and a name some other VM has is an error.
+It stops and deletes only a VM it cloned itself: a file in that VM's own
+folder says so (MARK), and a name some other VM has is an error.
 
 Nothing is shared with the host: no folder, no sound and no clipboard (Tart
 shares the clipboard by default, and cases copy and paste).
@@ -32,6 +32,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -48,6 +49,10 @@ SSH_KEY = ROOT / ".scratch" / "e2e" / "vm" / "id_ed25519"
 KNOWN_HOSTS = ROOT / ".scratch" / "e2e" / "vm" / "known_hosts"
 HELPERS = '"$HOME/E2E/helpers"'
 APP_RUNS = "$HOME/E2E/app-runs"  # where the app's brain writes its session logs (README)
+# A file in a VM's folder: "clone" where the runner made it, "base" where
+# tart_image.py did. Tart neither copies it to a clone nor keeps it when the VM
+# is deleted, so it speaks for that very VM, not for its name.
+MARK = "freefall-e2e"
 WAIT_TIMED_OUT = 124  # helpers/wait_app.sh: not every run ended in time
 SETTLE_S = 45
 # Two readings in a row with the processors mostly idle, or SETTLE_S seconds.
@@ -168,6 +173,7 @@ class TartVM:
     key: Path = SSH_KEY
     known_hosts: Path = KNOWN_HOSTS
     tart: str = "tart"
+    home: Path = field(default_factory=lambda: Path(os.environ.get("TART_HOME") or Path.home() / ".tart"))
     run: Callable[[list[str], float], Completed] = run_process
     feed: Callable[[list[str], float, bytes], Completed] = run_with_input
     spawn: Callable[[list[str]], object] = field(default=lambda argv: subprocess.Popen(argv, stdin=subprocess.DEVNULL))
@@ -201,9 +207,8 @@ class TartVM:
         self.stop()
         if self.name in self._names():
             raise RuntimeError(f"harness: a VM named {self.name} exists and this suite did not make it: use --vm-name")
-        self.mark.parent.mkdir(parents=True, exist_ok=True)
-        self.mark.touch()
         self._do([self.tart, "clone", self.base, self.name])
+        self.mark.write_text("clone")
         self._do([self.tart, "set", self.name, "--mac", fixed_mac(self.name)])
         argv = [self.tart, "run", self.name, *RUN_FLAGS]
         self.commands.append(argv)
@@ -260,21 +265,21 @@ class TartVM:
 
     @property
     def mark(self) -> Path:
-        """There while a VM of this name is a clone the suite made (also one a
-        killed run left behind)."""
-        return self.key.parent / f"clone-{self.name}"
+        return self.home / "vms" / self.name / MARK
+
+    def made_as(self, kind: str) -> bool:
+        """The VM of this name is this suite's own "clone" (also one a killed
+        run left behind) or its finished "base"."""
+        return self.mark.is_file() and self.mark.read_text() == kind
 
     def _names(self) -> list[str]:
         return self._do([self.tart, "list", "--quiet"]).stdout.split()
 
     def stop(self) -> None:
         """Ends and deletes the clone; a VM the suite did not make is left alone."""
-        if not self.mark.exists():
-            return
-        self.halt()
-        self._do([self.tart, "delete", self.name], check=False)
-        if self.name not in self._names():
-            self.mark.unlink()
+        if self.made_as("clone"):
+            self.halt()
+            self._do([self.tart, "delete", self.name], check=False)
 
     def screenshot(self) -> bytes | None:
         """The VM's screen as a PNG, or None when it cannot be read. Never the host's."""

@@ -774,19 +774,32 @@ VENDOR_KEYS = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "deepseek": ("DEEPSEEK_API_KEY",),
     "vercel": ("AI_GATEWAY_API_KEY",),
+    "openai-compatible": ("OPENAI_COMPATIBLE_API_KEY",),
     "ollama": ("OLLAMA_API_KEY",),
     "typesafe": ("TYPESAFE_API_KEY",),
 }
-# Other names a spec has for them (freefall.decide.DECIDERS).
-VENDOR_NAMES = {"jev": "typesafe", "gemini-decision": "gemini", "openai-decisions": "openai", "decisions": "openai"}
+# Other names a spec has for them (freefall.providers.VENDORS, freefall.decide.DECIDERS).
+VENDOR_NAMES = {
+    **dict.fromkeys(("openai-responses", "openai-realtime", "realtime"), "openai"),
+    **dict.fromkeys(("openai-decisions", "decisions"), "openai"),
+    **dict.fromkeys(("google", "gemini-live", "gemini-computer-use", "gemini-decision"), "gemini"),
+    "claude": "anthropic",
+    "jev": "typesafe",
+}
+# The brain's settings (--set) that name a model.
+SPEC_SETTINGS = ("FREEFALL_PROVIDER", "FREEFALL_DECIDER", "FREEFALL_GROUNDER", "FREEFALL_LIVE_PROVIDER")
 
 
 def spec_keys(keys: dict[str, str], specs: list[str]) -> dict[str, str]:
     """Of the keys this run was started with, those the models it names read:
-    no other key of the caller's shell goes into the VM. A spec may hold
-    another one (jev:openrouter:..., structured:ollama:...)."""
-    parts = {VENDOR_NAMES.get(part, part) for spec in specs for part in spec.split(":")}
-    wanted = {name for part in parts for name in VENDOR_KEYS.get(part, ())}
+    no other key of the caller's shell goes into the VM."""
+    wanted: set[str] = set()
+    for spec in specs:
+        vendor, inner = (spec.lower().split(":") + [""])[:2]
+        # Two deciders reach their model through another vendor, with its key only.
+        if vendor == "structured" or (vendor in ("jev", "typesafe") and inner == "openrouter"):
+            vendor = inner
+        wanted.update(VENDOR_KEYS.get(VENDOR_NAMES.get(vendor, vendor), ()))
     return {k: v for k, v in keys.items() if k in wanted}
 
 
@@ -910,6 +923,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.backend == "tart" and shutil.which(args.tart) is None:
         print(f"error: {args.tart} not found: install the pinned Tart (tests/e2e_macos/README.md)", file=sys.stderr)
         return 2
+    if args.backend == "tart" and args.via == "app" and not args.live:
+        # The app is in Drive there: such a run would act and be recorded as one that did not.
+        print("error: --via app lets Freefall act in the VM: add --live", file=sys.stderr)
+        return 2
     out = Path(args.out) if args.out else ROOT / ".scratch" / "e2e" / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True, exist_ok=True)
     records = []
@@ -925,7 +942,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         # As the local backend, the keys reach only the VM's brain, and only
         # when Freefall may act (--live); here only those its models read.
-        specs = [args.provider, args.decider or "", *settings.values()]
+        specs = [args.provider, args.decider or "", *(settings.get(name, "") for name in SPEC_SETTINGS)]
         env = {**spec_keys(keys, specs), **base_urls(os.environ)} if args.live else {}
         env.update(settings)
         if args.decider:
@@ -992,6 +1009,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         for i, case in enumerate(chosen, 1):
             why = real_words.runnable(case, machine, have)
+            if args.backend == "tart" and args.via != "app" and case.get("followups"):
+                why = why or "its followups are typed into the app: --via app --live"
             if why:
                 skipped.append({"id": case["id"], "skipped": why})
                 print(f"[{i:3}/{len(chosen)}] skip {case['id']:<36} {why}")

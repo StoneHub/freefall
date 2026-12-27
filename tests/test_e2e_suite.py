@@ -418,6 +418,13 @@ def test_the_loop_logs_a_confirmation_and_its_answer(tmp_path):
 
 
 # ------------------------------------------------------------- Tart backend
+@pytest.fixture(autouse=True)
+def tart_home(tmp_path, monkeypatch):
+    """Never this Mac's own VMs."""
+    monkeypatch.setenv("TART_HOME", str(tmp_path / "tart"))
+    return tmp_path / "tart"
+
+
 class FakeRunner:
     def __init__(self, answers=None):
         self.calls = []
@@ -425,6 +432,8 @@ class FakeRunner:
 
     def __call__(self, argv, timeout):
         self.calls.append(argv)
+        if argv[1] == "clone":
+            (Path(os.environ["TART_HOME"]) / "vms" / argv[3]).mkdir(parents=True, exist_ok=True)
         for key, res in self.answers.items():
             if key in " ".join(argv):
                 return res
@@ -435,13 +444,13 @@ def test_tart_reset_clones_the_base_boots_headless_and_waits_for_ssh(tmp_path):
     fake = FakeRunner({"ip freefall-e2e-case": tart.Completed(0, "192.168.64.7\n")})
     spawned = []
     vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=fake, spawn=spawned.append)
-    vm.mark.touch()  # a killed run left its clone behind
+    vm.mark.parent.mkdir(parents=True)
+    vm.mark.write_text("clone")  # a killed run left its clone behind
     vm.reset()
     flat = [" ".join(a) for a in vm.commands]
-    assert flat[:6] == [
+    assert flat[:5] == [
         "tart stop freefall-e2e-case",
         "tart delete freefall-e2e-case",
-        "tart list --quiet",
         "tart list --quiet",
         "tart clone freefall-e2e-base freefall-e2e-case",
         f"tart set freefall-e2e-case --mac {tart.fixed_mac('freefall-e2e-case')}",
@@ -463,22 +472,66 @@ def test_tart_never_stops_or_deletes_a_vm_it_did_not_clone(tmp_path, name):
     assert {a[1] for a in vm.commands} == {"list"}
 
 
-def test_tart_deletes_its_own_clone_and_forgets_it(tmp_path):
-    left = ["freefall-e2e-base"]
+def test_tart_deletes_its_own_clone_and_not_a_later_vm_of_that_name(tmp_path, tart_home):
+    deleted, clone_works = [], True
 
     def run(argv, timeout):
+        folder = tart_home / "vms" / argv[-1]
         if argv[1] == "clone":
-            left.append(argv[3])
+            folder.mkdir(parents=True, exist_ok=True)  # made by us, or by someone else a moment before
+            return tart.Completed(0 if clone_works else 1)
         if argv[1] == "delete":
-            left.remove(argv[2])
-        out = "\n".join(left) if argv[1] == "list" else "192.168.64.7" if argv[1] == "ip" else ""
-        return tart.Completed(0, out)
+            deleted.append(argv[2])
+            shutil.rmtree(folder)
+        return tart.Completed(0, "192.168.64.7" if argv[1] == "ip" else "")
 
     vm = tart.TartVM(key=tmp_path / "k", known_hosts=tmp_path / "kh", run=run, spawn=lambda a: None)
     vm.reset()
-    assert "freefall-e2e-case" in left and vm.mark.exists()
+    assert vm.made_as("clone")
     vm.stop()
-    assert left == ["freefall-e2e-base"] and not vm.mark.exists()
+    assert deleted == ["freefall-e2e-case"]
+    vm.mark.parent.mkdir(parents=True)  # another program's VM takes the name
+    vm.stop()
+    clone_works = False
+    with pytest.raises(RuntimeError, match="clone"):
+        vm.reset()
+    vm.stop()
+    assert deleted == ["freefall-e2e-case"]
+
+
+@pytest.mark.parametrize(
+    "mark, args, why",
+    [
+        (None, [], "not a base image this script finished"),
+        (None, ["--update"], "not a base image this script finished"),
+        ("clone", ["--update"], "not a base image this script finished"),
+        ("base", [], "exists: use --update"),
+    ],
+)
+def test_the_image_builder_changes_only_a_base_it_made(tmp_path, tart_home, monkeypatch, capsys, mark, args, why):
+    from e2e import tart_image
+
+    folder = tart_home / "vms" / "freefall-e2e-base"
+    folder.mkdir(parents=True)
+    if mark:
+        (folder / tart.MARK).write_text(mark)
+    calls = []
+    monkeypatch.setattr(tart_image, "sh", lambda argv, **kw: calls.append(argv[1]) or "freefall-e2e-base\n")
+    with pytest.raises(SystemExit):
+        tart_image.main(["--app", str(tmp_path), "--ssh-key", str(tmp_path / "k"), *args])
+    assert calls == ["list"] and why in capsys.readouterr().err
+
+
+def test_a_run_through_the_app_says_that_it_acts(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(runner.shutil, "which", lambda name: "/bin/tart")
+    monkeypatch.setattr(tart.TartVM, "reset", lambda self: pytest.fail("no VM starts"))
+    run = ["--backend", "tart", "--out", str(tmp_path / "out"), "--provider", "ollama:x"]
+    assert runner.main([*run, "--via", "app", "--id", "finder-002-new-folder"]) == 2
+    assert "add --live" in capsys.readouterr().err
+    # Followups are typed into the app, which only --via app starts.
+    followups = next(c["id"] for c in BY_ID.values() if c.get("followups"))
+    assert runner.main([*run, "--live", "--id", followups]) == 2
+    assert "typed into the app" in capsys.readouterr().out
 
 
 def test_the_image_builder_and_the_runner_use_the_same_vm_user():
@@ -494,7 +547,7 @@ def test_a_base_image_that_does_not_come_up_is_shut_down(tmp_path, monkeypatch, 
     def sh(argv, **kw):
         if argv[1] == fails_at:
             raise subprocess.CalledProcessError(1, argv)
-        return "freefall-e2e-base\n" if argv[1] == "list" else "192.168.64.7\n"
+        return "" if argv[1] == "list" else "192.168.64.7\n"
 
     def interrupted(*a, **kw):
         raise KeyboardInterrupt
@@ -521,7 +574,27 @@ def test_the_vm_gets_only_the_keys_its_models_read():
     assert sent("gemini:gemini-4-helium", "local") == ["GEMINI_API_KEY"]
     assert sent("fake:scripted", "") == []
     assert sent("ollama:gemini-like:4b", "gemini-decision") == ["GEMINI_API_KEY", "OLLAMA_API_KEY"]
-    assert sent("openrouter:typesafe/x", "jev:openrouter:typesafe/jev") == ["OPENROUTER_API_KEY", "TYPESAFE_API_KEY"]
+    assert sent("openrouter:typesafe/x", "jev:openrouter:typesafe/jev") == ["OPENROUTER_API_KEY"]
+    assert sent("structured:openrouter:google/gemini-x") == ["OPENROUTER_API_KEY"]
+    assert sent("typesafe:jev-1", "Gemini-Live:x") == ["GEMINI_API_KEY", "TYPESAFE_API_KEY"]
+
+
+def test_every_model_name_freefall_knows_gets_its_own_key_and_no_other():
+    from freefall.config import DEFAULT_KEY_ENVS
+    from freefall.decide import DECIDERS
+    from freefall.providers import VENDORS
+
+    keys = {n: "k" for names in DEFAULT_KEY_ENVS.values() for n in names}
+    module = {
+        "openai_responses": "openai",
+        "openai_realtime": "openai",
+        "openai_decisions": "openai",
+        "jev": "typesafe",
+    }
+    module |= {f"gemini_{m}": "gemini" for m in ("live", "computer_use", "decisions")}
+    for name, mod in {**VENDORS, **DECIDERS}.items():
+        vendor = name if mod == "openai_compatible" else module.get(mod, mod)
+        assert sorted(runner.spec_keys(keys, [f"{name}:x"])) == sorted(DEFAULT_KEY_ENVS.get(vendor, [])), name
 
 
 def test_tart_clones_of_one_runner_share_one_hardware_address():

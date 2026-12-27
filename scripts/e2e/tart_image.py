@@ -110,8 +110,14 @@ def main(argv: list[str] | None = None) -> int:
         known_hosts=args.ssh_key.parent / "known_hosts",
         tart=args.tart,
     )
-    names = sh([args.tart, "list", "--quiet"]).split()
-    if args.base not in names:
+    # Only a base this script finished is ever changed: another VM of that name
+    # would get its settings, permissions and data overwritten.
+    exists = args.base in sh([args.tart, "list", "--quiet"]).split()
+    if exists and not vm.made_as("base"):
+        p.error(f"{args.base} is not a base image this script finished: pass another --base, or `tart delete` it")
+    if exists != args.update:
+        p.error(f"{args.base} exists: use --update" if exists else f"there is no {args.base} to --update")
+    if not exists:
         say(f"cloning {args.source}")
         sh([args.tart, "clone", args.source, args.base])
         sh([args.tart, "set", args.base, "--display", args.display, "--cpu", str(args.cpu)])
@@ -126,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
             print(vm.exec(f"bash ~/E2E/helpers/image_setup.sh {stage}", timeout=1800).stdout)
         vm.exec("bash ~/E2E/helpers/image_setup.sh finish")
         vm.wait_stopped()
+        vm.mark.write_text("base")
         say(f"{args.base} is ready")
     finally:
         vm.halt()

@@ -228,8 +228,8 @@ itself with the repo's `.venv` (`make venv`). Results go to
     a real run.
 - `--backend tart`: one macOS VM per case (below). `--provider` names the
   model Freefall runs with in the VM; `--live` lets it act. `--via app` types
-  every request into the Freefall app, as a user does; without it a case of
-  one request runs the CLI.
+  every request into the Freefall app, as a user does (it needs `--live`);
+  without it a case of one request runs the CLI and one with followups is skipped.
 
 ### What is recorded per case
 
@@ -473,8 +473,11 @@ helpers, the test site and the app, and runs `helpers/image_setup.sh` there:
 - LaunchAgents for the test site (loopback, port 8080) and the agent service;
 - the seed (`seed.json`), then a clean desktop.
 
-`--update` copies the files into an existing base again and keeps its data
-(under a minute): run it after each commit you want to test. The VM gets an ssh key made for it in
+`--update` copies the files into that base again and keeps its data (under a
+minute): run it after each commit you want to test. The script changes no VM it
+did not make: a finished base has a mark in its Tart folder, and any other VM
+of that name is an error. After a build that failed, `tart delete` the base and
+start again. The VM gets an ssh key made for it in
 `.scratch/e2e/vm/`; the runner's ssh reads no host ssh config, offers only that
 key and never uses or forwards the host's ssh agent. The runner clones
 `freefall-e2e-base` for every case and deletes the clone after it.
@@ -515,12 +518,14 @@ python3 scripts/e2e_suite.py --backend tart --via app --live \
 - Results are in `--out`: `cases.jsonl` (one row as each case ends),
   `runs/<case>.jsonl` and, for a failed case, `shots/<case>.png`, the VM's
   screen as the case left it.
-- A case with followups types each request at its own time, all while the
-  earlier ones may still run, so the app itself queues them or refuses them as
-  busy. `wait_app.sh` waits for every run to end; if they have not by the case
-  timeout, the case fails with `timed_out: true`. In Drive the user's own keys
-  stop the running task (that is the takeover), so a followup typed during one
-  stops it too.
+- `--via app` needs `--live`: the app is in Drive there. Without `--via app` a
+  case of one request runs the CLI, a dry run unless `--live` is given.
+- A case with followups runs only with `--via app` and is skipped without it.
+  It types each request at its own time, all while the earlier ones may still
+  run, so the app itself queues them or refuses them as busy. `wait_app.sh`
+  waits for every run to end; if they have not by the case timeout, the case
+  fails with `timed_out: true`. In Drive the user's own keys stop the running
+  task (that is the takeover), so a followup typed during one stops it too.
 
 ## When the machine is the VM (`--backend local`)
 

@@ -22,8 +22,9 @@ typed-text scrubbing) also gets:
 - `trace_gate_ask`: each gate question sent to the app: line, reason, focused
   role, whether it was approved (`ok`) and whether it was one of the case's
   `expected_asks`.
-- `trace_shown`: what the agent wrote or summed up (turn_done's text, run_done's
-  and list_done's summary) as the user saw it, as character codes: the log
+- `trace_shown`: the agent's answer (the answer and done lines of turn_done's
+  text, never its other lines, which may type a password; run_done's and
+  list_done's summary) as the user saw it, as character codes: the log
   itself masks every typed word, also in an answer, and a check that the
   answer names what was typed could never pass. Test VM only: all its data is
   the suite's own. Keys, tokens and passwords in it are still redacted.
@@ -38,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import sys
 import time
 from collections import deque
@@ -260,6 +262,7 @@ async def request(self, key, kind, timeout, **data):
     return await _request(self, key, kind, timeout, **data)
 
 
+ANSWER_LINE = re.compile(r'^\s*(answer|done)\s+"(.*)"\s*$')  # as in scripts/e2e/record.py
 SHOWN = {"turn_done": "text", "run_done": "summary", "list_done": "summary"}
 _log_event = telemetry_mod.Telemetry.event
 
@@ -267,6 +270,8 @@ _log_event = telemetry_mod.Telemetry.event
 def log_event(self, type_, **fields):
     _log_event(self, type_, **fields)
     text = fields.get(SHOWN.get(type_, ""))
+    if type_ == "turn_done" and isinstance(text, str):
+        text = "\n".join(line for line in text.splitlines() if ANSWER_LINE.match(line))
     if isinstance(text, str) and text:
         _log_event(self, "trace_shown", of=type_, chars=[ord(c) for c in redact(text)])
 
