@@ -56,8 +56,10 @@ release_base() {
 }
 
 # fetch <url> <file>: HTTPS only (file:// for a local mirror), redirects HTTPS only.
+# Guard with `[ -s "$2" ]`: macOS curl 8.14.1 with `--retry 2` can exit 0 on failed transfers.
 fetch() {
-  curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 -o "$2" "$1" \
+  rm -f "$2"
+  curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 2 -o "$2" "$1" && [ -s "$2" ] \
     || fail "could not download $1 (is there a release with this file yet?)"
 }
 
