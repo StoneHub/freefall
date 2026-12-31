@@ -61,7 +61,7 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
             assert session.job.done() and session.transcription.done()
             desc = session.describe(session.tasks.get(task["task_id"]))
             assert desc["state"] == "stopped"
-            expected = "Stopped: interrupted by user input" if scope == "user-input" else "Stopped by user (Esc)"
+            expected = "User input interrupted the task" if scope == "user-input" else "User stopped the task"
             assert desc["notes"] == [expected]
             assert not session.pending and not session.turn_busy()
         finally:
@@ -74,8 +74,8 @@ def test_stop_cancels_the_planner_before_waiting_for_speech_cleanup(monkeypatch,
 @pytest.mark.parametrize(
     ("scope", "expected"),
     [
-        ("user-input", "Stopped: interrupted by user input"),
-        ("escape", "Stopped by user (Esc)"),
+        ("user-input", "User input interrupted the task"),
+        ("escape", "User stopped the task"),
     ],
 )
 def test_nack_records_task_note_and_logs_to_stderr(capsys, scope, expected):

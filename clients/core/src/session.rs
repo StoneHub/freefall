@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{Asker, AxAction, Backends, Front, Opener};
+use crate::backend::{Asker, AxAction, Backends, Front, Opener, TypedCheck};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -91,6 +91,46 @@ fn another_freefall(error: String) -> String {
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
+/// Names the planner and users give the apps the real set shares, by the
+/// process name a session binds (`--private`): the planner writes
+/// `open "Calculator"` for the `CalculatorApp` it sees. Only decides whether
+/// an `open` names the app already shared; it never widens what is shared.
+const APP_NAMES: [(&str, &[&str]); 7] = [
+    ("calculatorapp", &["calculator", "calc", "calculatrice"]),
+    (
+        "systemsettings",
+        &["settings", "windows settings", "paramètres", "parametres"],
+    ),
+    (
+        "explorer",
+        &[
+            "file explorer",
+            "windows explorer",
+            "explorateur de fichiers",
+            "explorateur",
+        ],
+    ),
+    ("notepad", &["bloc-notes", "bloc notes"]),
+    ("gnome-calculator", &["calculator"]),
+    ("gnome-text-editor", &["text editor"]),
+    ("nautilus", &["files"]),
+];
+
+/// Whether `open "name"` names the app bound as `target`.
+fn names_app(name: &str, target: &str) -> bool {
+    let norm = |s: &str| {
+        // `--private C:\Windows\System32\notepad.exe` is the app `notepad`.
+        let s = s.trim().rsplit(['\\', '/']).next().unwrap_or_default().to_lowercase();
+        let s = s.strip_suffix(".exe").unwrap_or(&s).to_string();
+        s.strip_prefix("the ").unwrap_or(&s).trim().to_string()
+    };
+    let (name, target) = (norm(name), norm(target));
+    name == target
+        || APP_NAMES
+            .iter()
+            .any(|(process, names)| *process == target && names.contains(&name.as_str()))
+}
+
 /// A key name as the planner reads it: Return or Space, under any alias.
 fn submit_key(key: &str) -> Option<&'static str> {
     match key {
@@ -134,7 +174,18 @@ fn leaves_field_then_types(line: &Line) -> bool {
     }
 }
 
-const KEEP_FRAMES: usize = 16;
+/// Frames a pointer line can still name. Frames go out up to 4 times a
+/// second and a model can think for a minute, so a click planned on any of
+/// these still maps (public #2741). Only a mapping is kept (about 40 bytes a
+/// frame). In full-screen Drive mode the input backend checks that the window
+/// and control under the point are still the ones of that frame before it
+/// clicks (`Input::check_frame`); Private and Background mode stay on the
+/// bound target.
+pub const KEEP_FRAMES: usize = 256;
+/// Frames keys and text into a password field may still name: the newest 16,
+/// as before KEEP_FRAMES was raised. Credentials are only typed against a
+/// frame the user just saw.
+pub const SECRET_KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
 /// How long after a command a focus read is sent again: the brain counts a
 /// `client.state` focus only once it arrives 1.2 s after a line that may
@@ -152,6 +203,22 @@ const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Che
 struct InputRefusal {
     cmd_id: String,
     hint: &'static str,
+}
+
+/// A posted line's `observed` with its typed-text read-back (public #3454):
+/// `verified: true` when a fresh read showed the text, `verified: false` and
+/// `unverified: <reason>` when the text went out but nothing showed that it
+/// arrived. Absent when the line typed nothing the backend reads back.
+fn typed_observed(mut observed: Value, check: Option<TypedCheck>) -> Value {
+    match check {
+        Some(TypedCheck::Verified) => observed["verified"] = json!(true),
+        Some(TypedCheck::Unverified(why)) => {
+            observed["verified"] = json!(false);
+            observed["unverified"] = json!(why);
+        }
+        None => {}
+    }
+    observed
 }
 
 /// Only attribute refusals when the plan identifies exactly one input family.
@@ -185,6 +252,8 @@ pub struct Client<T: Transport> {
     pub session: Option<String>,
     seq: u32,
     frames: VecDeque<(u32, Mapping)>,
+    /// Only ax.query needs the mask, and it always uses the newest frame.
+    last_keep: Option<Vec<[f64; 4]>>,
     guard: FrameGuard,
     /// The tables sent, each with the app instance it lists.
     tables: VecDeque<(String, TargetBinding, Vec<AxElement>)>,
@@ -278,6 +347,7 @@ impl<T: Transport> Client<T> {
             session: None,
             seq: 0,
             frames: VecDeque::new(),
+            last_keep: None,
             guard,
             tables: VecDeque::new(),
             last_table: None,
@@ -575,8 +645,13 @@ impl<T: Transport> Client<T> {
                 frame: size,
             },
         ));
+        self.last_keep = plan.keep;
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
+        }
+        if self.checks_frame_layout() {
+            let oldest = self.frames.front().map_or(seq, |(s, _)| *s);
+            self.b.input.frame_sent(seq, oldest);
         }
         if let Some(front) = front {
             match tree {
@@ -651,6 +726,8 @@ impl<T: Transport> Client<T> {
                     truncated: None,
                     unchanged: Some(true),
                     offscreen: None,
+                    read_t: None,
+                    menu_bar: None,
                 },
             );
         }
@@ -674,6 +751,9 @@ impl<T: Transport> Client<T> {
                 truncated: truncated.then_some(true),
                 unchanged: None,
                 offscreen: (!offscreen.is_empty()).then_some(offscreen),
+                // Not stamped here: the brain then pairs as before.
+                read_t: None,
+                menu_bar: None,
             },
         )
     }
@@ -734,12 +814,16 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
-                    (Some(target), Some(m)) => {
+                let (elements, frame, windows) = match (self.binding(), self.frames.back()) {
+                    (Some(target), Some((_, m))) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        let windows = self
+                            .last_keep
+                            .as_ref()
+                            .map(|rects| rects.iter().map(|&r| m.mask_rect(r)).collect());
+                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame), windows)
                     }
-                    _ => (Vec::new(), None),
+                    _ => (Vec::new(), None, None),
                 };
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
@@ -752,6 +836,8 @@ impl<T: Transport> Client<T> {
                         app,
                         elements,
                         frame,
+                        windows,
+                        table: None,
                     },
                 )?;
             }
@@ -937,6 +1023,14 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
+        if mapping.is_some()
+            && self.checks_frame_layout()
+            && let Some(seq) = c.frame_seq.or(c.seq)
+        {
+            // Full-screen Drive: the click goes to whatever is under the
+            // point now, on a frame up to KEEP_FRAMES old.
+            self.b.input.check_frame(seq, &events)?;
+        }
         // Fail closed: typing into a password field needs the user's yes on
         // this very line, whatever the brain could name. Nothing is typed;
         // the brain asks and sends the line again with `confirmed`.
@@ -948,10 +1042,15 @@ impl<T: Transport> Client<T> {
         // lines stay refused even with the yes, as before keys and text ran
         // without their frame: credentials are only typed against the frame
         // the user saw. Keys and text into any other field still run.
-        let frame_retained = c
-            .frame_seq
-            .or(c.seq)
-            .is_some_and(|seq| self.frames.iter().any(|(s, _)| *s == seq));
+        // Only the newest SECRET_KEEP_FRAMES count here, however many frames
+        // pointer lines may name.
+        let frame_retained = c.frame_seq.or(c.seq).is_some_and(|seq| {
+            self.frames
+                .iter()
+                .rev()
+                .take(SECRET_KEEP_FRAMES)
+                .any(|(s, _)| *s == seq)
+        });
         if mapping.is_none()
             && !frame_retained
             && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
@@ -977,7 +1076,13 @@ impl<T: Transport> Client<T> {
             }
             _ => {}
         }
-        Ok(json!({ "via": via }))
+        Ok(typed_observed(json!({ "via": via }), self.b.input.take_typed_check()))
+    }
+
+    /// Full-screen Drive mode: pointer input lands on whatever window is
+    /// under the point, not on a bound target.
+    fn checks_frame_layout(&self) -> bool {
+        self.cfg.mode == Mode::Drive && self.binding().is_none()
     }
 
     fn post(
@@ -1086,14 +1191,39 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; a client with
-    /// no launcher says so instead of acknowledging it.
+    /// that app (`Notepad` is `notepad.exe`, `Calculator` is the
+    /// `CalculatorApp` it is shared as). Dry-run plans it. The shared app is
+    /// open while its bound process runs (the Windows client opens it at the
+    /// start when it was not), so that answers `already-open` instead
+    /// of a refusal the planner kept working around. A Drive client with an
+    /// opener launches other apps; without one, acting says so instead of
+    /// acknowledging it.
     fn open(&mut self, name: &str) -> Result<Value, String> {
-        let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
+        if let CaptureScope::Private {
+            name: target, binding, ..
+        } = &self.cfg.scope
         {
-            return Err("off_target_app".into());
+            if !names_app(name, target) {
+                return Err("off_target_app".into());
+            }
+            if self.cfg.mode == Mode::DryRun {
+                return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
+            }
+            if self.b.probe.start_time(binding.pid) != Some(binding.start_time) {
+                return Err("target_exited: target exited or its pid was reused".into());
+            }
+            // A live process is not enough: a Store app can stay suspended
+            // with no window after it was closed (second opinion).
+            let shown = self
+                .b
+                .capture
+                .windows()
+                .iter()
+                .any(|w| w.owner == *binding && w.on_screen);
+            if !shown {
+                return Err("target_not_shown: the shared app has no window on screen".into());
+            }
+            return Ok(json!({ "via": "already-open" }));
         }
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
@@ -1195,8 +1325,6 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
-        // Focus moves to this element (or stays where it was if acting fails).
-        self.clicked = None;
         let secure = current.role == privacy::SECURE_ROLE;
         if secure && let AxAction::Insert(text) = &action {
             // Never typed into without the user's yes on this line. With it:
@@ -1206,6 +1334,7 @@ impl<T: Transport> Client<T> {
                 return Err(privacy::SECURE_FIELD.into());
             }
             self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.clicked = None;
             self.secure_focus = true;
             let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
             let via = self.post(&c.cmd_id, &events, Some(target))?;
@@ -1213,7 +1342,17 @@ impl<T: Transport> Client<T> {
             return Ok(json!({ "via": via, "element": read_back }));
         }
         let via = self.b.ax.act(target, &current, &action)?;
-        self.secure_focus = secure;
+        // Only an action that actually focuses an element moves keyboard focus.
+        // ValuePattern.SetValue (`ax-value`), AT-SPI EditableText (`ax-insert`)
+        // and Invoke/Toggle/DoAction (`ax-press`) can act without moving focus
+        // out of a previously clicked or focused password field.
+        if secure {
+            self.clicked = None;
+            self.secure_focus = true;
+        } else if via == "ax-focus" {
+            self.clicked = None;
+            self.secure_focus = false;
+        }
         self.record_action();
         Ok(json!({ "via": via, "element": read_back }))
     }
@@ -1357,6 +1496,41 @@ fn covered(elements: &[AxElement], front: &Front, region: [f64; 4], size: [u32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_lines_read_back_is_named_in_observed() {
+        let base = || json!({ "via": "pid-events" });
+        assert_eq!(typed_observed(base(), None), base());
+        assert_eq!(
+            typed_observed(base(), Some(TypedCheck::Verified)),
+            json!({ "via": "pid-events", "verified": true })
+        );
+        assert_eq!(
+            typed_observed(base(), Some(TypedCheck::Unverified("read_failed"))),
+            json!({ "via": "pid-events", "verified": false, "unverified": "read_failed" })
+        );
+    }
+
+    #[test]
+    fn an_open_names_the_shared_app_by_its_process_or_its_everyday_name() {
+        // On a Windows test machine: --private CalculatorApp, and the planner wrote open "Calculator".
+        assert!(names_app("Calculator", "CalculatorApp"));
+        assert!(names_app("calculatrice", "CalculatorApp"));
+        assert!(names_app("the Settings", "SystemSettings"));
+        assert!(names_app("File Explorer", "explorer"));
+        assert!(names_app("Bloc-notes", "notepad"));
+        assert!(names_app("notepad.exe", "Notepad"));
+        assert!(names_app(" NOTEPAD ", "notepad.exe"));
+        assert!(
+            names_app("Notepad", r"C:\Windows\System32\notepad.exe"),
+            "--private as a path"
+        );
+        // Never another app, and never the other way round.
+        assert!(!names_app("Calculator", "notepad"));
+        assert!(!names_app("CalculatorApp", "calculator"));
+        assert!(!names_app("Settings", "explorer"));
+        assert!(!names_app("", "notepad"));
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

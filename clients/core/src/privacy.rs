@@ -598,6 +598,7 @@ fn number(found: Found) -> Vec<AxElement> {
                     y: n.rect[1],
                     w: n.rect[2],
                     h: n.rect[3],
+                    ..Default::default()
                 }
             }
         })

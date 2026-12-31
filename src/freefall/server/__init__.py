@@ -31,8 +31,9 @@ from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgra
 from ..config import ConfigError, _is_loopback, host_kind
 from ..private_dir import ensure_private_dir
 from ..redact import redact, redact_value
+from ..tasks import queue
 from . import session as session_mod
-from .session import DriveNotAllowed, Session
+from .session import Session
 
 
 def socket_path(port):
@@ -185,8 +186,8 @@ class Hub:
                 s.owner = proof is not None
                 s.owner_proof = proof
                 await s.create(first["data"])
-            except DriveNotAllowed as exc:
-                await ws.close(1008, str(exc))
+            except session_mod.DriveRefused:
+                await ws.close(1008, session_mod.DRIVE_REFUSED)
                 return
             except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
                 await ws.close(1008, "invalid session.create or missing consent")
@@ -203,6 +204,10 @@ class Hub:
                     # A model spec no request can use (public #2487): say what to
                     # fix, instead of the bad_event below and a client timeout.
                     await s.emit("error", code="bad_config", message=redact(str(exc)))
+                except queue.AllChecked as exc:
+                    # Every item of the checklist is checked: no task will start,
+                    # so say so instead of bad_event and a client timeout (public #3591).
+                    await s.emit("error", code="nothing_to_do", message=str(exc))
                 except TimeoutError as exc:
                     # TimeoutError is an OSError: without this it read as bad_event
                     # (public #3292). The session stays open, as session.py's timeouts do.
@@ -228,6 +233,9 @@ class Hub:
             pass
         finally:
             self.sessions.discard(s)
+            if task_running(s):
+                # Session.close stops the task: say why the socket went (public #3540).
+                session_mod.log(close_line(ws))
             await s.close()
 
     async def control(self, reader, writer):
@@ -360,6 +368,30 @@ class _ProbeFilter(logging.Filter):
             isinstance(exc, InvalidMessage) and isinstance(exc.__cause__, EOFError)
         )
         return not probe
+
+
+def task_running(s) -> bool:
+    """A task, task list or instant command of session `s` is still running."""
+    return any(job is not None and not job.done() for job in (getattr(s, "job", None), getattr(s, "list_job", None)))
+
+
+def close_line(ws) -> str:
+    """The brain.log line for a session that closed while its task ran
+    (public #3540): the close code, its reason and which side closed. Nothing
+    else: no task, typed or screen text. The reason is the peer's close
+    frame text, at most 123 characters, on one line and redacted."""
+    protocol = getattr(ws, "protocol", None)
+    rcvd = getattr(protocol, "close_rcvd", None)
+    sent = getattr(protocol, "close_sent", None)
+    if rcvd is not None and (sent is None or getattr(protocol, "close_rcvd_then_sent", None)):
+        side, frame = "the app", rcvd
+    elif sent is not None:
+        side, frame = "the brain", sent
+    else:
+        side, frame = "neither side (no close frame: the connection dropped)", None
+    code = frame.code if frame is not None else 1006
+    reason = redact(" ".join(str(frame.reason).split())[:123]) if frame is not None else ""
+    return f"Session closed while a task was running: code {int(code)}, reason {json.dumps(reason)}, closed by {side}"
 
 
 def ws_logger() -> logging.Logger:

@@ -5,6 +5,7 @@ conftest's stand-in."""
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -97,7 +98,13 @@ STREAMS = {
 }
 
 
-async def _sse_server(accepted: list, hold: float = 0.05, closed: list | None = None):
+async def _sse_server(
+    accepted: list,
+    hold: float = 0.05,
+    closed: list | None = None,
+    closed_event: asyncio.Event | None = None,
+    sent_at: list[float] | None = None,
+):
     """HTTP/1.1 on loopback: each POST gets its stream in chunks, and the
     chunked body's end follows the last event `hold` seconds later (a moment,
     as over a network, or a server that keeps the body open). Counts the TCP
@@ -117,6 +124,8 @@ async def _sse_server(accepted: list, hold: float = 0.05, closed: list | None = 
                 )
                 body = STREAMS[path]
                 writer.write(f"{len(body):x}\r\n".encode() + body + b"\r\n")
+                if sent_at is not None:
+                    sent_at.append(time.perf_counter())  # This chunk includes the terminal event.
                 await writer.drain()
                 if hold > 0.5:
                     # A held-open body: the client closing it ends this read with b"".
@@ -132,6 +141,8 @@ async def _sse_server(accepted: list, hold: float = 0.05, closed: list | None = 
         except (asyncio.IncompleteReadError, ConnectionError):
             if closed is not None:
                 closed.append(1)
+            if closed_event is not None:
+                closed_event.set()
         finally:
             writer.close()
 
@@ -182,35 +193,64 @@ def test_a_streamed_reply_gives_its_connection_back_to_the_pool(monkeypatch):
     assert asyncio.run(go()) == {"OpenAICompatibleProvider": 1, "AnthropicProvider": 1, "OpenAIResponses": 1}
 
 
-def test_a_body_held_open_after_the_last_event_delays_nothing_and_is_closed(monkeypatch):
+@pytest.mark.parametrize("setup_delay", [0.0, 0.26])
+def test_a_body_held_open_after_the_last_event_delays_nothing_and_is_closed(monkeypatch, setup_delay):
     """A server that keeps the body open after its last event: the reply is
     complete at that event (message_stop, [DONE], response.completed), so the
     stream ends at once; the background read gives up after DRAIN_S and
     closes the connection."""
     monkeypatch.setattr(_http, "_clients", {})
     monkeypatch.setattr(_http, "DRAIN_S", 0.3)
+    if setup_delay:
+        client = _http.client
+
+        def slow_client(*args, **kwargs):
+            time.sleep(setup_delay)  # Cold setup alone can exceed the 250 ms budget (#3050).
+            return client(*args, **kwargs)
+
+        monkeypatch.setattr(_http, "client", slow_client)
 
     async def go():
-        accepted, closed = [], []
-        server = await _sse_server(accepted, hold=5.0, closed=closed)
+        # Hold the drain until the reply has returned.
+        entered, release, closed_event = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        drain = _http.drain
+
+        async def gated_drain(rest):
+            entered.set()
+            await release.wait()
+            await drain(rest)
+
+        monkeypatch.setattr(_http, "drain", gated_drain)
+        closed, sent_at = [], []
+        server = await _sse_server([], hold=5.0, closed=closed, closed_event=closed_event, sent_at=sent_at)
         base = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
         out = {}
         try:
             for p in _providers(base):
                 closed.clear()
-                t0 = asyncio.get_running_loop().time()
-                text = "".join([t async for t in p.stream([Message("user", "hi")])])
-                took = asyncio.get_running_loop().time() - t0
-                await _finished()
-                await asyncio.sleep(0.1)  # the server sees the close
-                out[type(p).__name__] = (text, took < 0.25, len(closed))
+                sent_at.clear()
+                closed_event.clear()
+                entered.clear()
+                release.clear()
+                async with asyncio.timeout(3):  # bound a hang if the caller waits for the drain
+                    text = "".join([t async for t in p.stream([Message("user", "hi")])])
+                    elapsed = time.perf_counter() - sent_at[-1]
+                    assert elapsed < 0.25, f"{type(p).__name__} returned {elapsed:.3f}s after the last event"
+                    await entered.wait()
+                    assert not closed
+                    release.set()
+                    await _finished()
+                    await closed_event.wait()
+                out[type(p).__name__] = (text, len(closed))
                 await _http.aclose_all()
         finally:
+            release.set()
+            await _http.aclose_all()
             server.close()
             await server.wait_closed()
         return out
 
-    want = ("wait 1\n", True, 1)
+    want = ("wait 1\n", 1)
     assert asyncio.run(go()) == {"OpenAICompatibleProvider": want, "AnthropicProvider": want, "OpenAIResponses": want}
 
 
@@ -278,6 +318,65 @@ def test_idle_connections_outlive_the_pause_between_requests():
 
 
 @pytest.mark.real_warm
+def test_warm_skips_an_inflight_probe_and_retries_after_cancellation(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+
+        async def handler(request):
+            if started.is_set():
+                return httpx.Response(200)
+            started.set()
+            await asyncio.Event().wait()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as pool:
+            monkeypatch.setattr(_http, "client", lambda base_url: pool)
+            url = "https://example.org/api"
+            probe = asyncio.create_task(_http.warm(url))
+            await asyncio.wait_for(started.wait(), 2)
+            assert not await _http.warm(url)
+            probe.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe
+            assert await _http.warm(url)
+
+    asyncio.run(run())
+
+
+@pytest.mark.real_warm
+def test_warm_reuses_only_a_recent_reusable_head_on_the_same_pool(monkeypatch):
+    calls = []
+    now = 100.0
+
+    def handler(request):
+        calls.append(now)
+        if len(calls) == 1:
+            raise httpx.ConnectError("offline")
+        if len(calls) == 2:
+            return httpx.Response(200, headers={"Connection": "upgrade, Close"})
+        return httpx.Response(401)
+
+    async def run():
+        nonlocal now
+        url = "https://example.org/api"
+        for start in (100.0, 111.0):
+            now = start
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as pool:
+                monkeypatch.setattr(_http, "client", lambda base_url, pool=pool: pool)
+                if start == 100:
+                    assert not await _http.warm(url)
+                    assert await _http.warm(url)
+                assert await _http.warm(url)
+                now += 9
+                assert await _http.warm(url)
+                now += 1
+                assert await _http.warm(url)
+
+    monkeypatch.setattr(_http, "monotonic", lambda: now, raising=False)
+    asyncio.run(run())
+    assert calls == [100, 100, 100, 110, 111, 121]
+
+
+@pytest.mark.real_warm
 def test_warm_sends_one_bare_head_to_the_origin(monkeypatch):
     seen = []
 
@@ -329,6 +428,30 @@ def test_session_warms_the_planner_and_decider_servers_that_have_keys(monkeypatc
     assert _warmed(cfg) == ["https://openrouter.ai/api/v1", "https://api.openai.com/v1"]
     # Same server for both: one warm-up.
     assert _warmed(Config(provider="openai:gpt-6-luna", decider="openai:gpt-6-luna")) == ["https://api.openai.com/v1"]
+
+
+def test_session_warms_both_halves_of_a_split_decider(monkeypatch):
+    # public #3581: a split: decider warmed neither half's server.
+    for name in ("OPENAI_API_KEY", "OLLAMA_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LIQUID_API_KEY", "l")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "o")
+    spec = "split:liquid:d1.3-ultra|structured:openrouter:openai/gpt-6-luna"
+    assert _warmed(Config(provider="fake:demo", decider=spec)) == [
+        "https://api.liquid.ai/decisions/v1",
+        "https://openrouter.ai/api/v1",
+    ]
+    # The planner on OpenRouter too: one warm-up per server.
+    assert _warmed(Config(provider="openrouter:anthropic/claude-haiku-5.5", decider=spec)) == [
+        "https://openrouter.ai/api/v1",
+        "https://api.liquid.ai/decisions/v1",
+    ]
+    # A half on this computer (no key) is never warmed; the keyed half is.
+    for mixed in ("split:liquid:d1.3-ultra|local", "split:structured:ollama:gemma4:e4b|liquid:d1.3-ultra"):
+        assert _warmed(Config(provider="fake:demo", decider=mixed)) == ["https://api.liquid.ai/decisions/v1"]
+    # A half without its key is not warmed.
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    assert _warmed(Config(provider="fake:demo", decider=spec)) == ["https://api.liquid.ai/decisions/v1"]
 
 
 def test_session_warms_before_the_task_path_loaded(monkeypatch):

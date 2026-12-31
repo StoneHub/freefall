@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import AsyncIterator, Sequence
 
+from .planner_tools import commands, has_planner_tools
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -30,6 +31,8 @@ LOW_EFFORT_MODELS = frozenset(
 # the Claude 5 output cap, which the server would refuse.
 THINKING_HEADROOM = 2048
 MAX_OUTPUT_CAP = 128000
+MAX_CACHE_BREAKPOINTS = 4
+EPHEMERAL_CACHE = {"type": "ephemeral"}
 CLAUDE_GENERATION = re.compile(r"claude-(?:[a-z]+-)?(\d+)")  # claude-haiku-5-5, claude-3-5-haiku-20241022
 
 
@@ -45,6 +48,21 @@ def output_budget(model: str, max_tokens: int) -> int:
     if m and int(m.group(1)) < 5:
         return max_tokens
     return max(max_tokens, min(max_tokens + THINKING_HEADROOM, MAX_OUTPUT_CAP))
+
+
+def _mark_cache_block(blocks: list[dict], breakpoints: int) -> int:
+    """Attach an ephemeral cache_control breakpoint to the last non-empty block
+    without exceeding Anthropic's MAX_CACHE_BREAKPOINTS limit."""
+    if breakpoints >= MAX_CACHE_BREAKPOINTS:
+        return breakpoints
+    for block in reversed(blocks):
+        if block.get("type") == "text" and not block.get("text"):
+            continue
+        if "cache_control" not in block:
+            block["cache_control"] = dict(EPHEMERAL_CACHE)
+            return breakpoints + 1
+        return breakpoints
+    return breakpoints
 
 
 def build_payload(
@@ -65,15 +83,23 @@ def build_payload(
         # Images before the text of the last user turn, as Anthropic recommends.
         convo[-1]["content"] = blocks + convo[-1]["content"]
     base_model = re.sub(r"-\d{8}$", "", model)  # with or without a date
-    payload = {"model": model, "max_tokens": output_budget(model, max_tokens), "messages": convo, "stream": True}
+    breakpoints = 0
+    payload: dict = {"model": model, "max_tokens": output_budget(model, max_tokens), "messages": convo, "stream": True}
     if system:
-        payload["system"] = system
+        system_blocks = [{"type": "text", "text": system}]
+        breakpoints = _mark_cache_block(system_blocks, breakpoints)
+        payload["system"] = system_blocks
+    user_indices = [i for i, msg in enumerate(convo) if msg.get("role") == "user"]
+    if len(user_indices) >= 2:
+        penultimate = convo[user_indices[-2]]["content"]
+        breakpoints = _mark_cache_block(penultimate, breakpoints)
     if base_model in LOW_EFFORT_MODELS and least_thinking:
         payload["output_config"] = {"effort": "low"}
     return payload
 
 
 class AnthropicProvider:
+    planner_tools = True
     supports_images = True
     supports_audio_in = False
     # The planner's first command line should not wait for thinking. A
@@ -100,6 +126,17 @@ class AnthropicProvider:
         self.timing = StreamTiming()
         headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
         payload = build_payload(self.model, messages, images, max_tokens, self.least_thinking)
+        calls = []
+        partial = ""
+        active = None
+        finished = False
+        planner = has_planner_tools(tools)
+        if tools:
+            payload["tools"] = [
+                {"name": t.name, "description": t.description, "input_schema": t.parameters} for t in tools
+            ]
+        if planner:
+            payload["tool_choice"] = {"type": "auto", "disable_parallel_tool_use": True}
         async for ev in sse_json(
             f"{self.base_url}/messages",
             headers=headers,
@@ -110,10 +147,30 @@ class AnthropicProvider:
             last=lambda ev: ev.get("type") == "message_stop",
         ):
             kind = ev.get("type")
-            if kind == "content_block_delta":
+            if planner and kind == "content_block_start":
+                block = ev.get("content_block", {})
+                if block.get("type") == "tool_use":
+                    if active is not None:
+                        raise ProviderError("Overlapping planner calls")
+                    active = (ev.get("index"), block)
+                    partial = ""
+            elif planner and kind == "content_block_stop" and active is not None:
+                index, block = active
+                if ev.get("index") != index:
+                    raise ProviderError("Mismatched planner call")
+                calls.append((block.get("name"), partial or block.get("input")))
+                active = None
+            elif kind == "content_block_delta":
                 delta = ev.get("delta")
                 if not isinstance(delta, dict):
                     raise ProviderError("Anthropic sent an invalid content block delta")
+                if planner:
+                    if delta.get("type") == "input_json_delta":
+                        if active is None or active[0] != ev.get("index"):
+                            raise ProviderError("Unexpected planner arguments")
+                        partial += delta["partial_json"]
+                        self.timing.mark_token()
+                    continue
                 if delta.get("type") != "text_delta":
                     continue
                 text = delta.get("text")
@@ -125,14 +182,27 @@ class AnthropicProvider:
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
                 self.timing.input_tokens = usage.get("input_tokens")
+                cached = usage.get("cache_read_input_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                    self.timing.cached_tokens = cached
+                created = usage.get("cache_creation_input_tokens")
+                if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
+                    self.timing.cache_creation_tokens = created
             elif kind == "message_delta":
-                self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
+                finished = (ev.get("delta") or {}).get("stop_reason") == "tool_use"
+                usage = ev.get("usage", {})
+                self.timing.output_tokens = usage.get("output_tokens")
+                cached = usage.get("cache_read_input_tokens")
+                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                    self.timing.cached_tokens = cached
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
                     self.timing.truncated = True
             elif kind == "error":
                 raise ProviderError(f"Anthropic error: {ev.get('error', {}).get('type', 'unknown')}")
             elif kind == "message_stop":
                 self.timing.mark_done()
+                if planner:
+                    yield commands(calls, finished and active is None and not self.timing.truncated)
                 return
         raise ProviderError("Anthropic stream ended before message_stop")
 

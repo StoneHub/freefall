@@ -78,6 +78,20 @@ public enum EventPlanner {
     public static let scrollPxPerLine = 40
     public static let typeChunk = 20  // CGEventKeyboardSetUnicodeString takes up to 20 UTF-16 units
 
+    /// Cmd+End and Cmd+Home as a Mac types them in text: Cmd+Down and Cmd+Up.
+    /// In macOS text views Cmd+End does not move the caret, so `press cmd+end`
+    /// before typing left it at the top of the note and the text landed
+    /// above the title (case notes-003). Any other combination is unchanged.
+    /// The executor applies it only while a text input has keyboard focus:
+    /// in Finder and file lists Cmd+Down opens the selected item.
+    public static func macDocumentEnds(_ keys: [String]) -> [String] {
+        let names = keys.map { Keys.normalize($0) ?? $0 }
+        guard names.count == 2, names.contains("cmd") else { return keys }
+        if names.contains("end") { return names.map { $0 == "end" ? "down" : $0 } }
+        if names.contains("home") { return names.map { $0 == "home" ? "up" : $0 } }
+        return keys
+    }
+
     public enum PlanError: Error, Equatable { case noMapping }
 
     /// Translate one command into OS events. Mutates `held` for hold/release.
@@ -117,14 +131,13 @@ public enum EventPlanner {
             return evs
         case .scroll(let x, let y, let dx, let dy):
             let (gx, gy) = try g(x, y)
-            // The distance is in picture pixels, and the picture is smaller than
-            // the screen: scale it like the point, or a "page" stops short of one.
-            // Only here: the Python and Rust planners (the CLI, Windows, Linux) do
-            // not scale it, and what a line covers there was not measured.
+            // DX and DY are frame pixels, like X and Y, and the frame is smaller
+            // than the screen: scale them to points as Background mode does
+            // (Executor's scaleDelta), or a page stops short (public #3418).
             let d = mapping?.scaleDelta(Double(dx), Double(dy)) ?? (Double(dx), Double(dy))
             func lines(_ d: Double) -> Int {
                 guard d != 0 else { return 0 }
-                let l = -Int((d / Double(scrollPxPerLine)).rounded(.toNearestOrEven))  // the other planners' rounding
+                let l = -Int((d / Double(scrollPxPerLine)).rounded(.toNearestOrEven))  // as the Python and Rust planners
                 return l != 0 ? l : (d > 0 ? -1 : 1)
             }
             return [OSEvent(.mouseMove, x: gx, y: gy, flags: f), OSEvent(.scroll, x: gx, y: gy, flags: f, dx: lines(d.0), dy: lines(d.1))]
@@ -132,17 +145,28 @@ public enum EventPlanner {
             var evs: [OSEvent] = []
             var chunk = ""
             var units = 0
+            func flush() {
+                if !chunk.isEmpty { evs.append(OSEvent(.unicode, flags: f, text: chunk)) }
+                chunk = ""
+                units = 0
+            }
             for ch in text {
-                let u = ch.utf16.count
-                if units + u > typeChunk {
-                    evs.append(OSEvent(.unicode, flags: f, text: chunk))
-                    chunk = ""
-                    units = 0
+                // A line break goes out as the Return key, as a person types
+                // it, never inside a text event: Notes took a text event that
+                // held "\nbutter\n" as one Return and dropped the letters
+                // (cases real-236, notes-003).
+                if ch == "\n" || ch == "\r" || ch == "\r\n" {
+                    flush()
+                    evs.append(OSEvent(.keyDown, key: "return", flags: f))
+                    evs.append(OSEvent(.keyUp, key: "return", flags: f))
+                    continue
                 }
+                let u = ch.utf16.count
+                if units + u > typeChunk { flush() }
                 chunk.append(ch)
                 units += u
             }
-            if !chunk.isEmpty { evs.append(OSEvent(.unicode, flags: f, text: chunk)) }
+            flush()
             return evs
         case .press(let keys):
             let mods = keys.filter(Keys.isModifier)
@@ -182,9 +206,11 @@ public enum EventPlanner {
             return [OSEvent(.keyUp, key: k, flags: held.flags)]
         case .wait(let ms):
             return [OSEvent(.sleep, ms: ms)]
+        case .waitFor, .waitGone:
+            return []  // evaluated on the brain's live element stream, never OS input
         case .inspect, .say, .done, .note, .taskAdd, .taskActivate, .taskDone:
             return []
-        case .pressElement, .typeElement, .focusElement:
+        case .pressElement, .typeElement, .focusElement, .menu:
             return []  // acted on through accessibility, not planned as OS events
         case .open:
             return []  // done through NSWorkspace, not OS input events

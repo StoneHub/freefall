@@ -18,9 +18,15 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
 from ._http import sse_json
-from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
-from .gemini import _drop_thinking_for_retry, default_thinking, is_thinking_rejection, stream_error_text
+from .gemini import (
+    _drop_thinking_for_retry,
+    default_thinking,
+    gemini_frame_image,
+    is_thinking_rejection,
+    output_budget,
+    stream_error_text,
+)
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -66,15 +72,14 @@ _GEMINI_KEY_ALIASES: dict[str, str] = {
 }
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def quote_arg(text: str) -> str:
     """Encode text as a double-quoted single-line argument for `commands.py`."""
     escaped = (
-        text.replace("\\", "\\\\")
-        .replace('"', '\\"')
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .replace("\n", "\\n")
-        .replace("\t", "\\t")
+        _normalize_newlines(text).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
     )
     return f'"{escaped}"'
 
@@ -126,6 +131,15 @@ def normalize_gemini_key(raw: str) -> str | None:
     key = normalize_key(token)
     # The adapter emits a command line that the parser will normalize again.
     return "backspace" if sys.platform == "win32" and key == "delete" else key
+
+
+def _line_key(key: str) -> str:
+    """Spell a normalized key the way a command line needs it.
+
+    The line parser splits arguments on commas, so a bare `,` leaves `press`,
+    `hold` and `release` with no key. Its key name `comma` parses back to `,`.
+    """
+    return "comma" if key == "," else key
 
 
 def _extract_xy(
@@ -264,6 +278,9 @@ def action_to_lines(
             lines.append("press delete")
         text = data.get("text")
         if isinstance(text, str) and text:
+            # Normalize before splitting: a CRLF cut between two commands would
+            # otherwise be quoted as two line breaks.
+            text = _normalize_newlines(text)
             for idx in range(0, len(text), MAX_TYPE_CHARS):
                 lines.append(f"type {quote_arg(text[idx : idx + MAX_TYPE_CHARS])}")
         if data.get("press_enter"):
@@ -277,7 +294,7 @@ def action_to_lines(
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"press {norm}"]
+        return [f"press {_line_key(norm)}"]
 
     if action in {"hotkey", "key_combination"}:
         raw_keys = data.get("keys")
@@ -295,21 +312,21 @@ def action_to_lines(
             if norm is None:
                 return [_unsupported_say(action, data, f"unknown key {p!r} in {raw_keys!r}")]
             normalized.append(norm)
-        return [f"press {'+'.join(normalized)}"]
+        return [f"press {'+'.join(_line_key(k) for k in normalized)}"]
 
     if action == "key_down":
         raw_key = data.get("key")
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"hold {norm}"]
+        return [f"hold {_line_key(norm)}"]
 
     if action == "key_up":
         raw_key = data.get("key")
         norm = normalize_gemini_key(raw_key) if isinstance(raw_key, str) else None
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
-        return [f"release {norm}"]
+        return [f"release {_line_key(norm)}"]
 
     if action in {"wait", "wait_5_seconds"}:
         raw_sec = 5 if action == "wait_5_seconds" else data.get("seconds", 1)
@@ -357,6 +374,7 @@ def build_payload(
     excluded_predefined_functions: Sequence[str] = (),
     enable_prompt_injection_detection: bool | None = None,
     thinking_level: str | None = None,
+    model: str = "",
 ) -> dict[str, Any]:
     """Build a `streamGenerateContent` request body with the `computerUse` tool."""
     system_parts = [m.content for m in messages if m.role == "system" and m.content]
@@ -370,7 +388,10 @@ def build_payload(
     if images:
         if not contents or contents[-1]["role"] != "user":
             contents.append({"role": "user", "parts": []})
-        image_parts = [{"inlineData": {"mimeType": f.mime, "data": f.b64()}} for f in images]
+        image_parts = []
+        for f in images:
+            mime, data = gemini_frame_image(f, model)
+            image_parts.append({"inlineData": {"mimeType": mime, "data": data}})
         contents[-1]["parts"] = image_parts + contents[-1]["parts"]
 
     if not contents:
@@ -474,6 +495,7 @@ class GeminiComputerUseProvider:
             excluded_predefined_functions=self.excluded_predefined_functions,
             enable_prompt_injection_detection=self.enable_prompt_injection_detection,
             thinking_level=self.thinking_level,
+            model=self.model,
         )
         retried = False
         while True:

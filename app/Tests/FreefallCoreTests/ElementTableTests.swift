@@ -76,6 +76,23 @@ import Testing
         #expect(!ElementOrdering.sameTable(all, few))
     }
 
+    /// Public #3575: the window moves, the crop follows, the screenshot rect
+    /// stays: the old table's stored global frame would fail the stale check,
+    /// so the table must not be reused past the one-point tolerance.
+    @Test func tableFollowsTheWindowWhenScreenshotRectsStayTheSame() {
+        func table(at x: Double) -> [ElementEntry<Int>] {
+            var button = entry("AXButton", 28, 28, actionable: true, ref: 1)
+            button.snapshot.frame = [x, 120, 10, 10]
+            return ElementOrdering.numbered([button]).0
+        }
+
+        let original = table(at: 120)
+        #expect(original[0].info == table(at: 122)[0].info)  // same screenshot rect
+        #expect(ElementOrdering.sameTable(original, table(at: 121)))  // within rounding tolerance
+        #expect(!ElementOrdering.sameTable(original, table(at: 122)))
+        #expect(ElementCheck.changed(original[0].snapshot, table(at: 122)[0].snapshot) == "frame changed")
+    }
+
     @Test func storeKeepsTheLastTables() {
         var s = ElementTableStore<Int>(capacity: 2)
         let (t, _) = ElementOrdering.numbered([entry("AXButton", 0, 0, actionable: true, ref: 9)])
@@ -93,6 +110,28 @@ import Testing
                              elements: [AXElementInfo(role: "AXButton", title: "Search", x: 1, y: 2, w: 3, h: 4, n: 1)])
         let json = try Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(msg)).encoded()
         #expect(json.contains(#""n":1"#) && json.contains(#""frame_seq":9"#) && !json.contains("enabled") && !json.contains("unchanged"))
+        #expect(!json.contains("read_t"))
+        // The time the read behind the elements finished goes with them; an
+        // unchanged note carries none (the brain keeps the first read's).
+        let stamped = AXElements(table: "e2", frameSeq: 10, frame: [872, 576], elements: [], readT: 12.25)
+        let stampedJSON = try Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(stamped)).encoded()
+        #expect(stampedJSON.contains(#""read_t":12.25"#))
+        let same = AXElements(table: "e2", frameSeq: 11, frame: [872, 576], elements: nil, unchanged: true)
+        #expect(try !Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(same)).encoded().contains("read_t"))
+        let withMenu = AXElements(table: "e3", frameSeq: 12, frame: [872, 576], elements: [], menuBar: ["File", "Edit", "View"])
+        let menuJSON = try Envelope(type: EventType.axElements, ts: 0, data: JSONValue.from(withMenu)).encoded()
+        #expect(menuJSON.contains(#""menu_bar":["File","Edit","View"]"#))
         #expect(Freefall.capabilities.contains("ax.elements"))
+    }
+
+    @Test func primaryControlsRankAheadOfDenseGridCells() {
+        var items: [ElementEntry<Int>] = (1...200).map { i in
+            entry("AXCell", i % 10, i / 10, actionable: true, ref: i)
+        }
+        items.append(entry("AXButton", 500, 10, actionable: true, ref: 999))
+        let (numbered, cut) = ElementOrdering.numbered(items, limit: 150)
+        #expect(cut)
+        #expect(numbered.count == 150)
+        #expect(numbered.first?.ref == 999)
     }
 }

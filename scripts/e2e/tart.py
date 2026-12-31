@@ -229,6 +229,37 @@ def ssh_options(key: Path, known_hosts: Path) -> list[str]:
     ]
 
 
+def ask_focus_of(text: str) -> dict:
+    """One typed request's focus step (helpers/focus_ask.py's JSON, written by
+    agent_service.sh): "already" when the ask field had keyboard focus after
+    the hotkey, "moved" when the step had to focus it, "not focused" when it
+    could not, "no field" or "no app" when there was nothing to focus. The
+    gate report counts these per build (26 Dec: v0.3.1 opened on a button).
+    A second line, read after the task was typed (focus_ask.py --expect),
+    adds "landed": whether the field held the request before Return."""
+    lines = []
+    for line in text.strip().splitlines():
+        try:
+            lines.append(json.loads(line))
+        except ValueError:
+            continue
+    lines = [x for x in lines if isinstance(x, dict) and x]
+    d = lines[0] if lines else {}
+    typed = next((x for x in reversed(lines[1:]) if "landed" in x), {})
+    if not d:
+        return {"focus": "unknown"}
+    extra = {"landed": typed["landed"]} if typed else {}
+    if not d.get("freefall"):
+        focus = "no app"
+    elif not d.get("field"):
+        focus = "no field"
+    elif d.get("focused_before"):
+        focus = "already"
+    else:
+        focus = "moved" if d.get("focused_after") else "not focused"
+    return {"focus": focus, **{k: d[k] for k in ("focused_before", "focused_after", "set_err") if k in d}, **extra}
+
+
 def split_files(text: str) -> dict[str, str]:
     """`=== name` sections (fetch_command) back into {name: content}."""
     out: dict[str, str] = {}
@@ -271,6 +302,7 @@ class TartVM:
     process: object = None  # `tart run`
     tunnel: object = None  # `ssh -N -R`
     lock: object = None  # the open file that holds this VM name (_lock)
+    ask_focus: list = field(default_factory=list)  # the last run_agent: the focus step per typed request
     check_errors: list = field(default_factory=list)  # check leaves that could not answer (check_error)
 
     def _do(self, argv: list[str], timeout: float = 120.0, check: bool = True) -> Completed:
@@ -477,7 +509,7 @@ class TartVM:
     def fetch_command(case: dict) -> str:
         runs = f"$HOME/E2E/runs/{case['id']}"
         return (
-            f'for f in "{runs}"/*.jsonl "{runs}"/*.wall "{APP_RUNS}"/*.jsonl; do [ -e "$f" ] || continue; '
+            f'for f in "{runs}"/*.jsonl "{runs}"/*.wall "{runs}"/*.focus "{APP_RUNS}"/*.jsonl; do [ -e "$f" ] || continue; '
             'printf \'=== %s\\n\' "$(basename "$f")"; cat "$f"; printf \'\\n\'; done; true'
         )
 
@@ -489,6 +521,7 @@ class TartVM:
         # wait_app.sh's own code for "the app never finished every request".
         self.timed_out = res.returncode == WAIT_TIMED_OUT
         files = split_files(self.exec(self.fetch_command(case)).stdout)
+        self.ask_focus = [ask_focus_of(files[k]) for k in sorted(k for k in files if k.endswith(".focus"))]
         logs = sorted(k for k in files if k.endswith(".jsonl"))
         walls = []
         for k in sorted(k for k in files if k.endswith(".wall")):

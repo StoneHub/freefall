@@ -138,21 +138,28 @@ struct ShimmerBand: View {
     }
 }
 
-/// Capsule under the buddy: state dot, word, stop button.
+/// Capsule under the buddy: state dot, word, optional whole-screen badge, stop button.
 public struct LabelPill: View {
     public let state: BuddyState
     public let text: String
     public var time: Double = 0
+    public var sharingWholeScreen: Bool = false
     public var onStop: () -> Void
     /// At least this wide, Stop kept at the trailing edge (BuddyModel.holdWidth).
     public var minWidth: CGFloat?
 
-    public init(state: BuddyState, text: String, time: Double = 0, minWidth: CGFloat? = nil, onStop: @escaping () -> Void) {
+    public init(state: BuddyState, text: String, time: Double = 0, minWidth: CGFloat? = nil,
+                sharingWholeScreen: Bool = false, onStop: @escaping () -> Void) {
         self.state = state
         self.text = text
         self.time = time
         self.minWidth = minWidth
+        self.sharingWholeScreen = sharingWholeScreen
         self.onStop = onStop
+    }
+
+    public var showsWholeScreenBadge: Bool {
+        ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: sharingWholeScreen, state: state)
     }
 
     public var body: some View {
@@ -161,7 +168,23 @@ public struct LabelPill: View {
             Circle().fill(state.dot).frame(width: 6, height: 6)
                 .opacity(state == .listening ? 0.55 + 0.45 * cos(2 * .pi * time / 1.2) : 1)
             labelText
-                .accessibilityLabel("Freefall, \(text)")
+                .accessibilityLabel(showsWholeScreenBadge
+                                    ? "Freefall, \(text). \(ActivityIndicator.wholeScreenAccessibilityLabel)"
+                                    : "Freefall, \(text)")
+            if showsWholeScreenBadge {
+                HStack(spacing: 3) {
+                    Image(systemName: "rectangle.dashed.badge.record")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(ActivityIndicator.wholeScreenBadge)
+                        .font(Theme.Typography.callout.weight(.semibold))
+                }
+                .foregroundStyle(Theme.Palette.canopy)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Theme.Palette.canopy.opacity(0.14)))
+                .help(ActivityIndicator.wholeScreenAccessibilityLabel)
+                .accessibilityLabel(ActivityIndicator.wholeScreenAccessibilityLabel)
+            }
             // The word, not only an icon: the way out is obvious (Esc twice
             // does the same through onStop).
             Button(action: onStop) {
@@ -221,13 +244,13 @@ public struct LabelPill: View {
     }
 }
 
-/// Countdown ring + summary + Cancel / Now. Replaces the label pill.
+/// Countdown ring + summary + Cancel / Allow. Replaces the label pill.
 public struct ConfirmPill: View {
     public let summary: String
     public let remaining: Double
     public let total: Double
     public var hovering = false
-    /// Whether a click on Now counts yet (`BuddyModel.Confirm.armed`); Now
+    /// Whether a click on Allow counts yet (`BuddyModel.Confirm.armed`); Allow
     /// is dimmed until then. It still takes the click, so an ignored one is
     /// logged.
     public var armed = true
@@ -258,14 +281,14 @@ public struct ConfirmPill: View {
             }
             .frame(width: 22, height: 22)
             Text(summary).font(Theme.Typography.label).foregroundStyle(Theme.Palette.ink).lineLimit(1)
-            Text("in \(secs) s").font(Theme.Typography.callout.monospacedDigit()).foregroundStyle(Theme.Palette.ink2)
+            Text("Cancels in \(secs) s").font(Theme.Typography.callout.monospacedDigit()).foregroundStyle(Theme.Palette.ink2)
             Rectangle().fill(Theme.Palette.hairlineStrong).frame(width: 0.5, height: 18)
             Button("Cancel", action: onCancel)
                 .buttonStyle(PillTextButton(color: Theme.Palette.ink, filled: true))
                 .keyboardShortcut(.cancelAction)
             // No Return shortcut: a Return still on its way from the agent's
             // own typed line must never approve. Esc still cancels.
-            Button("Now") { onApprove(Self.buttonSource()) }
+            Button("Allow") { onApprove(Self.buttonSource()) }
                 .buttonStyle(PillTextButton(color: Theme.Palette.canopy, filled: false))
                 .opacity(armed ? 1 : 0.4)
         }
@@ -275,9 +298,9 @@ public struct ConfirmPill: View {
         .floatingSurface(Capsule(), material: .ultraThinMaterial)
         .fixedSize()
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Freefall wants to \(summary.lowercased()) in \(secs) seconds")
+        .accessibilityLabel("Freefall wants to \(summary.lowercased()). Cancels in \(secs) seconds")
         .accessibilityAction(named: "Cancel", onCancel)
-        .accessibilityAction(named: "Do it now") { onApprove(.accessibility) }
+        .accessibilityAction(named: "Allow") { onApprove(.accessibility) }
     }
 
     /// A click, or a key on the focused button (full keyboard access).

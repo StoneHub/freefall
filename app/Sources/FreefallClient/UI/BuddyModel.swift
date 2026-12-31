@@ -80,6 +80,14 @@ public final class BuddyModel: ObservableObject {
         }
     }
 
+    /// Which of the two confirmation views a hover or click came from: with
+    /// the companion off a confirmation is drawn both in the pill under the
+    /// pointer and in the capsule next to the front window.
+    public enum ConfirmControl: UInt8, Equatable, Sendable {
+        case capsule = 0b01
+        case pill = 0b10
+    }
+
     public struct Confirm: Equatable {
         public var id: String
         public var summary: String
@@ -89,16 +97,18 @@ public final class BuddyModel: ObservableObject {
         public var hoverStart: Double?
         /// When the user's pointer came to rest on the pill: set by a hover
         /// or move Freefall did not post, cleared when the pointer leaves or
-        /// Freefall moves it. A click on Now needs `pointerRest` of it.
+        /// Freefall moves it. A click on Allow needs `pointerRest` of it.
         public var restStart: Double?
+        /// The control the pointer hovers, which owns `restStart`.
+        public var hoverControl: ConfirmControl?
         public func remaining(at time: Double) -> Double {
             let paused = pausedFor + (hoverStart.map { time - $0 } ?? 0)
             return max(0, total - (time - start - paused))
         }
 
-        /// Whether a click on Now would count at `time` (Freefall's own input
+        /// Whether a click on Allow would count at `time` (Freefall's own input
         /// aside): the pill is `approveSettle` old and the user's pointer has
-        /// rested on it `pointerRest`. The pill dims Now until then.
+        /// rested on it `pointerRest`. The pill dims Allow until then.
         public func armed(at time: Double) -> Bool {
             time - start >= BuddyModel.approveSettle && restStart.map { time - $0 >= BuddyModel.pointerRest } ?? false
         }
@@ -138,6 +148,8 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    /// True while the active session captures the whole screen (not Private mode).
+    @Published public var sharingWholeScreen = false
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
@@ -181,9 +193,15 @@ public final class BuddyModel: ObservableObject {
         return r.insetBy(dx: -16, dy: -16).contains(pointer)
     }
 
+    /// Whether the live pill currently displays the whole-screen sharing badge.
+    public var showsWholeScreenBadge: Bool {
+        ActivityIndicator.showsWholeScreenBadge(sharingWholeScreen: sharingWholeScreen, state: state)
+    }
+
     /// What the indicator shows now (ActivityIndicator.kind).
     public var indicatorKind: ActivityIndicator.Kind {
-        ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil)
+        ActivityIndicator.kind(state: state, companionOn: visible, confirmPending: confirm != nil,
+                               sharingWholeScreen: sharingWholeScreen)
     }
 
     /// True while something besides the idle breath is animating: flying,
@@ -349,7 +367,7 @@ public final class BuddyModel: ObservableObject {
     /// input already on its way (a Return from the agent's typed line, a
     /// click near where the pill appears) cannot press it.
     public static let approveSettle = 1.0
-    /// A click or key on Now also needs the user's pointer resting on the
+    /// A click or key on Allow also needs the user's pointer resting on the
     /// pill this long first. The pill stops just below where the pointer
     /// was, so a click on its way to the window underneath can cross it;
     /// resting there pauses the countdown, so this costs no time. Pointer
@@ -387,17 +405,21 @@ public final class BuddyModel: ObservableObject {
     public func requestConfirm(id: String, summary: String, countdown: Double) {
         confirm = Confirm(id: id, summary: summary, total: max(1, countdown), start: clock())
         set(state: .waiting, text: "Waiting for you")
-        Announcer.shared.announce("Freefall wants to \(summary.lowercased()) in \(Int(countdown)) seconds", high: true)
+        Announcer.shared.announce("Freefall wants to \(summary.lowercased()). Cancels in \(Int(countdown)) seconds", high: true)
     }
 
     /// A "no" always counts, at once. A "yes" counts only from the user:
     /// never in the first `approveSettle` seconds, never from input Freefall
     /// posted, and a click or key only once the user's pointer has rested on
     /// the pill `pointerRest`.
-    public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program) {
+    public func answerConfirm(_ approved: Bool, source: ConfirmSource = .program, from control: ConfirmControl? = nil) {
         guard let c = confirm else { return }
         if approved {
             let t = clock()
+            if source == .click, let control, c.hoverControl != control {
+                onLog?("confirmation \(id: c.id): approval by \(public: source.rawValue) ignored: the pointer was not resting on this control")
+                return
+            }
             if let why = Self.approvalRefusal(sinceShown: t - c.start, injected: injectedReason(), source: source,
                                               rested: c.restStart.map { t - $0 })
             {
@@ -412,28 +434,50 @@ public final class BuddyModel: ObservableObject {
         set(state: approved ? .working : .idle)
     }
 
-    /// The pointer is over the pill (`inside`, called on every move) or has
+    /// The pointer is over `control` (`inside`, called on every move) or has
     /// left it. Any hover pauses the countdown. The rest a click needs starts
     /// only from a move Freefall did not post; a move it posts restarts it.
-    public func hoverConfirm(_ inside: Bool) {
+    /// Each control has its own rest: moving onto the other one starts over,
+    /// and a late exit from a control the pointer already left is ignored.
+    public func hoverConfirm(_ inside: Bool, on control: ConfirmControl = .pill) {
         guard var c = confirm else { return }
         let t = clock()
         if inside {
+            if c.hoverControl != control {
+                if c.hoverControl != nil {
+                    if let h = c.hoverStart { c.pausedFor += t - h }
+                    c.hoverStart = t
+                    c.restStart = nil
+                }
+                c.hoverControl = control
+            }
             if c.hoverStart == nil { c.hoverStart = t }
             if injectedReason() != nil { c.restStart = nil } else if c.restStart == nil { c.restStart = t }
         } else {
-            if let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
-            c.restStart = nil
+            guard c.hoverControl == nil || c.hoverControl == control else { return }
+            Self.endHover(&c, at: t)
         }
         if c != confirm { confirm = c }
     }
 
-    /// The overlay's 60 Hz poll: the pointer is or is not over the pill. Off
-    /// it, the rest ends even when AppKit never sent the hover exit (a fast
-    /// move off the pill), so a later click that crosses the pill never
-    /// counts at once.
-    public func pointerPolled(overPill: Bool) {
-        if !overPill { hoverConfirm(false) }
+    /// The overlay's 60 Hz poll: whether the pointer is over anything that
+    /// takes clicks, and which confirmation controls it is on (`ConfirmControl`
+    /// bits). Off the control that owns the rest, the rest ends even when
+    /// AppKit never sent the hover exit (a fast move off the pill, or onto the
+    /// other control), so a later click never counts at once.
+    public func pointerPolled(overPill: Bool, overControls mask: UInt8? = nil) {
+        guard var c = confirm else { return }
+        var off = !overPill
+        if let mask, let owner = c.hoverControl, mask & owner.rawValue == 0 { off = true }
+        guard off else { return }
+        Self.endHover(&c, at: clock())
+        if c != confirm { confirm = c }
+    }
+
+    private static func endHover(_ c: inout Confirm, at t: Double) {
+        if let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }
+        c.hoverControl = nil
+        c.restStart = nil
     }
 
     // Flights and raw mic input start before the next published pose.
@@ -505,6 +549,21 @@ public final class BuddyModel: ObservableObject {
         }
         pose = p
         flightRipples = false
+    }
+
+    /// Drive: the pill was over a press point. The companion flies to
+    /// `corner` and waits there, clear of it, until `endPark` (the command
+    /// ended) or the next flight. No ripple: nothing is clicked there.
+    public func park(at corner: CGPoint) {
+        fly(to: corner)
+        flightRipples = false
+        holdUntil = Double.infinity
+    }
+
+    /// The command the companion parked for ended: it may follow again.
+    public func endPark() {
+        guard holdUntil == Double.infinity else { return }
+        holdUntil = nil
     }
 
     /// Fly the tip to a global point; `then` runs 50 ms after landing (the click).
@@ -622,7 +681,10 @@ public final class BuddyModel: ObservableObject {
             onStateReset?()
         }
         if let b = bubble, b.expired(at: t) { bubble = nil }
-        if let c = confirm, c.remaining(at: t) <= 0 { answerConfirm(false) }  // time-out means no
+        if let c = confirm, c.remaining(at: t) <= 0 {
+            answerConfirm(false)
+            showError("Timed out. Action cancelled.")
+        }
         if ink.contains(where: { $0.until < t }) { ink.removeAll { $0.until < t } }
         if let h = holdUntil, t >= h { holdUntil = nil; velocity = .zero }
         if let r = ripple, t - r.time > 0.6 { ripple = nil }

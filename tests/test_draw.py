@@ -41,6 +41,89 @@ def cmd(line, **kw):
 
 
 # ----------------------------------------------------------------- grammar
+@pytest.mark.parametrize(
+    "line,args",
+    [
+        ("answer It's here", {"text": "It's here"}),
+        ("answer don't stop", {"text": "don't stop"}),
+        ("answer: here's why", {"text": "here's why"}),
+        ('answer "It\'s here"', {"text": "It's here"}),
+        ('answer 10 10 "hi"', {"x": 10, "y": 10, "text": "hi"}),
+    ],
+)
+def test_answer_apostrophes(line, args):
+    p = cmd(line)
+    assert (p.verb, p.args) == ("answer", args)
+    again = cmd(p.raw)
+    assert (again.verb, again.args, again.raw) == (p.verb, p.args, p.raw)
+
+
+def test_curly_apostrophe_answer():
+    # commands.py decides whether to fold U+2019 to U+0027 (#1769); a lone curly apostrophe must not reject the answer.
+    p = cmd("answer It’s here")
+    assert isinstance(p, Command) and p.verb == "answer"
+    assert p.args in ({"text": "It's here"}, {"text": "It’s here"})
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        'answer "It is here',
+        "answer 'It is here",
+        'answer #1 "hi',
+        'answer 10 10 "hi',
+        'answer -10 10 "hi',
+        'label 10 10 "hi',
+        'card 10 10 "hi',
+        'text 10 10 "hi',
+    ],
+)
+def test_unterminated_draw_quotes(line):
+    r = cmd(line)
+    assert isinstance(r, Rejected) and r.reason == "unterminated quoted string"
+
+
+def test_capitalized_answer_remains_prose():
+    assert cmd("Answer It's here") is None
+
+
+@pytest.mark.parametrize(
+    "line,text",
+    [
+        ("answer it's 5 o'clock", "it's 5 o'clock"),
+        ("answer don't, won't", "don't, won't"),
+        ('answer the "Save" button isn\'t there', 'the "Save" button isn\'t there'),
+        ("answer: I\u2019m here", "I'm here"),
+        ("answer don\u2019t, won\u2019t", "don't, won't"),
+        ("answer it\u2019s \u2018fine\u2019", "it's 'fine'"),  # smart quotes fold to straight ones first
+        ("answer -it's fine", "-it's fine"),
+    ],
+)
+def test_unquoted_answer_keeps_straight_and_curly_apostrophes(line, text):
+    p = cmd(line)
+    assert isinstance(p, Command), p
+    assert (p.verb, p.args) == ("answer", {"text": text})
+
+
+@pytest.mark.parametrize(
+    "line,reason",
+    [
+        ("answer 10 10 it's here", "unterminated quoted string"),  # coordinates need quoted text
+        ("answer -10 10 it's here", "unterminated quoted string"),
+        ("answer \u0663 \u0663 it's here", "unterminated quoted string"),  # Arabic-Indic digits read as numbers
+        ("answer #1 it's that one", "unterminated quoted string"),  # so does an element
+        ("answer \"It's here", "unterminated quoted string"),  # the text opens a quote it never closes
+        ("answer: \"don't", "unterminated quoted string"),
+        ("answer 'It's here", "unknown answer option 's'"),  # 'It' is the quoted text; the rest is no option
+        ("label 10 10 it's", "unterminated quoted string"),  # other drawing verbs keep quoting their text
+        ("card it's here", "unterminated quoted string"),
+    ],
+)
+def test_text_that_needs_quotes_still_does(line, reason):
+    r = cmd(line)
+    assert isinstance(r, Rejected) and r.reason == reason, r
+
+
 def test_every_shape_parses_to_a_canonical_line():
     cases = {
         'box 10 10 50 20 "Save" @s color=red keep': (
@@ -91,6 +174,7 @@ def test_element_shapes_need_the_turn_table():
     )
     assert parse_line('step 3 #1 "Type"', elements=t).args["n"] == 3
     assert parse_line('answer #1 "That one"', elements=t).verb == "el_answer"
+    assert parse_line('answer #1 "It\'s here"', elements=t).verb == "el_answer"
     assert parse_line("box #3", elements=t).verb == "el_box"  # a disabled element may be shown
     assert {"el_box", "el_step", "el_answer"} <= ELEMENT_REF_VERBS
     for line, why in [("box #9", "no element #9"), ("line #1", "not #N")]:
@@ -358,6 +442,147 @@ def test_guide_answers_in_writing_and_draws(monkeypatch):
             assert "Type in the field" in s.guide_history[-1][1]
 
     asyncio.run(run())
+
+
+def test_guide_reply_keeps_only_explicit_acknowledged_element_labels():
+    from freefall.server.session import guide_reply
+
+    answer = 'answer "Open the report." (ok)'
+    assert guide_reply([]) == "(nothing)"
+    assert guide_reply([answer]) == answer
+    assert guide_reply([answer, "point #2 (ok)", 'point #3 "Hidden" (error: refused)']) == answer
+    shown = guide_reply(['point #2 "Sort by date" (ok)', 'answer "' + "Details. " * 90 + 'Now sort." (ok)'])
+    assert len(shown) <= 600 and "omitted" in shown
+    assert "Sort by date" in shown and "Now sort." in shown and "#2" not in shown
+
+
+def test_guide_reply_at_the_budget_is_kept_whole_and_one_more_is_cut():
+    from freefall.server.session import GUIDE_REPLY_CHARS, guide_reply
+
+    fits = "x" * GUIDE_REPLY_CHARS
+    assert guide_reply([fits]) == fits
+    over = guide_reply(["y" + fits])
+    assert len(over) == GUIDE_REPLY_CHARS
+    assert over.startswith("[earlier text omitted] ") and over.endswith("x")
+
+
+@pytest.mark.parametrize("extra", [0, 1, 2, 500])
+def test_guide_reply_never_exceeds_the_budget_with_an_oversized_label(extra):
+    # room = budget - marker - label: at 0 or below, [-room:] would keep the
+    # whole explanation and the reply would run past the budget.
+    from freefall.server.session import GUIDE_REPLY_CHARS, guide_reply
+
+    marker = "[earlier text omitted] "
+    name = "L" * (GUIDE_REPLY_CHARS - len(marker) - len('; pointed to ""') + extra)
+    explanation = 'answer "' + "Details. " * 90 + '" (ok)'
+    shown = guide_reply([explanation, f'point #2 "{name}" (ok)'])
+    assert len(shown) <= GUIDE_REPLY_CHARS
+    assert shown.startswith(marker + 'pointed to "LLL') and "Details" not in shown
+    alone = guide_reply([f'point #2 "{name}" (ok)'])
+    assert len(alone) <= GUIDE_REPLY_CHARS and "LLL" in alone
+
+
+@pytest.mark.parametrize("label", ["Filters", "Columns"])
+def test_guide_follow_up_keeps_the_last_instruction_and_label(monkeypatch, label):
+    as_brain_host(monkeypatch, "macos")
+    last = "Use the highlighted control to choose which rows to display."
+    text = "Compare the totals for each month. " * 18 + last
+    lines = [f'answer "{text}"', f'point #2 "{label}"']
+    planner = FakeProvider(script=["\n".join(lines) + "\n", 'say "Next step."\n'])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client() as (ws, session):
+            await send(ws, "ax.elements", **payload(SEARCH))
+            await send(ws, "input.text.append", text="Explain this report", spoken=True)
+            assert await answer_all(ws, 2) == lines
+            await until(ws, "task.updated", state="done")
+            shown = session.guide_history[-1][1]
+            assert len(shown) <= 600
+            assert last in shown and label in shown
+            assert "omitted" in shown and "#2" not in shown
+
+            # The same element number now identifies a different control.
+            await ws.send(frame(18, "blue"))
+            await send(ws, "media.frame.meta", seq=18, display=7)
+            await send(ws, "ax.elements", **payload(dict(SEARCH, title="Settings"), table="t2", seq=18))
+            await send(ws, "input.text.append", text="What was the label?", spoken=True)
+            assert await answer_all(ws, 1) == ['say "Next step."']
+            await until(ws, "task.updated", state="done")
+            prompt = planner.calls[1]["messages"][1].content
+            assert shown in prompt and "Settings" in prompt
+            assert not session.acted
+
+    asyncio.run(run())
+
+
+MARKS = "box 4 10 80 16\ncircle 40 18 12\npoint 40 18\n"
+
+
+def _second_turn(provider) -> str:
+    return "\n".join(str(m.content) for m in provider.calls[1]["messages"])
+
+
+@pytest.mark.parametrize(
+    "cfg, refused, shown",
+    [
+        # Nothing shows a mark (live CLI, local session): every show line is refused.
+        (dict(draw=False, dry_run=False), ["box 4 10 80 16", "circle 40 18 12", "point 40 18"], []),
+        # A client without `draw` still shows point and the v1 ink lines.
+        (dict(draw=False, dry_run=False, app_client=True), ["box 4 10 80 16"], ["circle 40 18 12", "point 40 18"]),
+        # A dry run previews them, as before.
+        (dict(draw=False, dry_run=True), ["box 4 10 80 16"], ["circle 40 18 12", "point 40 18"]),
+        (dict(draw=True, dry_run=False), [], ["box 4 10 80 16", "circle 40 18 12", "point 40 18"]),
+    ],
+)
+def test_marks_with_no_overlay_are_reported_not_drawn(cfg, refused, shown):
+    """Public #3573: with no overlay, the planner is told a mark was not shown."""
+    from test_brain import make
+
+    brain, provider, backend, _ = make([MARKS, 'say "Look in the top left"\n'], max_turns=2, **cfg)
+    asyncio.run(brain.run("Mark the button"))
+    told = _second_turn(provider)
+    for line in refused:
+        assert f"{line} (not drawn" in told
+    for line in shown:
+        assert f"{line} (not drawn" not in told and line in told
+    no_overlay = not cfg["draw"] and not cfg["dry_run"] and not cfg.get("app_client")
+    assert ("no screen overlay is available; use say" in told) == no_overlay
+    assert not [e for e in backend.posted if e.kind != "sleep"]  # a mark never moves the mouse
+
+
+def _cli_run(monkeypatch, tmp_path, *flags):
+    from freefall import cli
+    from freefall.act.quartz import DryRunBackend
+
+    from test_voice_local import _fake_capture
+
+    _fake_capture(monkeypatch)
+    planner = FakeProvider(script=[MARKS, 'say "Look in the top left"\n'])
+    backend = DryRunBackend()
+    monkeypatch.setattr("freefall.providers.get_provider", lambda *_: planner)
+    monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: backend)
+    cfg = Config(decider="local", data_dir=str(tmp_path), runs_dir=str(tmp_path / "runs"))
+    args = cli.build_parser().parse_args(["run", *flags, "--no-tap", "--text", "Mark the button"])
+    assert asyncio.run(cli._run_async(args, cfg)) == 0
+    return planner, backend
+
+
+def test_live_cli_has_no_overlay_even_for_v1_lines(monkeypatch, tmp_path):
+    """Public #3573 (public PR #937): `run --live` shows no marks, so it neither
+    offers the overlay nor confirms a mark as drawn."""
+    planner, backend = _cli_run(monkeypatch, tmp_path, "--live")
+    assert DRAW_SECTION not in planner.calls[0]["messages"][0].content
+    told = _second_turn(planner)
+    for line in ("box 4 10 80 16", "circle 40 18 12", "point 40 18"):
+        assert f"{line} (not drawn: no screen overlay is available" in told
+    assert not [e for e in backend.posted if e.kind != "sleep"]
+
+
+def test_dry_run_cli_still_previews_marks(monkeypatch, tmp_path):
+    planner, _ = _cli_run(monkeypatch, tmp_path)
+    assert DRAW_SECTION in planner.calls[0]["messages"][0].content
+    assert "(not drawn" not in _second_turn(planner)
 
 
 def test_a_client_without_draw_gets_only_v1_lines(monkeypatch):

@@ -58,17 +58,18 @@ public enum ModelChoice {
     /// model. Any other selection is the user's own choice and is kept.
     // MARK: - The benchmark's best for the first provider that works
 
-    /// The one default: the OpenRouter provider on its benchmark best overall
-    /// (model_picks.json), the same as the brain's `Config.provider`.
+    /// The one default: OpenRouter on GPT-6.1 Terra (`openrouter:openai/gpt-6.1-terra`),
+    /// the same as the brain's `Config.provider`.
     public static let defaultProvider = "OpenRouter"
     public static var defaultModel: String { preselectedModel(provider: defaultProvider) }
     public static var defaultSpec: String { BrainLaunch.spec(provider: defaultProvider, model: defaultModel) }
 
-    /// The model a provider starts on when the user connects it: its
-    /// benchmark best overall when that passed every safety check, else the
-    /// provider's usual default.
+    /// The model a provider starts on when the user connects it: its shipped
+    /// default when it has not failed a safety check, else its safe benchmark
+    /// best overall.
     public static func preselectedModel(provider name: String, picks: ModelPicks = .shared) -> String {
         let p = BrainLaunch.provider(named: name)
+        if !picks.unsafe(p.defaultModel) { return p.defaultModel }
         return picks.defaultModel(vendor: p.vendor, fallback: p.defaultModel)
     }
 
@@ -78,9 +79,11 @@ public enum ModelChoice {
                               "moondream", "gemma3", "granite3.2-vision", "mistral-small3", "-vl", "vision"]
 
     /// A pulled Ollama model that can see the screen: the Local default when
-    /// it is pulled, else the first that looks like a vision model.
+    /// it is pulled, else the first that looks like a vision model. A cloud
+    /// tag (`Disclosure.isOllamaCloud`) is never one: it runs on Ollama's servers.
     public static func visionModel(_ pulled: [String]) -> String? {
-        let names = pulled.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let names = pulled.map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !Disclosure.isOllamaCloud($0) }
         let local = BrainLaunch.provider(named: "Local").defaultModel
         if names.contains(local) { return local }
         return names.first { n in visionHints.contains { n.lowercased().contains($0) } }

@@ -83,6 +83,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        // No Accessibility read before Freefall asked on a fresh install (AccessibilityCheck):
+        // on macOS 26 the read itself opens a hidden alert that blocks Screen Recording.
+        let store = AppState.store
+        AXPermission.mayCheck = {
+            AccessibilityCheck.mayRead(asked: store.bool(forKey: AccessibilityCheck.askedKey), onboarded: store.bool(forKey: "onboarded"))
+        }
         // Apps a crashed or killed run asked for their accessibility tree go back first.
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
@@ -131,6 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.closeCommandBox = { [weak self] in
             self?.dismissCommandBox()
         }
+        state.openCommandBox = { [weak self] in self?.openCommandBox() }
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         state.revealCommandBox = { [weak self] in
             self?.openCommandBox()
@@ -592,6 +599,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 }
 
 enum AppWindows {
+    /// The setup window, found by OnboardingView to come back over System Settings.
+    static let onboardingID = NSUserInterfaceItemIdentifier("onboarding")
+
     static func make(_ name: String, state: AppState, onboardingDone: @escaping () -> Void = {}) -> NSWindow {
         let view: AnyView
         var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
@@ -615,7 +625,7 @@ enum AppWindows {
             title = "History"
             style.insert(.fullSizeContentView)
         case "disclosure":
-            view = AnyView(DisclosureView(state: state, done: onboardingDone))
+            view = AnyView(DisclosureView(state: state, done: onboardingDone, cancelled: onboardingDone))
             title = "What Freefall sends"
         case "drive":
             view = AnyView(DriveStepView(state: state, done: onboardingDone))
@@ -628,6 +638,7 @@ enum AppWindows {
         w.styleMask = style
         w.title = title
         if name == "onboarding" {
+            w.identifier = onboardingID
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
         }

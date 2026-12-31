@@ -7,9 +7,10 @@ from dataclasses import asdict
 
 import httpx
 
+from .planner_tools import commands, has_planner_tools
 from . import _http
 from ._http import _safe_error_text
-from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after
+from .base import Frame, Message, ProviderError, StreamTiming, parse_retry_after, prompt_cache_key
 
 
 def image_part(frame: Frame):
@@ -29,14 +30,26 @@ def inputs(messages, images):
 
 
 class OpenAIResponses:
+    planner_tools = True
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1"):
+    def __init__(
+        self,
+        model="gpt-6-luna",
+        *,
+        api_key=None,
+        base_url="https://api.openai.com/v1",
+        cache_key=None,
+    ):
         self.model = model
         self.name = f"openai:{model}"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self.prompt_cache_key = prompt_cache_key(cache_key)
+
+    def set_cache_key(self, seed: str | None) -> None:
+        self.prompt_cache_key = prompt_cache_key(seed)
 
     async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
@@ -46,9 +59,15 @@ class OpenAIResponses:
             "stream": True,
             "store": False,
             "max_output_tokens": max_tokens,
+            "prompt_cache_key": self.prompt_cache_key,
         }
+        planner = has_planner_tools(tools)
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
+        if planner:
+            for tool in body["tools"]:
+                tool["strict"] = False
+            body.update(tool_choice="required", parallel_tool_calls=False)
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
@@ -77,12 +96,16 @@ class OpenAIResponses:
                     retry_after=parse_retry_after(response.headers.get("retry-after")),
                 )
             saw_event = False
+            message = None  # which output message the last text was in
+            line_open = False  # that text did not end its line
             lines = response.aiter_lines()
             async for line in lines:
                 if not line.startswith("data:"):
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    if planner:
+                        raise ProviderError("Missing completed tool response")
                     self.timing.mark_done()
                     handed_off = True
                     _http.finish_later(response, lines)  # the connection goes back to the pool
@@ -95,10 +118,24 @@ class OpenAIResponses:
                 kind = event.get("type") if isinstance(event, dict) else None
                 if not isinstance(kind, str):
                     raise ProviderError(f"{host} sent a stream event with no type")
-                if kind == "response.output_text.delta":
+                if planner and kind == "response.function_call_arguments.delta":
+                    self.timing.mark_token()
+                elif kind == "response.output_text.delta" and not planner:
                     delta = event.get("delta")
                     if not isinstance(delta, str):
                         raise ProviderError(f"{host} sent a text delta that is not text")
+                    # A reply can hold several messages (commentary, then the
+                    # commands). They are separate texts: without a line break
+                    # the first command joins the sentence before it and is lost.
+                    # output_index first: some compatible servers change item_id
+                    # within one message. Unknown is never a new message.
+                    index = event.get("output_index")
+                    part = event.get("item_id") if index is None else index
+                    if line_open and None not in (part, message) and part != message:
+                        delta = "\n" + delta
+                    message = part
+                    if delta:
+                        line_open = not delta.endswith("\n")
                     self.timing.mark_token()
                     yield delta
                 elif kind == "response.completed":
@@ -110,8 +147,19 @@ class OpenAIResponses:
                     usage = usage if isinstance(usage, dict) else {}
                     self.timing.input_tokens = usage.get("input_tokens")
                     self.timing.output_tokens = usage.get("output_tokens")
+                    details = usage.get("input_tokens_details")
+                    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                    if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                        self.timing.cached_tokens = cached
                     handed_off = True
                     _http.finish_later(response, lines)  # the connection goes back to the pool
+                    if planner:
+                        calls = [
+                            (item.get("name"), item.get("arguments"))
+                            for item in done.get("output", [])
+                            if item.get("type") == "function_call"
+                        ]
+                        yield commands(calls, done.get("status", "completed") == "completed")
                     return
                 elif kind in (
                     "error",
@@ -132,11 +180,19 @@ class OpenAIResponses:
 
 
 def _event_reason(event: dict) -> str:
-    """ ": <code>: <message>" of an error event, scrubbed, or ""."""
+    """Return a scrubbed reason for a failed stream, or an empty string."""
     err = event.get("error")
     if not isinstance(err, dict):
         response = event.get("response")
         err = response.get("error") or response.get("incomplete_details") if isinstance(response, dict) else None
+    if not isinstance(err, dict) and event.get("type") == "error":
+        # Responses puts these fields on the event itself. Never echo the whole event.
+        message = event.get("message")
+        code = event.get("code")
+        if isinstance(message, str) and message.strip():
+            err = {"message": message, "code": code}
+        elif isinstance(code, str) and code.strip():
+            err = {"message": code}
     if not isinstance(err, dict):
         return ""
     text = _safe_error_text(json.dumps({"error": err}).encode(), limit=200)

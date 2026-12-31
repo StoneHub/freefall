@@ -179,7 +179,7 @@ _STOP_WORDS = {
     "الغاء",
     "ألغ",
     "الغ",
-    # Hindi, Chinese, Japanese, Korean, Russian
+    # Hindi, Chinese, Japanese, Korean
     "रुको",
     "बंद करो",
     "रुक जाओ",
@@ -195,6 +195,11 @@ _STOP_WORDS = {
     "멈춰",
     "그만",
     "정지",
+    # Czech ("Prestan" without the accents matches too: _norm drops them)
+    "zastav",
+    "zastav se",
+    "přestaň",
+    # Russian
     "стоп",
     "остановись",
     "хватит",

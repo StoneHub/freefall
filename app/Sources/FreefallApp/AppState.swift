@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import FreefallClient
 import FreefallCore
+import os
 import Security
 
 /// One executed line and its six clocks (ms), for the popover and History.
@@ -14,6 +15,9 @@ struct Step: Identifiable, Codable, Equatable {
     var status: Status
     var ok = true
     var via = ""
+    /// Why a failed step failed: the client's error ("off_target_window: ..."),
+    /// public #1297. Nil for a step that worked and in older history.json.
+    var error: String?
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var waitedMs: Double?  // confirmation wait inside Act
     var totalMs: Double { [see, send, think, act, app, check].compactMap { $0 }.reduce(0, +) }
@@ -126,7 +130,7 @@ struct MenuBarActivity {
     let microphoneOpen: Bool
 
     var displayLabel: BuddyState {
-        guard label == .idle || label == .listening else { return label }
+        guard label == .idle || label == .listening || (label == .paused && microphoneOpen) else { return label }
         return microphoneOpen ? .listening : .idle
     }
 
@@ -151,7 +155,10 @@ final class AppState: ObservableObject {
     @Published var mode: InputMode {
         didSet {
             defaults.set(mode.rawValue, forKey: "mode")
-            if mode != oldValue, let active = session {
+            // Practice stays in Dry-run until it finishes, then demoProgress
+            // reconnects in the mode just selected.
+            if mode != oldValue, demo != .running, let active = session {
+                discardTalkOnDisconnect()
                 active.close()
                 session = nil
                 status = .off
@@ -263,6 +270,20 @@ final class AppState: ObservableObject {
         didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
     }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
+    /// Setup finished and no task was asked yet: the command box opens with
+    /// the first-task card once the session connects (FirstTask). Set only by
+    /// finishing setup, so an older install never sees the card.
+    @Published var firstTaskPending: Bool { didSet { defaults.set(firstTaskPending, forKey: "firstTaskPending") } }
+    /// The first task was refused for a missing permission: the card says
+    /// which, with the button for exactly that page (FirstTask.fix).
+    @Published var firstTaskFix: FirstTask.Fix?
+    /// Its button found a macOS alert already open and brought it forward: the card says to answer it first.
+    @Published var firstTaskAlertWaiting = false
+    /// The box opened for the first task in this launch (once per launch).
+    var firstTaskBoxOpened = false
+    /// The task that ended the card: its result is written in the answer card
+    /// when it ends without saying anything (FirstTask.result).
+    var firstTaskWatch: (title: String, id: String?, dryRun: Bool, answerBefore: String?)?
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
     @Published var captureMode: CaptureMode { didSet { defaults.set(captureMode.rawValue, forKey: "captureMode"); captureChanged(oldValue != captureMode) } }
@@ -439,6 +460,8 @@ final class AppState: ObservableObject {
     let reconnectPolicy = ReconnectPolicy()
     /// The try in progress after a drop; 0 when connected or not recovering.
     private(set) var reconnectAttempt = 0
+    /// Why the connection dropped, kept for the "Back online" notice (public #3540).
+    private(set) var dropReason = ""
     private var reconnectWork: DispatchWorkItem?
     let memory: MemoryStore
     let loginItem: LaunchAtLogin
@@ -605,7 +628,7 @@ final class AppState: ObservableObject {
         allowedLANBrainHost = d.string(forKey: "allowedLANBrainHost")
         if let saved = d.string(forKey: "provider") {
             provider = saved
-            model = d.string(forKey: "model") ?? BrainLaunch.provider(named: saved).defaultModel
+            model = BrainLaunch.provider(named: saved).resolvedModel(d.string(forKey: "model"))
         } else if Self.existingInstall(d) {
             // An install from before the first-model pick saved the provider
             // only when it changed: its implicit choice was OpenAI. Keep it
@@ -632,7 +655,7 @@ final class AppState: ObservableObject {
         }
         driveConsent = d.bool(forKey: "driveConsent")
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
-        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
+        let storedCountdown = d.object(forKey: "countdown") as? Int ?? 10
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
@@ -644,6 +667,7 @@ final class AppState: ObservableObject {
         drawingDuration = d.object(forKey: "drawingDuration") as? Double ?? 180
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
         onboarded = d.bool(forKey: "onboarded")
+        firstTaskPending = d.bool(forKey: "firstTaskPending")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
@@ -666,11 +690,12 @@ final class AppState: ObservableObject {
         tasks = persistsHistory ? HistoryStore.load() : []
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
-        // Live on, or a new company, asks again.
+        // Live on, or a new company, asks again. That screen never named a
+        // brain on another computer, so that one is asked about.
         // No stored scope: accepted before the disclosure named covered-window text (scope 1).
         consent = Disclosure.Consent.load(stored: d.stringArray(forKey: "disclosureRecipients"),
                                           legacyAccepted: d.bool(forKey: "disclosureAccepted"),
-                                          legacyRecipients: { self.recipients(includeLive: false) },
+                                          legacyRecipients: { self.recipients(includeLive: false).filter { $0 != self.remoteBrain } },
                                           scope: d.object(forKey: "disclosureScope") as? Int)
         if d.object(forKey: "disclosureAccepted") != nil {
             d.set(consent.stored, forKey: "disclosureRecipients")
@@ -715,16 +740,34 @@ final class AppState: ObservableObject {
     /// Mac). A brain the app did not start can use other companies than the
     /// settings say, so the disclosure names these too (public #1250).
     @Published var brainReportsSpecs: [String] = []
+    /// The planner and safety check among them: the jobs that get the screen.
+    /// A server of theirs counts as this Mac only when the brain also reports
+    /// `screen_local` (`Disclosure.screenRecipient`): it may read another
+    /// address than the app does.
+    @Published var brainReportsScreenSpecs: [String] = []
     /// The connected brain's speech-to-text, when it leaves the Mac.
     @Published var brainReportsSpeech: String?
-    /// The connected brain runs on this Mac and says no frame or app text
-    /// leaves it (`session.created.screen_local`); nil before it says so.
+    /// The connected brain says no frame or app text leaves the computer it
+    /// runs on (`session.created.screen_local`); nil before it says so. That
+    /// is this Mac only when `remoteBrain` is nil.
     @Published var brainReportsScreenLocal: Bool?
 
     /// True only when the connected brain reported that the voice stays on
     /// this Mac: what the disclosure says, and what drops the Live model's
     /// company from the recipients. The setting alone never counts.
     var voiceStaysLocal: Bool { BrainLaunch.Voice.staysLocal(brainReported: brainReportsVoiceLocal) }
+
+    /// The brain in use: the open session's, else the one Settings > Brain
+    /// names, which the next connect goes to (nil while that one is refused:
+    /// nothing is sent there).
+    var brainAddress: URL? {
+        session?.config.brainURL ?? BrainLaunch.sessionURL(brainURL, allowedLANHost: allowedLANBrainHost)
+    }
+    /// The brain when it runs on another computer: it receives everything
+    /// first, and what it calls local stays on that computer, not here.
+    var remoteBrain: String? { Disclosure.brainRecipient(brainAddress) }
+    /// What the disclosure may say about the voice.
+    var voiceStaysOnThisMac: Bool { voiceStaysLocal && remoteBrain == nil }
 
     /// "Voice stays on this Mac" turned on or off: Live streams the microphone
     /// to its model, so turning it on ends Live; then restart our brain.
@@ -738,13 +781,16 @@ final class AppState: ObservableObject {
 
     /// Who receives data: the model's company, the Live model's (only while
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
-    /// safety check), and whoever the connected brain reported it uses.
+    /// safety check), whoever the connected brain reported it uses, and the
+    /// brain itself when it runs on another computer.
     func recipients(includeLive: Bool) -> [String] {
         Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
                               openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: deciderSpec,
                               brainSpecs: brainReportsSpecs,
-                              baseURL: { self.brainBaseURL(vendor: $0) })
+                              baseURL: { self.brainBaseURL(vendor: $0) },
+                              screenSpecs: brainReportsScreenSpecs, screenLocal: brainReportsScreenLocal,
+                              brainURL: brainAddress)
     }
 
     /// The indicator names the voice alone (`Disclosure.onlyVoiceLeaves`).
@@ -781,13 +827,20 @@ final class AppState: ObservableObject {
         Disclosure.baseURL(vendor: vendor, env: ProcessInfo.processInfo.environment, configText: brainConfigText)
     }
 
-    /// Who receives per-app notes (the planner only), named like the disclosure.
+    /// Who receives per-app notes (the planner, through the brain), named like the disclosure.
     var notesRecipient: String? {
-        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        let names = [Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL), remoteBrain]
+            .compactMap { $0 }
+        return names.isEmpty ? nil : Disclosure.list(names)
     }
 
     var disclosureText: String {
-        Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysLocal, memoryOn: companion.memoryEnabled)
+        Disclosure.firstRun(recipients: shownRecipients, voiceLocal: voiceStaysOnThisMac,
+                            memoryOn: companion.memoryEnabled, provider: provider, model: model)
+    }
+
+    var disclosureModelLine: String {
+        Disclosure.plannerModelLine(provider: provider, model: model)
     }
 
     /// The app Private mode shares, nil when none is picked.
@@ -800,7 +853,7 @@ final class AppState: ObservableObject {
     /// The streaming indicator line, while connected.
     var sendingText: String {
         Disclosure.indicator(capture: captureMode, targetApp: sharedApp, recipients: recipients(includeLive: live),
-                             active: menuBarActivity.isActive, voiceLocal: voiceStaysLocal, voiceOnly: onlyVoiceLeaves)
+                             active: menuBarActivity.isActive, voiceLocal: voiceStaysOnThisMac, voiceOnly: onlyVoiceLeaves)
     }
 
     /// Apps Private mode can share: running apps with a Dock icon, not Freefall.
@@ -841,6 +894,16 @@ final class AppState: ObservableObject {
         } else if wanted || !pendingText.isEmpty || demo == .running {
             connect()
         }
+    }
+
+    /// Declining the disclosure sheet keeps consent unchanged and leaves the
+    /// session off so no frames are sent.
+    func declineDisclosure() {
+        wantsLive = false
+        if live { endLive(notify: false) }
+        if session != nil { closeSession() }
+        overlay.model.sharingWholeScreen = false
+        status = .off
     }
 
     /// Shown under the disclosure when it comes back: the companies added
@@ -904,6 +967,13 @@ final class AppState: ObservableObject {
     func checkReadiness(for input: InputReadiness.Input) -> InputReadiness.Problem? {
         let permissions = currentPermissions()
         recordStatus(permissions)
+        return readinessProblem(permissions, for: input)
+    }
+
+    /// `checkReadiness` without writing the status file: the talk key writes
+    /// it after the overlay already shows the press.
+    func readinessProblem(_ permissions: InputReadiness.Permissions,
+                          for input: InputReadiness.Input) -> InputReadiness.Problem? {
         guard !quietSessions else { return nil }
         return InputReadiness.blocking(permissions, for: input)
     }
@@ -962,9 +1032,13 @@ final class AppState: ObservableObject {
 
     /// Close the current session, if any, and retire its unfinished tasks.
     private func closeSession() {
+        // A held Talk belongs to the session being closed. Invalidate its audio
+        // callbacks before closing, even on the last frame of the first look.
+        discardTalkOnDisconnect()
         let old = session
         session = nil
         old?.close()
+        overlay.model.sharingWholeScreen = false
         retireUnfinishedTasks()
         guard old != nil else { return }
         overlay.model.finishTask(stopped: true, listening: listening || live)
@@ -979,9 +1053,13 @@ final class AppState: ObservableObject {
         reconnectWork = nil
         let attempt = UUID()
         connectionAttempt = attempt
+        // A sent practice request cannot finish on a replacement connection.
+        // A queued one still needs the dry-run override on its first connection.
+        if demo == .running && pendingText.isEmpty { failPending("The dry run was interrupted.") }
         closeSession()
         brainReportsVoiceLocal = nil  // the next brain says for itself
         brainReportsSpecs = []
+        brainReportsScreenSpecs = []
         brainReportsSpeech = nil
         brainReportsScreenLocal = nil
         brainReportsDecider = nil
@@ -1142,13 +1220,45 @@ final class AppState: ObservableObject {
         providerPickedForMe = false  // the user chose, even the card the app had picked
         if name == ChatGPTPlan.providerName { setUseChatGPTPlan(true); return }
         guard provider != name else { return }
-        if name == "Demo" {
-            useDemoModel()
-        } else {
-            provider = name
-            model = ModelChoice.preselectedModel(provider: name)
-        }
+        selectProvider(name)
         applyBrainSettings()
+    }
+
+    /// Where the model last chosen for a provider is kept while another
+    /// provider is selected (keyed by vendor, which no two providers share).
+    static func lastModelKey(_ name: String) -> String { "lastModel." + BrainLaunch.provider(named: name).vendor }
+
+    /// The model `name` runs when it is selected (public #3438): `previous`
+    /// when given, else the model the user last chose for it, else its
+    /// preselected model. The Demo model always runs its script.
+    func modelForProvider(_ name: String, restoring previous: String? = nil) -> String {
+        let option = BrainLaunch.provider(named: name)
+        if option.scripted { return option.defaultModel }
+        let saved = name == provider ? model : defaults.string(forKey: Self.lastModelKey(name))
+        return option.resolvedModel(previous ?? saved ?? ModelChoice.preselectedModel(provider: name))
+    }
+
+    /// Selects provider `name` and its model, keeping the current provider's
+    /// model for when the user comes back to it (an older install kept it
+    /// only in the provider and model pair, so this also moves it over).
+    func selectProvider(_ name: String, restoring previous: String? = nil) {
+        if provider != name { rememberModel(model, for: provider) }
+        let next = modelForProvider(name, restoring: previous)
+        provider = name
+        model = next
+    }
+
+    /// Keeps only a model the user chose: one equal to the preselected model
+    /// is forgotten, so a later benchmark pick (model_picks.json) still
+    /// reaches a provider the user only looked at.
+    func rememberModel(_ value: String, for name: String) {
+        let option = BrainLaunch.provider(named: name)
+        let chosen = option.resolvedModel(value)
+        if option.scripted || chosen == ModelChoice.preselectedModel(provider: name) {
+            defaults.removeObject(forKey: Self.lastModelKey(name))
+        } else {
+            defaults.set(chosen, forKey: Self.lastModelKey(name))
+        }
     }
 
     func failPending(_ why: String) {
@@ -1219,6 +1329,7 @@ final class AppState: ObservableObject {
         }
         overlay.setVisibleToCapture(letModelSeeFreefall)
         overlay.drawing.setVisibleToModel(drawingsVisible)
+        overlay.model.sharingWholeScreen = cfg.captureEnabled && cfg.captureMode == .screen && !cfg.isPrivate
         let s = ClientSession(config: cfg, overlay: overlay)
         s.coveredTextAllowed = { [weak self] in self?.consent.coversScope ?? false }
         wire(s)
@@ -1244,6 +1355,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.status = .connected
             self.brainSession = created.session
+            self.openFirstTaskBox()
             self.brainReportsVoiceLocal = created.voice_local
             self.brainReportsDecider = created.decider
             // An older brain reports its planner and checker but not `stt`:
@@ -1252,19 +1364,22 @@ final class AppState: ObservableObject {
             let stt = created.voice_local == true
                 ? nil : created.stt ?? (reportsJobs ? Disclosure.unknownSpeechSpec : nil)
             self.brainReportsSpecs = [created.provider, created.decider, stt].compactMap { $0 }
+            self.brainReportsScreenSpecs = [created.provider, created.decider].compactMap { $0 }
             self.brainReportsSpeech = stt
-            // The brain speaks of its own computer. Only one on this Mac can
-            // say that the screen stays here: a remote one receives the frames.
-            let brainIsHere = BrainLaunch.localEndpoint(s.config.brainURL.absoluteString) != nil
-            self.brainReportsScreenLocal = brainIsHere ? created.screen_local : false
+            // The brain speaks of its own computer. When that is not this Mac
+            // the brain itself is a recipient (`remoteBrain`), so its word only
+            // says whether the screen goes on from there.
+            self.brainReportsScreenLocal = created.screen_local
             // The brain sends screen, text or audio to a company the user
             // has not accepted (a hand-started brain with a key in its shell,
             // or a safety checker set outside the config file the app reads):
             // close before anything is sent, and ask with that company named.
             // Queued requests wait for the answer.
             guard self.disclosureAccepted else {
+                self.discardTalkOnDisconnect()
                 s.close()
                 self.session = nil
+                self.overlay.model.sharingWholeScreen = false
                 self.status = .off
                 if self.live { self.endLive(notify: false) }
                 self.needsDisclosure = true
@@ -1280,7 +1395,8 @@ final class AppState: ObservableObject {
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
-                self.notify(.reconnected, state: .done)
+                self.notify(.backOnline(after: self.dropReason), state: .done)
+                self.dropReason = ""
             }
             // A reconnect keeps Live on, unless the voice now stays on this Mac.
             if self.live && !self.voiceKeptLocal && !self.voiceStaysLocal {
@@ -1302,13 +1418,22 @@ final class AppState: ObservableObject {
             self.status = .unreachable(why)
             self.label = .idle
             self.overlay.model.finishTask(stopped: true, listening: false)
+            self.discardTalkOnDisconnect()
             self.failPending(why)
             if self.live { self.endLive(notify: false) }
-            if lost { self.recover(after: why) }
+            if lost {
+                if self.reconnectAttempt == 0 { self.dropReason = why }  // the drop itself, not a failed retry
+                self.recover(after: why)
+            }
             // Not the brain: say which switch Drive needs (public #2862).
             if why == InputReadiness.driveNeedsInputMonitoring {
                 let problem = InputReadiness.inputMonitoring()
                 self.notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
+            }
+            // The brain is there but refuses Drive (started by hand, drive_allowed off).
+            if BrainLaunch.isDriveRefusal(why) {
+                self.brainNote = BrainLaunch.driveRefusedNote
+                self.notify(CompanionNotice(short: "Drive is off for this brain", full: BrainLaunch.driveRefusedNote), state: .error)
             }
         }
         s.events.liveState = { [weak self, weak s] l in
@@ -1347,11 +1472,21 @@ final class AppState: ObservableObject {
             self?.commandDone(c, out)
         }
         s.events.error = { [weak self] e in
+            if e.code.hasPrefix("audio") { self?.label = .error }
             if e.code == "insert" || e.code == "bad_event" { self?.insertFinished(ok: false, dryRun: false) }
             // The overlay shows the short line (ClientSession); when that
             // line could not say it all, the card has the whole reason.
             let n = CompanionNotice.error(code: e.code, message: e.message)
             if n.full != n.short { self?.showProblem(n.full) }
+        }
+        s.events.captureRecovered = { [weak self, weak s] previous in
+            guard let self, let s, self.session === s, self.answerIsProblem,
+                  ["accessibility", "capture_start"].contains(where: {
+                      self.answer == CompanionNotice.error(code: $0, message: previous).full
+                  }) else { return }
+            self.answer = nil
+            self.answerNote = nil
+            self.answerIsProblem = false
         }
         s.events.clock = { [weak self] c in self?.clock(c) }
         s.events.log = { SessionLog.write($0, url: url) }
@@ -1372,10 +1507,18 @@ final class AppState: ObservableObject {
         guard !t.isEmpty else { return }
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
+            if firstTaskPending { firstTaskFix = FirstTask.fix(for: problem.id) }  // said in the card, with its button
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
         }
-        draft = ""  // before the wait below, which may put the request back
+        // A typed request leaves the field, before the wait below, which may
+        // put it back. A History replay sends a saved title, not the field:
+        // whatever the user is writing stays (public #3576).
+        if !replay { draft = "" }
+        if firstTaskPending { firstTaskWatch = (t, nil, effectiveMode == .dryRun, answer) }
+        firstTaskPending = false  // a task was asked: the first-task card is done
+        firstTaskFix = nil
+        firstTaskAlertWaiting = false
         // Drive: the app that was in front before the command box opened
         // gets the keyboard back first, or the first key line goes to Freefall.
         // History's replay runs in dry-run, so the box may stay.
@@ -1445,6 +1588,20 @@ final class AppState: ObservableObject {
     }
     /// Closes the command box, popover or floating window (set by the app delegate).
     var closeCommandBox: () -> Void = {}
+    /// Opens the command box (set by the app delegate).
+    var openCommandBox: () -> Void = {}
+
+    /// Right after setup (and the Drive step, which connects when it closes):
+    /// the command box opens by itself on the first connect, with the
+    /// first-task card, so the user sees how to start a task.
+    func openFirstTaskBox() {
+        guard onboarded, firstTaskPending, !firstTaskBoxOpened else { return }
+        firstTaskBoxOpened = true
+        DispatchQueue.main.async { [weak self] in self?.openCommandBox() }
+    }
+
+    /// The first-task card's sample: an instant command, through the gate and the mode like any task.
+    func runSampleTask() { ask(FirstTask.sample) }
     /// Sends an ask after a fresh state report, with focus read again in the
     /// app now in front. Replaced in tests.
     lazy var sendAsk: (ClientSession, String, Bool) -> Void = { [weak self] session, text, replay in
@@ -1536,8 +1693,7 @@ final class AppState: ObservableObject {
 
     /// Onboarding's "Use the Demo model": the scripted model, no key, no network.
     func useDemoModel() {
-        provider = "Demo"
-        model = BrainLaunch.provider(named: "Demo").defaultModel
+        selectProvider("Demo")
     }
 
     /// A safe first run: a dry-run session (nothing is posted to any app) with
@@ -1625,6 +1781,7 @@ final class AppState: ObservableObject {
         firstLook = false
         forcedMode = nil
         pendingText.removeAll()
+        discardTalkOnDisconnect()
         session?.close()
         session = nil
         status = .off
@@ -1656,8 +1813,17 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
-        pendingText.removeAll()  // a request still waiting for the brain is dropped too
         session?.userStop()
+        if demo == .running && !pendingText.isEmpty {
+            // No task was sent, so no stopped task update will arrive.
+            failPending("The dry run was canceled.")
+            connectionAttempt = UUID()
+            closeSession()
+            brainNote = nil
+            status = .off
+        } else {
+            pendingText.removeAll()  // a request still waiting for the brain is dropped too
+        }
         cancelFirstLook("Stopped before it finished.")
         overlay.model.finishTask(stopped: true, listening: listening || live)
         overlay.model.dismissFinishedPill()
@@ -1690,7 +1856,10 @@ final class AppState: ObservableObject {
                 self.overlay.model.setMicLevel(lv)
             }
         }
-        mic.onChunk = { [weak self] c in
+        // Push to talk sends only to the session it started on; Live follows
+        // the current session (a reconnect keeps Live on).
+        let talkSession = requiresLive ? nil : session
+        mic.onChunk = { [weak self, weak talkSession] c in
             guard let self else { return }
             self.audioWatchLock.lock()
             let current = self.audioGeneration
@@ -1698,7 +1867,7 @@ final class AppState: ObservableObject {
             guard current == gen else { return }
             if requiresLive && !self.live { return }
             self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            (requiresLive ? self.session : talkSession)?.sendAudio(c, seq: self.audioSeq)
             self.noteAudio(gen, at: self.audioClock())
         }
         stopAudioWatch?()
@@ -1834,25 +2003,47 @@ final class AppState: ObservableObject {
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
         guard !listening, !live else { return }
+        if overlay.model.confirm != nil {
+            overlay.presentConfirmation()
+            return
+        }
         guard disclosureAccepted else { needsDisclosure = true; showDisclosure(); return }
         // A denied microphone records silence: say so instead of showing Listening.
-        if let problem = checkReadiness(for: .spoken) {
+        let permissions = currentPermissions()
+        if let problem = readinessProblem(permissions, for: .spoken) {
+            recordStatus(permissions)
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return
         }
-        if session == nil || status != .connected { connect() }
-        session?.resumeInput()
+        // Talk records only on a connected session: audio from before the
+        // session opened would go to whichever session exists at key-up.
+        // Without a connection the overlay never shows Listening.
+        guard let session, status == .connected else {
+            if status != .connecting { connect() }
+            if case .unreachable = status {
+                overlay.model.showError("Open Freefall to retry the connection.")
+            } else {
+                overlay.model.showError("Connecting. Talk again when ready.")
+            }
+            return
+        }
+        session.resumeInput()
+        session.beginTalk()
+        // The press shows at once: Listening is set and drawn before the slow
+        // part (looking up the saved microphone, starting it, the status
+        // file), so the frame does not wait for the microphone to open.
+        overlay.model.set(state: .listening)
+        overlay.drawNow()
         mic.deviceID = chosenMicrophone
-        session?.beginTalk()
         beginAudioCapture(requiresLive: false)
         do {
             try mic.start()
             listening = true
-            overlay.model.set(state: .listening)
         } catch {
             endAudioCapture()
             overlay.model.showError("Microphone unavailable")
         }
+        recordStatus(permissions)
     }
 
     func stopListening() {
@@ -1865,10 +2056,22 @@ final class AppState: ObservableObject {
         }
         if let session, status == .connected {
             session.endAudio(ignoringModifierRelease: companion.talk.eventFlagsMask)
+            label = .thinking
             overlay.model.set(state: .thinking)
         } else {
             overlay.model.set(state: .idle, text: "")
         }
+    }
+
+    /// The session a held Talk started on is closing: drop the recording, so
+    /// releasing the key never submits part of a request on the next session.
+    private func discardTalkOnDisconnect() {
+        guard listening else { return }
+        endAudioCapture()  // a late audio callback now belongs to no run
+        mic.onChunk = nil
+        mic.stop()
+        listening = false
+        overlay.model.showError("Connection changed. Recording discarded.")
     }
 
     // MARK: - Companion: microphone, answer, memory
@@ -1966,10 +2169,12 @@ final class AppState: ObservableObject {
             answerNote = "Not connected to the brain."
             return
         }
-        yieldToUsersApp {
+        // Taken at the click: Stop or Esc twice during the wait drops this Insert.
+        let insert = session.prepareInsert(answer)
+        yieldToUsersApp { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.session === session else { return }
-                self.insertPending = session.insertAnswer(answer)
+                guard let self, self.session === session, let sent = insert() else { return }
+                self.insertPending = sent
                 self.answerNote = self.insertPending ? "Inserting" : "Nothing to insert"
             }
         }
@@ -2035,10 +2240,27 @@ final class AppState: ObservableObject {
             pendingRevealForAnswer = false
             if !quietSessions { revealCommandBox() }
         }
+        firstTaskProgress(t)
+    }
+
+    /// The first task after setup ended: if it said nothing, the answer card
+    /// says how it ended (a dry run plans and clicks nothing, so say so).
+    func firstTaskProgress(_ t: TaskUpdated) {
+        guard var w = firstTaskWatch else { return }
+        if w.id == nil { w.id = t.task_id; firstTaskWatch = w }
+        guard t.task_id == w.id, t.state == "done" || t.state == "stopped" else { return }
+        firstTaskWatch = nil
+        guard answer == w.answerBefore,
+              let text = FirstTask.result(title: t.title, state: t.state, dryRun: w.dryRun, note: t.notes?.last) else { return }
+        showProblem(text)  // "What happened", with no Insert: a status, not text to type
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
-        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line), status: out.ok ? .done : .failed, ok: out.ok, via: out.via)
+        // A refused or failed line keeps its reason (public #1297), and its
+        // words say it failed: never "Clicked" for a click that did not run.
+        var s = Step(id: c.cmd_id, line: c.line, text: Step.words(for: c.line, ok: out.ok, error: out.error, note: out.localNote?.text, via: out.via,
+                                                                    unconfirmed: out.observed["confirm"] == Executor.unconfirmed),
+                     status: out.ok ? .done : .failed, ok: out.ok, via: out.via, error: out.ok ? nil : out.error)
         if let w = confirmStarted.removeValue(forKey: c.cmd_id) { s.waitedMs = Date().timeIntervalSince(w) * 1000 }
         TaskBook.record(s, session: brainSession, in: &tasks)
     }
@@ -2056,29 +2278,150 @@ final class AppState: ObservableObject {
 }
 
 extension Step {
+    /// History's Copy log: one line per step, with the client's reason after a
+    /// failed one so a pasted log says why (public #1297, from public #1499).
+    static func copyLog(_ steps: [Step]) -> String {
+        steps.map { s in
+            let time = String(format: "%.2f s", s.totalMs / 1000)
+            return s.error.map { "\(s.line)\t\(time)\t\($0)" } ?? "\(s.line)\t\(time)"
+        }.joined(separator: "\n")
+    }
+
+    /// Plain words for a step: what it did, or for a failed step that it
+    /// failed and why. `note` is the client's local note ("Blocked by
+    /// Safari"), shown before the error the brain got. `via` "none" means the
+    /// client posted no input, so the step reads "Not sent" (public #2980).
+    /// `unconfirmed`: the keys went out but the client could not check they
+    /// arrived (public #214): the words say so instead of claiming it.
+    static func words(for line: String, ok: Bool, error: String?, note: String? = nil, via: String? = nil,
+                      unconfirmed: Bool = false) -> String {
+        guard !ok else { return unconfirmed ? "\(words(for: line)) (not confirmed)" : words(for: line) }
+        let why = [note, error.map(reason)].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.first { !$0.isEmpty }
+        let head = via == "none" ? "Not sent" : "Failed"
+        return why.map { "\(head): \($0)" } ?? head
+    }
+
+    /// A client error in plain words: "off_target_window: blocked by another
+    /// app's window" -> "blocked by another app's window"; a bare code reads
+    /// as words ("no_target_app" -> "no target app").
+    static func reason(_ error: String) -> String {
+        let parts = error.split(separator: ":", maxSplits: 1)
+        if parts.count == 2, !parts[0].contains(" ") {
+            let rest = parts[1].trimmingCharacters(in: .whitespaces)
+            if !rest.isEmpty { return rest }
+        }
+        let code = parts.first.map(String.init) ?? error
+        return code.contains(" ") ? error : code.replacingOccurrences(of: "_", with: " ")
+    }
+
     /// What history.json keeps of this step: a typed value only as its length
     /// ("Typed 12 chars"), never the text. The step on screen keeps the words
     /// until the app quits. Older files lose their typed text on the next save.
-    /// The text this step typed, nil for any other step.
-    var typedText: String? {
+    /// A refused typing step keeps its reason as the client's error code
+    /// (public #2980). A step already saved this way stays as it is.
+    var persisted: Step {
+        guard let (prefix, value) = historyTyping else { return self }
+        return redactingTyping(prefix: prefix, value: value)
+    }
+
+    /// The live value this step typed and the prefix to keep in history: a
+    /// line the command parser takes, and one it refused that still reads as
+    /// typing (`- \`type "x"\``, `type(#0 "x")`, an unclosed quote).
+    fileprivate var historyTyping: (prefix: String, value: String)? {
+        // A bare ASCII verb can only type through "type" or its "write" alias.
+        // Leave prefixed lines (bullets, backticks, etc.) to the command parser.
+        if let first = line.utf8.first {
+            switch first | 0x20 {
+            case 0x74, 0x77: break  // t, w
+            case 0x61...0x7a: return nil
+            default: break
+            }
+        }
+        guard !isRedactedTyping else { return nil }
         switch CommandParser.parse(line)?.command {
-        case .type(let t)?, .typeElement(_, let t)?: return t
+        case .type(let value)?: return ("type", value)
+        case .typeElement(let element, let value)?: return ("type #\(element)", value)
+        case nil:
+            let normalized = HistoryTyping.normalize(line)
+            guard let (_, tail) = HistoryTyping.split(normalized), let first = tail.first,
+                  HistoryTyping.isDelimiter(first)
+            else { return nil }
+            let (element, payload) = HistoryTyping.payload(tail)
+            let value = HistoryTyping.unquote(payload, allowUnclosed: true, unescape: true)
+            guard !value.isEmpty else { return nil }
+            return (element.map { "type \($0)" } ?? "type", value)
         default: return nil
         }
     }
 
-    var persisted: Step {
-        let n: Int, prefix: String
-        switch CommandParser.parse(line)?.command {
-        case .type(let t)?: (n, prefix) = (t.unicodeScalars.count, "type")
-        case .typeElement(let el, let t)?: (n, prefix) = (t.unicodeScalars.count, "type #\(el)")
-        default: return self
+    /// A typing step as history.json saved it: its line a length marker, and
+    /// its words the ones `redactingTyping` wrote. A done step says the same
+    /// length ("Typed 7 chars"); a refused one has the refused words and an
+    /// error that is only a code. A live value that only looks like a
+    /// marker does not pass, so it is still redacted.
+    fileprivate var isRedactedTyping: Bool {
+        if text.hasPrefix("Typed ") {
+            return Self.isMarkerLine(line, description: text.dropFirst(6))
         }
+        guard !ok, error.map({ Self.code($0) == $0 }) ?? true,
+              text == Self.words(refusedTyping: error, via: via),
+              let open = line.range(of: " [typed ")
+        else { return false }
+        let digits = line[open.upperBound...].prefix(while: { $0.isASCII && $0.isNumber })
+        guard !digits.isEmpty else { return false }
+        let singular = digits.drop(while: { $0 == "0" }) == "1"
+        return Self.isMarkerLine(line, description: "\(digits) \(singular ? "char" : "chars")")
+    }
+
+    /// `type [typed 7 chars]`, `type #3 [typed 1 char: password]`: a marker
+    /// line whose length reads `description` ("7 chars").
+    private static func isMarkerLine(_ line: String, description: Substring) -> Bool {
+        let digits = description.utf8.prefix(while: HistoryTyping.isDigit)
+        guard !digits.isEmpty else { return false }
+        let singular = digits.drop(while: { $0 == 0x30 }).elementsEqual([0x31])
+        guard description.utf8.dropFirst(digits.count).elementsEqual((singular ? " char" : " chars").utf8) else { return false }
+        var rest = line[...]
+        guard rest.hasPrefix("type") else { return false }
+        rest = rest.dropFirst(4)
+        if rest.hasPrefix(" #") {
+            rest = rest.dropFirst(2)
+            let elementDigits = rest.prefix(while: { $0.isASCII && $0.isNumber })
+            guard !elementDigits.isEmpty else { return false }
+            rest = rest.dropFirst(elementDigits.count)
+        }
+        let prefix = " [typed \(description)"
+        guard rest.hasPrefix(prefix) else { return false }
+        rest = rest.dropFirst(prefix.count)
+        if rest.hasPrefix(": ") {
+            rest = rest.dropFirst(2)
+            guard rest.hasSuffix("]") else { return false }
+            let kinds = ["text", "payment", "credential", "password", "card number",
+                         "email", "phone", "card", "code", "pin", "secret"]
+            return kinds.contains(String(rest.dropLast()))
+        }
+        return rest == "]"
+    }
+
+    fileprivate func redactingTyping(prefix: String, value: String) -> Step {
+        let description = HistoryTyping.describe(value)
         var s = self
-        let chars = n == 1 ? "char" : "chars"
-        s.line = "\(prefix) [typed \(n) \(chars)]"
-        s.text = "Typed \(n) \(chars)"
+        s.line = "\(prefix) [typed \(description)]"
+        s.text = ok ? "Typed \(description)" : Self.words(refusedTyping: error, via: via)
+        s.error = error.flatMap(Self.code)
         return s
+    }
+
+    /// What history.json keeps of a refused typing step (public #2980): its
+    /// head and the client's error code, never the rest of a reason, which may
+    /// quote some of what was typed (the stop note keeps only the code too).
+    static func words(refusedTyping error: String?, via: String?) -> String {
+        words(for: "type", ok: false, error: error.flatMap(code), via: via)
+    }
+
+    /// "type_mismatch: the field reads ..." -> "type_mismatch".
+    static func code(_ error: String) -> String? {
+        let c = error.split(separator: ":", maxSplits: 1).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        return c.isEmpty || c.contains(" ") ? nil : c
     }
 
     /// Plain words for a command line ("click 712 116" -> "Clicked").
@@ -2099,6 +2442,7 @@ extension Step {
         case .pressElement: return "Pressed"
         case .typeElement(_, let t): return "Typed \"\(t)\""
         case .focusElement: return "Focused"
+        case .menu: return "Pressed menu item"
         case .open(let name): return "Opened \(name)"
         case .pointAt(_, _, let l), .pointElement(_, let l): return l.isEmpty ? "Pointed" : "Pointed at \"\(l)\""
         case .draw(let d): return DrawWords.done(d)
@@ -2133,57 +2477,412 @@ enum HistoryStore {
 extension TaskRecord {
     /// What history.json and Copy log keep of this record: its steps' typed
     /// text as lengths, the values those steps typed scrubbed from its notes
-    /// and from its other steps (a `done` or `say` line may quote one), and
+    /// and from its other steps' lines, words and errors (a `done` or `say`
+    /// line may quote one), and
     /// a request that was itself typing (the instant `type hello world`) as
     /// `type [typed 11 chars]`. Any other title stays as asked: Replay runs
     /// it again.
     var persisted: TaskRecord {
-        let typed = steps.compactMap(\.typedText)
         var r = self
-        r.steps = steps.map { s in
-            guard s.typedText == nil else { return s.persisted }
-            var kept = s
-            kept.line = Self.scrub(s.line, values: typed)
-            kept.text = Self.scrub(s.text, values: typed)
-            return kept
+        var typed: [String] = []
+        var typingIndices = Set<Int>()
+        for (i, step) in steps.enumerated() {
+            if step.isRedactedTyping {
+                typingIndices.insert(i)
+                continue
+            }
+            guard let (prefix, value) = step.historyTyping else { continue }
+            r.steps[i] = step.redactingTyping(prefix: prefix, value: value)
+            typed.append(value)
+            typingIndices.insert(i)
         }
-        r.notes = notes.map { Self.scrub($0, values: typed) }
-        if let value = Self.typedRequest(title), typed.contains(value) {
-            r.title = "\(title.split(separator: " ", maxSplits: 1)[0]) \(Self.length(value))"
+        guard !typed.isEmpty else { return r }
+        let scrubber = TypedNoteScrubber(values: typed)
+        for i in r.steps.indices where !typingIndices.contains(i) {
+            r.steps[i].line = scrubber.scrub(r.steps[i].line)
+            r.steps[i].text = scrubber.scrub(r.steps[i].text)
+            // Copy log shows a failed step's reason, which may quote a value.
+            r.steps[i].error = r.steps[i].error.map(scrubber.scrub)
         }
+        if !notes.isEmpty { r.notes = notes.map(scrubber.scrub) }
+        r.title = HistoryTyping.redactTitle(title, values: typed)
         return r
     }
 
     /// A title saved as a length: Replay has nothing to run.
     var titleIsRedacted: Bool { title.contains("[typed ") }
 
-    static func length(_ v: String) -> String {
-        let n = v.unicodeScalars.count
-        return "[typed \(n) \(n == 1 ? "char" : "chars")]"
+    static func scrub(_ note: String, values: [String]) -> String {
+        TypedNoteScrubber(values: values).scrub(note)
+    }
+}
+
+private enum HistoryTyping {
+    typealias Scalars = Substring.UnicodeScalarView
+
+    static func describe(_ value: String) -> String {
+        let count = value.unicodeScalars.count
+        return "\(count) \(count == 1 ? "char" : "chars")"
     }
 
-    /// `type X` / `write X` (X quoted or not): X, else nil.
-    static func typedRequest(_ title: String) -> String? {
-        let parts = title.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
-        guard parts.count == 2, ["type", "write"].contains(parts[0].lowercased()) else { return nil }
-        var rest = String(parts[1])
-        if let f = rest.first, let l = rest.last, rest.count >= 2, "\"'“‘".contains(f), "\"'”’".contains(l) {
-            rest = String(rest.dropFirst().dropLast())
+    static func isDigit(_ byte: UInt8) -> Bool { (0x30...0x39).contains(byte) }
+
+    static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        scalar.properties.isWhitespace
+    }
+
+    static func isSeparator(_ scalar: Unicode.Scalar) -> Bool {
+        isWhitespace(scalar) || scalar.properties.generalCategory == .format
+    }
+
+    static func isDelimiter(_ scalar: Unicode.Scalar) -> Bool {
+        isSeparator(scalar) ||
+        (CharacterSet.punctuationCharacters.contains(scalar) &&
+         !scalar.properties.isXIDContinue && scalar != "-")
+    }
+
+    static func normalize(_ line: String) -> String {
+        var s = line
+        for (a, b) in [("“", "\""), ("”", "\""), ("„", "\""), ("‘", "'"), ("’", "'")] {
+            s = s.replacingOccurrences(of: a, with: b)
         }
-        return rest.isEmpty ? nil : rest
+        s = trimmed(s)
+        while true {
+            let before = s
+            if let r = s.range(of: #"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)"#, options: .regularExpression) {
+                s.removeSubrange(r)
+            }
+            while s.hasSuffix("`") { s.removeLast() }
+            s = trimmed(s)
+            if s == before { break }
+        }
+        if let r = s.range(of: #"(?s)^([A-Za-z_]+)\((.*)\)\s*;?$"#, options: .regularExpression),
+           r == s.startIndex..<s.endIndex,
+           let open = s.firstIndex(of: "("), let close = s.lastIndex(of: ")") {
+            s = String(s[..<open]) + " " + String(s[s.index(after: open)..<close])
+        }
+        return s
     }
 
-    /// `s` with each value (3 characters or more, longest first) as its length.
-    static func scrub(_ s: String, values: [String]) -> String {
-        values.filter { $0.unicodeScalars.count >= 3 }.sorted { $0.count > $1.count }
-            .reduce(s) { $0.replacingOccurrences(of: $1, with: length($1)) }
+    private static func trimmed(_ line: String, separator: (Unicode.Scalar) -> Bool = HistoryTyping.isSeparator) -> String {
+        let scalars = line.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end, separator(scalars[start]) { start = scalars.index(after: start) }
+        while end > start {
+            let previous = scalars.index(before: end)
+            guard separator(scalars[previous]) else { break }
+            end = previous
+        }
+        return String(line[start..<end])
+    }
+
+    static func split(_ line: String, separator: (Unicode.Scalar) -> Bool = HistoryTyping.isSeparator) -> (verb: String, tail: Scalars)? {
+        let line = line.unicodeScalars.drop(while: separator)
+        for count in [4, 5] {
+            let verb = String(line.prefix(count))
+            if (count == 4 ? "type" : "write") == verb.lowercased() {
+                return (verb, line.dropFirst(count))
+            }
+        }
+        return nil
+    }
+
+    static let quotes: [Unicode.Scalar: Unicode.Scalar] = ["\"": "\"", "'": "'", "“": "”", "‘": "’", "„": "”"]
+
+    static func payload(_ tail: Scalars, separator: (Unicode.Scalar) -> Bool = HistoryTyping.isSeparator) -> (element: String?, value: Scalars) {
+        var rest = tail.drop(while: separator)
+        var element: String?
+        if rest.first == "#" {
+            let digits = rest.dropFirst().prefix(while: { (0x30...0x39).contains($0.value) })
+            if !digits.isEmpty,
+               rest[digits.endIndex...].first.map({ separator($0) || $0 == ":" || $0 == "," || quotes[$0] != nil }) ?? true {
+                element = String(rest[..<digits.endIndex])
+                rest = rest[digits.endIndex...].drop(while: separator)
+                if rest.first == "," { rest = rest.dropFirst().drop(while: separator) }
+            }
+        }
+        if rest.first == ":" { rest = rest.dropFirst().drop(while: separator) }
+        return (element, rest)
+    }
+
+    static func unescape(_ value: String) -> String {
+        guard value.contains("\\") else { return value }
+        let scalars = Array(value.unicodeScalars)
+        var out = ""
+        var i = 0
+        while i < scalars.count {
+            let scalar = scalars[i]
+            if scalar == "\\", i + 1 < scalars.count {
+                let next = scalars[i + 1]
+                switch next {
+                case "n": out.unicodeScalars.append("\n")
+                case "t": out.unicodeScalars.append("\t")
+                case "\"", "'", "\\": out.unicodeScalars.append(next)
+                default:
+                    out.unicodeScalars.append(scalar)
+                    out.unicodeScalars.append(next)
+                }
+                i += 2
+                continue
+            }
+            out.unicodeScalars.append(scalar)
+            i += 1
+        }
+        return out
+    }
+
+    static func unquote(_ value: Scalars, allowUnclosed: Bool = false, unescape: Bool = false) -> String {
+        var value = value
+        if allowUnclosed {
+            while let last = value.last, isSeparator(last) { value = value.dropLast() }
+        }
+        if let first = value.first, let closing = quotes[first] {
+            let rest = value.dropFirst()
+            if let last = rest.last, allowUnclosed ? last == closing : "\"'”’".unicodeScalars.contains(last) {
+                let inner = String(rest.dropLast())
+                return unescape ? Self.unescape(inner) : inner
+            }
+            if allowUnclosed {
+                let inner = String(rest)
+                return unescape ? Self.unescape(inner) : inner
+            }
+        }
+        return String(value)
+    }
+
+    static func redactTitle(_ title: String, values: [String]) -> String {
+        let redacted = redactTitle(title, values: values, separator: isWhitespace)
+        if redacted != title { return redacted }
+        return redactTitle(title, values: values, separator: isSeparator)
+    }
+
+    private static func redactTitle(_ title: String, values: [String], separator: (Unicode.Scalar) -> Bool) -> String {
+        let trimmed = trimmed(title, separator: separator)
+        guard let (verb, tail) = split(trimmed, separator: separator), let first = tail.first, separator(first) else { return title }
+        // Instant requests keep literal backslashes. A matching step is what
+        // distinguishes typing from a request that should remain replayable.
+        let rawSingle = String(tail.dropFirst())
+        if !rawSingle.isEmpty, values.contains(rawSingle) { return "\(verb) [typed \(describe(rawSingle))]" }
+        let trimmedTail = tail.drop(while: separator)
+        let rawDirect = String(trimmedTail)
+        if !rawDirect.isEmpty, values.contains(rawDirect) { return "\(verb) [typed \(describe(rawDirect))]" }
+        let direct = unquote(trimmedTail)
+        if !direct.isEmpty, values.contains(direct) { return "\(verb) [typed \(describe(direct))]" }
+        let (element, payload) = payload(tail, separator: separator)
+        if let element {
+            let afterElement = trimmedTail.dropFirst(element.unicodeScalars.count)
+            if let first = afterElement.first, separator(first) {
+                let rawSingle = String(afterElement.dropFirst())
+                if !rawSingle.isEmpty, values.contains(rawSingle) {
+                    return "\(verb) \(element) [typed \(describe(rawSingle))]"
+                }
+            }
+        }
+        let rawValue = String(payload)
+        if let element, !rawValue.isEmpty, values.contains(rawValue) {
+            return "\(verb) \(element) [typed \(describe(rawValue))]"
+        }
+        let value = unquote(payload)
+        guard let element, !value.isEmpty, values.contains(value) else { return title }
+        return "\(verb) \(element) [typed \(describe(value))]"
+    }
+
+    /// The value as a command line may write it: backslashes, newlines and tabs
+    /// escaped; quotes escaped as the line's quoting needs them.
+    static func commandEscapedForms(_ value: String) -> [String] {
+        let hasDouble = value.unicodeScalars.contains("\"")
+        let hasSingle = value.unicodeScalars.contains("'")
+        let hasOther = value.unicodeScalars.contains(where: { $0 == "\\" || $0 == "\n" || $0 == "\t" })
+        guard hasDouble || hasSingle || hasOther else { return [] }
+        var forms: [String] = []
+        var seen = Set<String>()
+        func add(escapeDouble: Bool, escapeSingle: Bool) {
+            var out = ""
+            for scalar in value.unicodeScalars {
+                switch scalar {
+                case "\\": out += "\\\\"
+                case "\"": out += escapeDouble ? "\\\"" : "\""
+                case "'": out += escapeSingle ? "\\'" : "'"
+                case "\n": out += "\\n"
+                case "\t": out += "\\t"
+                default: out.unicodeScalars.append(scalar)
+                }
+            }
+            if out != value, seen.insert(out).inserted { forms.append(out) }
+        }
+        add(escapeDouble: true, escapeSingle: true)
+        if hasSingle { add(escapeDouble: true, escapeSingle: false) }
+        if hasDouble { add(escapeDouble: false, escapeSingle: true) }
+        if hasDouble && hasSingle { add(escapeDouble: false, escapeSingle: false) }
+        return forms
+    }
+}
+
+private struct TypedNoteScrubber {
+    private final class Needle {
+        let scalars: [UInt32]
+        let marker: String
+
+        // KMP: how much of a partial match survives a mismatch.
+        lazy var prefix: [Int] = {
+            var prefix = Array(repeating: 0, count: scalars.count)
+            for i in 1..<scalars.count {
+                var matched = prefix[i - 1]
+                let scalar = scalars[i]
+                while matched > 0, scalars[matched] != scalar { matched = prefix[matched - 1] }
+                if scalars[matched] == scalar { matched += 1 }
+                prefix[i] = matched
+            }
+            return prefix
+        }()
+
+        init(_ value: String, marker: String? = nil) {
+            scalars = value.decomposedStringWithCanonicalMapping.unicodeScalars.map(\.value)
+            self.marker = marker ?? "[typed \(HistoryTyping.describe(value))]"
+        }
+    }
+
+    private let needles: [Needle]
+
+    init(values: [String]) {
+        var entries: [(text: String, marker: String)] = []
+        var seen = Set<String>()
+        for value in values where value.unicodeScalars.count >= 3 {
+            let marker = "[typed \(HistoryTyping.describe(value))]"
+            for text in [value] + HistoryTyping.commandEscapedForms(value) where seen.insert(text).inserted {
+                entries.append((text, marker))
+            }
+        }
+        needles = entries.sorted { $0.text.count > $1.text.count }
+            .map { Needle($0.text, marker: $0.marker) }
+    }
+
+    func scrub(_ note: String) -> String {
+        guard !needles.isEmpty else { return note }
+        let original = Array(note.unicodeScalars)
+        let (normalized, boundaries) = Self.normalizedNote(note, original: original)
+        var replacements: [(start: Int, end: Int, marker: String)] = []
+        for needle in needles where needle.scalars.count <= normalized.count {
+            var merged: [(start: Int, end: Int, marker: String)] = []
+            var offset = 0
+            // Scan the gaps between longer matches, in their original order.
+            for previous in 0...replacements.count {
+                let limit = previous < replacements.count ? replacements[previous].start : normalized.count
+                // Consume adjacent matches with one contiguous comparison each.
+                while needle.scalars.count <= limit - offset {
+                    let end = offset + needle.scalars.count
+                    guard boundaries?[offset] != -1, boundaries?[end] != -1,
+                          Self.matches(needle.scalars, at: offset, in: normalized) else { break }
+                    merged.append((offset, end, needle.marker))
+                    offset = end
+                }
+                var matched = 0
+                for i in offset..<limit {
+                    let scalar = normalized[i]
+                    while matched > 0, needle.scalars[matched] != scalar { matched = needle.prefix[matched - 1] }
+                    if needle.scalars[matched] == scalar { matched += 1 }
+                    if matched == needle.scalars.count {
+                        let end = i + 1
+                        let start = end - matched
+                        if boundaries?[start] == -1 || boundaries?[end] == -1 {
+                            matched = needle.prefix[matched - 1]
+                        } else {
+                            merged.append((start, end, needle.marker))
+                            matched = 0
+                        }
+                    }
+                }
+                if previous < replacements.count {
+                    merged.append(replacements[previous])
+                    offset = replacements[previous].end
+                }
+            }
+            replacements = merged
+        }
+        guard !replacements.isEmpty else { return note }
+        // Only original note ranges can match. Render replacements once.
+        var result = ""
+        var end = 0
+        for (start, stop, marker) in replacements {
+            result.unicodeScalars.append(contentsOf: original[end..<(boundaries?[start] ?? start)])
+            result.append(marker)
+            end = boundaries?[stop] ?? stop
+        }
+        result.unicodeScalars.append(contentsOf: original[end...])
+        return result
+    }
+
+    private static func matches(_ pattern: [UInt32], at offset: Int, in input: [UInt32]) -> Bool {
+        input.withUnsafeBufferPointer { input in
+            pattern.withUnsafeBytes { pattern in
+                memcmp(input.baseAddress! + offset, pattern.baseAddress!, pattern.count) == 0
+            }
+        }
+    }
+
+    /// Build NFD alongside its original scalar offsets. Only combining marks
+    /// out of canonical order need whole-string normalization.
+    private static func normalizedNote(_ note: String, original: [Unicode.Scalar]) -> ([UInt32], [Int]?) {
+        guard note.utf8.count != original.count else { return (original.map(\.value), nil) }
+        typealias Part = (scalars: [UInt32], firstClass: UInt8, lastClass: UInt8)
+        var decomposed: [Unicode.Scalar: Part] = [:]
+        var expanded: [UInt32] = []
+        var boundaries = [0]
+        var last: Unicode.Scalar?
+        var part: Part = ([], 0, 0)
+        var previousClass: UInt8 = 0
+        var needsReordering = false
+        expanded.reserveCapacity(original.count)
+        boundaries.reserveCapacity(original.count + 1)
+        for (i, scalar) in original.enumerated() {
+            if scalar != last {
+                if let cached = decomposed[scalar] {
+                    part = cached
+                } else {
+                    let scalars = Array(String(scalar).decomposedStringWithCanonicalMapping.unicodeScalars)
+                    part = (scalars.map(\.value), scalars.first!.properties.canonicalCombiningClass.rawValue,
+                            scalars.last!.properties.canonicalCombiningClass.rawValue)
+                    decomposed[scalar] = part
+                }
+                last = scalar
+            }
+            if part.firstClass != 0, previousClass > part.firstClass { needsReordering = true }
+            previousClass = part.lastClass
+            if part.scalars.count == 2 {
+                // A base and accent share one original scalar. The boundary between them
+                // is still unavailable for a match, without building a sequence per accent.
+                expanded.append(part.scalars[0])
+                expanded.append(part.scalars[1])
+                boundaries.append(-1)
+            } else {
+                expanded.append(contentsOf: part.scalars)
+                if part.scalars.count > 1 {
+                    boundaries.append(contentsOf: repeatElement(-1, count: part.scalars.count - 1))
+                }
+            }
+            boundaries.append(i + 1)
+        }
+        guard needsReordering else { return (expanded, boundaries) }
+        let normalized = note.decomposedStringWithCanonicalMapping.unicodeScalars.map(\.value)
+        var start = 0
+        for character in note {
+            let end = String(character).unicodeScalars.reduce(start) { $0 + decomposed[$1]!.scalars.count }
+            let indices = start..<end
+            if let first = indices.first(where: { expanded[$0] != normalized[$0] }),
+               let last = indices.last(where: { expanded[$0] != normalized[$0] }) {
+                for i in (first + 1)..<(last + 1) { boundaries[i] = -1 }
+            }
+            start = end
+        }
+        return (normalized, boundaries)
     }
 }
 
 /// Permission checks; none of these prompt.
 final class PermissionsModel: ObservableObject {
     @Published var screen = CGPreflightScreenCaptureAccess()
-    @Published var accessibility = AXIsProcessTrusted()
+    @Published var accessibility = AXPermission.trusted
     // Microphone state lives in MicrophonePermission (FreefallClient/Audio.swift).
     private var timer: Timer?
 
@@ -2198,7 +2897,7 @@ final class PermissionsModel: ObservableObject {
     }
     func refresh() {
         screen = CGPreflightScreenCaptureAccess()
-        accessibility = AXIsProcessTrusted()
+        accessibility = AXPermission.trusted
     }
     /// This app's grants as `InputReadiness` reads them (no prompt).
     static var current: InputReadiness.Permissions {
@@ -2209,15 +2908,15 @@ final class PermissionsModel: ObservableObject {
         default: .notAsked
         }
         return InputReadiness.Permissions(screenRecording: CGPreflightScreenCaptureAccess(),
-                                          accessibility: AXIsProcessTrusted(), microphone: mic,
+                                          accessibility: AXPermission.trusted, microphone: mic,
                                           inputMonitoring: CGPreflightListenEventAccess())
     }
     /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
     static var allGranted: Bool {
-        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
+        AXPermission.trusted && CGPreflightScreenCaptureAccess()
             && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
-    static func open(_ pane: String) {
+    static func open(_ pane: String, done: @escaping @MainActor (PermissionAsk.Outcome) -> Void = { _ in }) {
         // macOS lists an app under a privacy setting only after the app has asked for it.
         switch pane {
         case "Privacy_Microphone":
@@ -2225,14 +2924,65 @@ final class PermissionsModel: ObservableObject {
                 AVCaptureDevice.requestAccess(for: .audio) { _ in }
                 return
             }
+            openPage(pane)
         case "Privacy_ScreenCapture":
-            if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+            // Its alert's Open System Settings button opens the page; opening
+            // it here too left the alert open, and an open alert stops the
+            // next permission from being listed (PermissionAsk).
+            ask(pane, allowed: CGPreflightScreenCaptureAccess(), request: { _ = CGRequestScreenCaptureAccess() }, done: done)
         case "Privacy_Accessibility":
-            if !AXIsProcessTrusted() {
+            AppState.store.set(true, forKey: AccessibilityCheck.askedKey)  // from now on the grant is read
+            ask(pane, allowed: AXPermission.trusted, request: {
                 _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-            }
-        default: break
+            }, done: done)
+        default: openPage(pane)
         }
+    }
+
+    static func ask(_ pane: String, allowed: Bool, request: @escaping () -> Void,
+                    done: @escaping @MainActor (PermissionAsk.Outcome) -> Void = { _ in }) {
+        Task { @MainActor in
+            let front = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences" }
+            let outcome = await PermissionAsk.ask(alreadyAllowed: allowed, bringOpenAlertForward: bringOpenAlertForward,
+                                                  request: request,
+                                                  wait: { try await Task.sleep(for: PermissionAsk.alertWait) },
+                                                  // The alert window in the list, or the alert took the front:
+                                                  // it can come up with Freefall still active.
+                                                  alertShown: { alertWindowOpen() || !NSApp.isActive },
+                                                  alertOpen: { alertWindowOpen() },
+                                                  settingsInFront: front,
+                                                  poll: { try await Task.sleep(for: .milliseconds(500)) },
+                                                  openSettings: {
+                                                      permissionLog.notice("\(pane, privacy: .public): open the page, System Settings in front \(front(), privacy: .public)")
+                                                      openPage(pane)
+                                                  })
+            permissionLog.notice("\(pane, privacy: .public): \(String(describing: outcome), privacy: .public)")
+            done(outcome)
+        }
+    }
+
+    /// Each ask and page open, readable in the unified log (category "permissions"):
+    /// the test-Mac runs could not tell which way a permission page was opened.
+    static let permissionLog = Logger(subsystem: SessionLog.subsystem, category: "permissions")
+
+    static func alertWindowOpen() -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        return PermissionAlertWindow.pid(in: list ?? []) != nil
+    }
+
+    /// An open macOS permission alert (Accessibility or Screen Recording), to
+    /// the front. Owner names and pids in the window list need no permission.
+    static func bringOpenAlertForward() -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        guard let pid = PermissionAlertWindow.pid(in: list ?? []),
+              let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        NSApp.activate()  // a click in the non-activating command box leaves Freefall inactive
+        NSApp.yieldActivation(to: app)
+        app.activate()
+        return true
+    }
+
+    static func openPage(_ pane: String) {
         if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
     }
 }

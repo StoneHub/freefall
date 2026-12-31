@@ -19,6 +19,7 @@ public enum Disclosure {
         case "vercel": return "Vercel"
         case "groq": return "Groq"  // speech-to-text
         case "jev", "typesafe": return "TypeSafe"  // the Jev safety check
+        case "liquid": return "Liquid AI"  // the Liquid done check (decide/liquid.py)
         default: return nil
         }
     }
@@ -53,6 +54,19 @@ public enum Disclosure {
         return "\(company) (\(routed) model)"
     }
 
+    /// Plain-language planner line for the first-run consent sheet so users
+    /// see the active model (GPT-6.1 Terra by default) before agreeing.
+    public static func plannerModelLine(provider: String, model: String?) -> String {
+        let p = BrainLaunch.provider(named: provider)
+        let resolved = p.resolvedModel(model)
+        if p.scripted {
+            return "Model: Demo (scripted on this Mac; no frames are sent)."
+        }
+        let short = (resolved.split(separator: "/").last.map(String.init) ?? resolved).lowercased()
+        let label = short == "gpt-6.1-terra" ? "GPT-6.1 Terra (\(resolved))" : resolved
+        return "Model: \(label) via \(p.name)."
+    }
+
     /// Brain specs that send nothing anywhere: the offline safety checks, the
     /// scripted fakes, push to talk turned off, the loopback Whisper server and
     /// the speech models the brain runs itself (audio/local_speech.py).
@@ -74,16 +88,45 @@ public enum Disclosure {
     /// model the brain runs, a server at a loopback address). A vendor this
     /// list does not know is named by its own id, never left out.
     /// `baseURL`: a self-hosted vendor's address as the brain reads it.
+    /// The specs a brain spec stands for: the two halves of a split decider
+    /// (`split:<done-check spec>|<other spec>`, decide/split.py), else the
+    /// spec itself. Each half is a decider of its own and gets the screen.
+    public static func halves(_ spec: String?) -> [String] {
+        guard let raw = spec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return [] }
+        let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "split" else { return [raw] }
+        return parts[1].split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
     public static func recipient(spec: String?, baseURL: (String) -> String? = { _ in nil }) -> String? {
+        screenRecipient(spec: spec, baseURL: baseURL, screenLocal: true)
+    }
+
+    /// `recipient` for a job that gets the screen (the planner, the safety
+    /// check). `screenLocal`: the brain's `session.created.screen_local`. A
+    /// server the user runs counts as this Mac only when the brain says the
+    /// screen stays on it and the address the app knows, if any, is loopback:
+    /// the brain may read another address than the app (its own environment
+    /// or config file). Anything else, unknown or unreadable, is named.
+    public static func screenRecipient(spec: String?, baseURL: (String) -> String? = { _ in nil },
+                                       screenLocal: Bool?) -> String? {
         guard let raw = spec?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         if raw == unknownSpeechSpec { return "an unknown speech-to-text service" }
         let parts = raw.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
         let vendor = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
         let rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
         if offlineSpecs.contains(vendor) { return nil }
-        if vendor == "structured" { return recipient(spec: rest, baseURL: baseURL) }  // structured:<provider spec>
+        if vendor == "structured" {  // structured:<provider spec>
+            return screenRecipient(spec: rest, baseURL: baseURL, screenLocal: screenLocal)
+        }
         if vendor == "jev" || vendor == "typesafe", rest.lowercased().hasPrefix("openrouter:") { return "OpenRouter" }
-        if let label = selfHosted[vendor] { return remoteServer(baseURL: baseURL(vendor), label: label) }
+        if let label = selfHosted[vendor] {
+            if isOllamaCloud(rest) { return ollamaCloud(rest) }
+            if let named = remoteServer(baseURL: baseURL(vendor), label: label) { return named }
+            // No address here, or a loopback one: the brain's word decides.
+            return screenLocal == true ? nil : "the \(label) server set in the brain's config"
+        }
         guard let company = company(vendor: vendor) else { return vendor }
         if let routed = modelCompany(rest), routed != company { return "\(company) (\(routed) model)" }
         return company
@@ -105,21 +148,62 @@ public enum Disclosure {
     /// connected brain reported (`session.created`), named with `recipient`.
     /// A brain the app did not start can use other companies than the app's
     /// settings say (a key in the shell it was started from).
+    /// `screenSpecs`: the planner and safety check among `brainSpecs`, the
+    /// jobs that get the screen; a server of theirs counts as this Mac only
+    /// when the brain also reported `screenLocal` true (`screenRecipient`).
+    /// `brainURL`: where the brain itself runs, named with `brainRecipient`.
     public static func recipients(provider: String, model: String? = nil, liveProvider: String?, openAIKey: Bool,
                                   localBaseURL: String? = nil, voiceLocal: Bool = false,
                                   decider: String? = nil,
-                                  brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil }) -> [String] {
+                                  brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil },
+                                  screenSpecs: [String] = [], screenLocal: Bool? = nil,
+                                  brainURL: URL? = nil) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
         add(plannerName(provider: provider, model: model))
-        if BrainLaunch.provider(named: provider).vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
+        if BrainLaunch.provider(named: provider).vendor == "ollama" {
+            add(localModelRecipient(model: model, baseURL: localBaseURL))
+        }
         if !voiceLocal, let live = liveProvider, let vendor = live.split(separator: ":").first {
             add(company(vendor: String(vendor)))
         }
-        add(deciderCompany(decider))
+        halves(decider).forEach { add(deciderCompany($0)) }
         if openAIKey { add("OpenAI") }
-        brainSpecs.forEach { add(recipient(spec: $0, baseURL: baseURL)) }
+        brainSpecs.flatMap { halves($0) }.forEach { add(recipient(spec: $0, baseURL: baseURL)) }
+        // A split decider gets the screen in both halves: each is named, never "split".
+        screenSpecs.flatMap { halves($0) }.forEach { add(screenRecipient(spec: $0, baseURL: baseURL, screenLocal: screenLocal)) }
+        add(brainRecipient(brainURL))
         return out
+    }
+
+    /// The brain itself, when its address (Settings > Brain) is not on this
+    /// Mac: the screen, voice and app text go to that computer before any
+    /// model sees them, even when the model runs there too. The same words as
+    /// the Windows and Linux clients (`brain_recipient`). nil for a loopback
+    /// address; pass nil for one the app refuses to connect to.
+    public static func brainRecipient(_ url: URL?) -> String? {
+        guard let host = url?.host, !host.isEmpty, BrainLaunch.hostKind(host) != .loopback else { return nil }
+        return "the brain at \(host)"
+    }
+
+    /// An Ollama cloud model (`gemma4:cloud`, `qwen3-vl:235b-cloud`): the
+    /// Ollama server on this Mac passes its requests on to Ollama's servers,
+    /// whatever its address. The brain's rule (safety/egress.py `_ollama_cloud`).
+    public static func isOllamaCloud(_ model: String?) -> Bool {
+        let m = (model ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return m.hasSuffix(":cloud") || m.hasSuffix("-cloud")
+    }
+
+    /// How a cloud model is named: "Ollama's cloud (gemma4:cloud)".
+    static func ollamaCloud(_ model: String) -> String {
+        "Ollama's cloud (\(model.trimmingCharacters(in: .whitespacesAndNewlines)))"
+    }
+
+    /// Who the Local model sends to: Ollama's cloud for a cloud model, its
+    /// server when that is not on this Mac, else nil.
+    public static func localModelRecipient(model: String?, baseURL: String?) -> String? {
+        if let model, isOllamaCloud(model) { return ollamaCloud(model) }
+        return localServer(baseURL: baseURL)
     }
 
     /// A self-hosted server off this Mac ("the vLLM server at gpu-box.lan");
@@ -143,6 +227,7 @@ public enum Disclosure {
         switch vendor {
         case "gemini-decision", "gemini": return "Google"  // gemini:gemini-decision-2 too
         case "jev", "typesafe": return rest.hasPrefix("openrouter:") ? "OpenRouter" : "TypeSafe"
+        case "liquid": return "Liquid AI"
         case "structured":
             guard let inner = rest.split(separator: ":").first else { return nil }
             return inner.lowercased() == "openai" ? nil : company(vendor: String(inner))
@@ -220,17 +305,65 @@ public enum Disclosure {
         }
     }
 
+    /// Formats the provider/model destination for the whole-screen disclosure.
+    /// Keeps every recipient company named while surfacing the active model
+    /// when a non-scripted provider is passed.
+    public static func wholeScreenDestination(recipients: [String], provider: String? = nil, model: String? = nil) -> String {
+        guard !recipients.isEmpty else { return "" }
+        guard let provider else { return list(recipients) }
+        let p = BrainLaunch.provider(named: provider)
+        guard !p.scripted else { return list(recipients) }
+        let resolved = p.resolvedModel(model)
+        guard !resolved.isEmpty else { return list(recipients) }
+        let planner = plannerName(provider: provider, model: model)
+        var labeled = recipients
+        if let planner, let idx = labeled.firstIndex(of: planner) {
+            if let open = planner.firstIndex(of: "("), planner.hasSuffix(")") {
+                let prefix = planner[..<open].trimmingCharacters(in: .whitespaces)
+                let inner = planner[planner.index(after: open)..<planner.index(before: planner.endIndex)]
+                labeled[idx] = "\(prefix) (\(inner), \(resolved))"
+            } else {
+                labeled[idx] = "\(planner) (\(resolved))"
+            }
+        }
+        return list(labeled)
+    }
+
+    /// Explicit primary confirmation button label for the consent sheet and
+    /// onboarding share step.
+    public static func confirmButtonTitle(capture: CaptureMode) -> String {
+        switch capture {
+        case .screen: return "Share whole screen & keep going"
+        case .app: return "Share this app & keep going"
+        }
+    }
+
+    /// Secondary mode-switch button label on the consent sheet.
+    public static func switchModeButtonTitle(capture: CaptureMode) -> String {
+        switch capture {
+        case .screen: return "Use Private mode (one app only)"
+        case .app: return "Share whole screen instead"
+        }
+    }
+
+    /// Plain note shown when Private mode is selected so users know multi-app
+    /// tasks need whole-screen sharing.
+    public static let privateModeMultiAppNote =
+        "Private mode shares one app only — multi-app tasks need whole screen."
+
     /// The first-run screen, shown once before any frame is sent. With
     /// `voiceLocal`, speech becomes text on this Mac and the voice is not sent.
     /// With memory on (the default) it also says what memory sends.
-    public static func firstRun(recipients: [String], voiceLocal: Bool = false, memoryOn: Bool = false) -> String {
+    public static func firstRun(recipients: [String], voiceLocal: Bool = false, memoryOn: Bool = false,
+                                provider: String? = nil, model: String? = nil) -> String {
         guard !recipients.isEmpty else {
-            let base = "Freefall reads your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, on this Mac only, while it is running."
+            let base = "Freefall sees your whole screen — not just one page or window — on this Mac only so it can work across apps. It also reads the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, on this Mac only, while it is running."
             return memoryOn ? base + " " + memoryLocal : base
         }
+        let dest = wholeScreenDestination(recipients: recipients, provider: provider, model: model)
         let base = voiceLocal
-            ? "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, to \(list(recipients)), while it is running. Your voice stays on this Mac."
-            : "Freefall sends your screen, plus the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, to \(list(recipients)), while it is running."
+            ? "Freefall sees your whole screen — not just one page or window — and sends screenshots to \(dest) so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, while it is running. Your voice stays on this Mac."
+            : "Freefall sees your whole screen — not just one page or window — and sends screenshots to \(dest) so it can work across apps. It also sends the text and controls of the app you ask Freefall to use, even when another window covers it, and your voice, while it is running."
         return memoryOn ? base + " " + memorySent : base
     }
 
@@ -245,7 +378,9 @@ public enum Disclosure {
     /// named as in `recipients`; for the Local model, its server when that is
     /// not on this Mac. nil: they stay on this Mac.
     public static func notesRecipient(provider: String, model: String?, localBaseURL: String?) -> String? {
-        if BrainLaunch.provider(named: provider).vendor == "ollama" { return localServer(baseURL: localBaseURL) }
+        if BrainLaunch.provider(named: provider).vendor == "ollama" {
+            return localModelRecipient(model: model, baseURL: localBaseURL)
+        }
         return plannerName(provider: provider, model: model)
     }
 
@@ -272,7 +407,7 @@ public enum Disclosure {
         firstRun(recipients: recipients(provider: provider, model: model, liveProvider: liveOn ? liveProvider : nil,
                                         openAIKey: openAIKey, localBaseURL: localBaseURL, voiceLocal: voiceLocal,
                                         decider: decider),
-                 voiceLocal: voiceLocal, memoryOn: memoryOn)
+                 voiceLocal: voiceLocal, memoryOn: memoryOn, provider: provider, model: model)
     }
 
     /// What the user agreed to: the set of companies named in the disclosure
@@ -340,8 +475,10 @@ public enum Disclosure {
         new.isEmpty ? nil : "New since you last agreed: \(list(new))."
     }
 
-    /// The line under it, next to the Private mode link.
-    public static let privateModeHint = "Private mode sends only the windows of one app you pick."
+    /// The line under it, next to the Private mode switch: plain disclosure of
+    /// full-screen default with a live indicator and Private mode as opt-in.
+    public static let privateModeHint =
+        "Full screen is shared by default with a live menu-bar indicator. Private mode (opt-in) sends only the windows of one app you pick — multi-app tasks need full screen."
 
     /// Only the voice leaves this Mac: the brain reported that frames and app
     /// text do not (`session.created.screen_local`), and the one name listed is
@@ -355,7 +492,7 @@ public enum Disclosure {
     }
 
     /// The menu-bar line. While Freefall works on something (a task, push to
-    /// talk, Live): "Screen → OpenAI", "Safari → OpenAI, Google". While idle
+    /// talk, Live): "Whole screen → OpenAI", "Safari → OpenAI, Google". While idle
     /// frames stay with the brain on this Mac until you ask: "Shared with
     /// OpenAI when you ask". `voiceOnly` (`onlyVoiceLeaves`): "Voice → OpenAI".
     public static func menuBarTitle(capture: CaptureMode, targetApp: String?, recipients: [String], active: Bool = true,
@@ -367,7 +504,7 @@ public enum Disclosure {
             return active ? "Voice → \(recipients.joined(separator: ", "))" : "Voice shared with \(list(recipients)) when you talk"
         }
         guard active else { return "Shared with \(list(recipients)) when you ask" }
-        return "\(capture == .screen ? "Screen" : app ?? "") → \(recipients.joined(separator: ", "))"
+        return "\(capture == .screen ? "Whole screen" : app ?? "") → \(recipients.joined(separator: ", "))"
     }
 
     /// The indicator sentence (tooltip, popover, Settings): what is sent, and
@@ -377,17 +514,17 @@ public enum Disclosure {
         let stays = voiceLocal ? voiceStays : ""
         switch capture {
         case .screen:
-            if recipients.isEmpty { return "Your screen, voice and app text stay on this Mac" }
+            if recipients.isEmpty { return "Your whole screen, voice and app text stay on this Mac" }
             if voiceOnly {
                 return active ? "Sending your voice to \(list(recipients)); your screen and app text stay on this Mac"
                     : "Your voice is shared with \(list(recipients)) when you talk; your screen and app text stay on this Mac"
             }
             if voiceLocal {
-                return active ? "Sending your screen and app text to \(list(recipients))\(stays)"
-                    : "Shared with \(list(recipients)) when you ask: your screen and app text\(stays)"
+                return active ? "Freefall is sharing your whole screen and app text with \(list(recipients))\(stays)"
+                    : "Shared with \(list(recipients)) when you ask: your whole screen and app text\(stays)"
             }
-            return active ? "Sending your screen, voice and app text to \(list(recipients))"
-                : "Shared with \(list(recipients)) when you ask: your screen, voice and app text"
+            return active ? "Freefall is sharing your whole screen, voice and app text with \(list(recipients))"
+                : "Shared with \(list(recipients)) when you ask: your whole screen, voice and app text"
         case .app:
             guard let app = targetApp, !app.isEmpty else { return "Private mode: pick an app to share in Settings" }
             if recipients.isEmpty { return "Private: only \(app), and it stays on this Mac" }

@@ -1,6 +1,10 @@
 //! Input. Background mode: window messages posted to the bound target only
 //! (the window under the point, or the target's focused window), checked
-//! against the target's pid and start time; the pointer never moves.
+//! against the target's pid and start time; the pointer never moves. A plain
+//! text line that did not reach a document of a target behind another window
+//! is written to that same control with a non-activating `EM_REPLACESEL`
+//! message instead (public #3454), never activating the foreground window and
+//! never into a password field.
 //! Drive mode: SendInput records tagged with EVENT_TAG in dwExtraInfo,
 //! refused while the user holds a modifier (keys the agent holds aside), kept
 //! on the target's window in Private mode; what the agent holds is tracked
@@ -9,7 +13,7 @@
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::Input;
+use freefall_client_core::backend::{Input, TypedCheck};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
@@ -27,16 +31,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow,
-    IsWindowVisible, PostMessageW, RealGetWindowClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    EnumChildWindows, GA_PARENT, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow, IsWindowVisible, PostMessageW, RealGetWindowClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_NULL, WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 use windows::core::{BOOL, Interface};
 
 use super::{monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
+use crate::layout::{self, FrameLayouts};
 use crate::winlist;
 
 const MAX_ANCESTOR_DEPTH: usize = 40;
@@ -60,6 +66,11 @@ pub struct WinInput {
     /// When the last drive batch was a Start-key line (`keys::is_start_key`);
     /// any later batch that is not only pauses clears it.
     start_key_at: Option<Instant>,
+    /// The read-back of the text the last post typed (`Input::take_typed_check`).
+    typed_check: Option<TypedCheck>,
+    /// Full-screen Drive: the windows on screen when each mapped frame went
+    /// out (`Input::frame_sent`, `Input::check_frame`).
+    frame_layouts: FrameLayouts,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -69,6 +80,12 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
 /// The window is the bound instance's (same pid, same start time).
 fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
+}
+
+/// The bound instance owns the foreground window.
+fn in_front(target: TargetBinding) -> bool {
+    // SAFETY: GetForegroundWindow takes no arguments; the result is checked.
+    owned_by(unsafe { GetForegroundWindow() }, target)
 }
 
 fn class_name(h: HWND) -> String {
@@ -149,6 +166,62 @@ unsafe extern "system" fn collect_child(h: HWND, lparam: LPARAM) -> BOOL {
     let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
     out.push(h);
     BOOL(1)
+}
+
+/// The windows on screen now, for the full-screen Drive check that a pointer
+/// line still lands where it did on its frame (`layout`). Win32 reads only:
+/// EnumWindows, EnumChildWindows, IsWindowVisible, GetAncestor, GetWindowRect
+/// and window styles never send a message to the window's thread, so a hung
+/// app cannot stall it, and no UI Automation call is made.
+fn layout_now() -> layout::Layout {
+    let mut tops = Vec::new();
+    let mut children = Vec::new();
+    for raw in probe::raw_windows().into_iter().filter(|w| w.on_screen()) {
+        let h = probe::hwnd(raw.hwnd);
+        // SAFETY: a plain style read; a stale handle gives 0.
+        let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+        let click_through = ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 != 0;
+        tops.push(layout::Win {
+            hwnd: raw.hwnd,
+            parent: 0,
+            pid: raw.pid,
+            rect: raw.bounds,
+            click_through,
+        });
+        if click_through || children.len() > layout::MAX_CHILDREN {
+            continue;
+        }
+        let mut hwnds: Vec<HWND> = Vec::new();
+        // SAFETY: the callback pushes into hwnds, which outlives the call.
+        let _ = unsafe {
+            EnumChildWindows(
+                Some(h),
+                Some(collect_child),
+                LPARAM(&mut hwnds as *mut Vec<HWND> as isize),
+            )
+        };
+        for c in hwnds {
+            // SAFETY: read-only queries; a stale handle fails harmlessly and
+            // is left out (not visible, or no rect).
+            let (visible, parent, rect) = unsafe {
+                let mut r = RECT::default();
+                let rect = GetWindowRect(c, &mut r)
+                    .is_ok()
+                    .then_some([r.left, r.top, r.right, r.bottom]);
+                (IsWindowVisible(c).as_bool(), GetAncestor(c, GA_PARENT), rect)
+            };
+            if let (true, Some(rect)) = (visible, rect) {
+                children.push(layout::Win {
+                    hwnd: c.0 as isize,
+                    parent: parent.0 as isize,
+                    pid: probe::pid_of(c),
+                    rect,
+                    click_through: false,
+                });
+            }
+        }
+    }
+    layout::Layout::new(tops, children)
 }
 
 /// The target's child windows for the key target. The password state is read
@@ -332,6 +405,8 @@ enum TextSource {
 struct Readback {
     hwnd: HWND,
     element: IUIAutomationElement,
+    /// UI Automation control type of `element`, read before typing.
+    control_type: i32,
     source: TextSource,
     before: background::FieldSnapshot,
 }
@@ -422,7 +497,7 @@ impl Readback {
         .0 != 0
     }
 
-    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
+    fn read_snapshot(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<background::FieldSnapshot> {
         // SAFETY: plain validity/ownership/privacy checks before reading.
         unsafe {
             if !IsWindow(Some(self.hwnd)).as_bool() || !owned_by(self.hwnd, target) || is_password_style(self.hwnd) {
@@ -444,10 +519,16 @@ impl Readback {
                         .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                 }
                 .ok()?;
-                read_text_pattern(&tp).map(|(text, _)| text)
+                read_text_pattern(&tp).map(|(text, selection)| background::FieldSnapshot { text, selection })
             }
-            TextSource::ValuePattern => read_value_pattern(&self.element),
+            TextSource::ValuePattern => {
+                read_value_pattern(&self.element).map(|text| background::FieldSnapshot { text, selection: None })
+            }
         }
+    }
+
+    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
+        self.read_snapshot(uia, target).map(|s| s.text)
     }
 }
 
@@ -479,34 +560,40 @@ impl WinInput {
         self.uia.as_ref()
     }
 
-    fn begin_readback(&mut self, h: HWND, target: TargetBinding) -> Option<Readback> {
+    /// The key target's text before typing, or why it cannot be read back
+    /// (`background::PASSWORD` for a password field, else an
+    /// `observed.unverified` code).
+    fn begin_readback(&mut self, h: HWND, target: TargetBinding) -> Result<Readback, &'static str> {
+        use background::unverified::{NO_UIA, OTHER_PROCESS, READ_FAILED};
         if is_password_style(h) {
-            return None;
+            return Err(background::PASSWORD);
         }
-        let uia = self.uia()?;
+        let uia = self.uia().ok_or(NO_UIA)?;
         // SAFETY: read-only UIA queries; password fields and other processes are refused.
-        let el = unsafe { uia.ElementFromHandle(h) }.ok()?;
-        let pid = unsafe { el.CurrentProcessId() }.ok()? as u32;
+        let el = unsafe { uia.ElementFromHandle(h) }.map_err(|_| READ_FAILED)?;
+        let pid = unsafe { el.CurrentProcessId() }.map_err(|_| READ_FAILED)? as u32;
         if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-            return None;
+            return Err(OTHER_PROCESS);
         }
-        let control_type = unsafe { el.CurrentControlType() }.ok()?.0;
-        if !background::reads_back_control(control_type) || is_password_or_under(uia, &el, pid) {
-            return None;
+        let control_type = unsafe { el.CurrentControlType() }.map_err(|_| READ_FAILED)?.0;
+        if let Some(why) = background::readback_refusal(control_type, is_password_or_under(uia, &el, pid)) {
+            return Err(why);
         }
         if let Ok(tp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
-            let (text, selection) = read_text_pattern(&tp)?;
-            return Some(Readback {
+            let (text, selection) = read_text_pattern(&tp).ok_or(READ_FAILED)?;
+            return Ok(Readback {
                 hwnd: h,
                 element: el,
+                control_type,
                 source: TextSource::TextPattern,
                 before: background::FieldSnapshot { text, selection },
             });
         }
-        let text = read_value_pattern(&el)?;
-        Some(Readback {
+        let text = read_value_pattern(&el).ok_or(READ_FAILED)?;
+        Ok(Readback {
             hwnd: h,
             element: el,
+            control_type,
             source: TextSource::ValuePattern,
             before: background::FieldSnapshot { text, selection: None },
         })
@@ -529,6 +616,86 @@ impl WinInput {
         Ok(*focus.insert(probe::hwnd(chosen.hwnd())))
     }
 
+    /// The posted line `text` did not reach `rb`'s control, a document of a
+    /// target behind another window (`background::replace_sel_fallback`): write
+    /// it to that same control with a non-activating `EM_REPLACESEL` message
+    /// (public #3454). The control is the one the posted line went to
+    /// (`key_target`, with its password and ambiguity rules), never one picked
+    /// by size. Its password and read-only state are checked again right before
+    /// the write, failing closed: a password field, a read-only field, or one
+    /// whose state cannot be read is never written here. `Ok(None)`: no write
+    /// started, and the posted line's error stands. The same control is read
+    /// back after the write.
+    fn write_replace_sel(
+        uia: &IUIAutomation,
+        rb: &Readback,
+        text: &str,
+        target: TargetBinding,
+    ) -> Result<Option<TypedCheck>, String> {
+        let h = rb.hwnd;
+        // SAFETY: read-only Win32/UIA checks run before one EM_REPLACESEL
+        // message to the verified non-password text control of the bound
+        // target; `wide` outlives `SendMessageTimeoutW`.
+        unsafe {
+            // A hung app answers no UIA call: its password state is unknown.
+            if !IsWindow(Some(h)).as_bool() || !IsWindowEnabled(h).as_bool() || IsHungAppWindow(h).as_bool() {
+                return Ok(None);
+            }
+            let el = &rb.element;
+            let pid = el.CurrentProcessId().ok().map(|p| p as u32);
+            let same_instance = owned_by(h, target)
+                && pid == Some(target.pid)
+                && probe::start_time(target.pid) == Some(target.start_time);
+            let password = is_password_style(h)
+                || uia_holds_password(Some(uia), h)
+                || pid.is_none_or(|p| is_password_or_under(uia, el, p));
+            let control_type = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let text_control = is_text_control(h);
+            // EM_REPLACESEL can bypass ES_READONLY on RichEdit controls, so
+            // check both the Win32 style bit and UIA ValuePattern.IsReadOnly
+            // (failing closed whenever read-only cannot be read).
+            let uia_read_only = el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentIsReadOnly())
+                .map(|b| b.as_bool())
+                .unwrap_or(true);
+            let read_only = (edit_style(h) & winlist::ES_READONLY) != 0 || uia_read_only;
+            let field = background::ReplaceSelField {
+                control_type,
+                text_control,
+                password,
+                read_only,
+                same_instance,
+            };
+            if background::replace_sel_refusal(&field).is_some() {
+                return Ok(None);
+            }
+            let Some(wide) = background::replace_sel_utf16(text) else {
+                return Ok(None);
+            };
+            let Some(before) = rb.read_snapshot(uia, target) else {
+                return Ok(None);
+            };
+            let mut result = 0usize;
+            let sent = SendMessageTimeoutW(
+                h,
+                background::EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(wide.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                background::SETTLE_TIMEOUT_MS,
+                Some(&mut result),
+            );
+            if sent.0 == 0 {
+                return Err("type_not_delivered: could not write the target control; \
+                     look at a new screenshot before typing it again"
+                    .to_string());
+            }
+            let observed = rb.read_after(uia, target);
+            background::replace_sel_check(&before, text, observed.as_deref()).map(Some)
+        }
+    }
+
     fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
         let msgs = background::messages(events)?;
         let expected = background::readback_target(events);
@@ -545,9 +712,15 @@ impl WinInput {
         // core's `clicked` where it was, so the key target stays too.
         let mut clicked_now: Option<isize> = None;
 
+        // A line whose read-back cannot start is unverified (public #3454),
+        // except on a password field, which is never read.
+        let mut typed_check = None;
         if has_unicode && expected.is_some() {
             let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true)?;
-            readback = self.begin_readback(h, target);
+            match self.begin_readback(h, target) {
+                Ok(rb) => readback = Some(rb),
+                Err(why) => typed_check = background::check_without_readback(why),
+            }
         }
 
         for m in msgs {
@@ -614,14 +787,29 @@ impl WinInput {
             self.last_clicked = Some((target, h));
         }
         if let (Some(expected), Some(rb), Some(uia)) = (expected.as_deref(), readback, self.uia.as_ref()) {
-            background::verify_typed(
+            let posted = background::verify_typed(
                 &rb.before,
                 expected,
                 &mut || rb.read_after(uia, target),
                 &mut || rb.thread_answers(),
                 &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
-            )?;
+            );
+            typed_check = Some(match posted {
+                // Nothing arrived at a document behind another window: write
+                // to that same control with EM_REPLACESEL instead (public #3454).
+                Err(e)
+                    if e == background::NOT_DELIVERED
+                        && background::replace_sel_fallback(in_front(target), rb.control_type) =>
+                {
+                    match Self::write_replace_sel(uia, &rb, expected, target)? {
+                        Some(check) => check,
+                        None => return Err(e),
+                    }
+                }
+                posted => posted?,
+            });
         }
+        self.typed_check = typed_check;
         Ok("pid-events")
     }
 }
@@ -781,6 +969,7 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        self.typed_check = None;
         match mode {
             Mode::Background => {
                 self.start_key_at = None;
@@ -789,6 +978,10 @@ impl Input for WinInput {
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }
+    }
+
+    fn take_typed_check(&mut self) -> Option<TypedCheck> {
+        self.typed_check.take()
     }
 
     fn held(&self) -> Vec<String> {
@@ -801,6 +994,15 @@ impl Input for WinInput {
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_with(keys::let_go_records)
+    }
+
+    fn frame_sent(&mut self, seq: u32, oldest_kept: u32) {
+        self.frame_layouts.sent(seq, oldest_kept, layout_now());
+    }
+
+    fn check_frame(&mut self, seq: u32, events: &[PlannedEvent]) -> Result<(), String> {
+        let dragging = self.held.names().iter().any(|n| n.starts_with("mouse_"));
+        self.frame_layouts.check(seq, events, dragging, layout_now)
     }
 }
 

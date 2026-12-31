@@ -359,7 +359,13 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
         return cmd
     toks = tokens(rest)
     if isinstance(toks, Bad):
-        return bad(toks.reason)
+        body = rest.lstrip(":").strip()
+        if verb != "answer" or prose_ok or not body or body[0] in "\"'#0123456789":
+            return bad(toks.reason)
+        first_token = _TOKEN.match(body, _SEP.match(body).end())
+        if first_token and _number(first_token.group()) is not None:
+            return bad(toks.reason)
+        toks = [body]  # Let the plain answer path below quote contractions like "don't".
     if verb == "answer" and toks and toks[0].startswith(":"):
         toks[0] = toks[0][1:]
         if not toks[0]:
@@ -612,7 +618,7 @@ def to_frame(cmd, width: int, height: int):
             # A tiny frame (1x1, say) or tiny moves: the stroke would be a dot.
             return Rejected(cmd.as_written, f"{cmd.verb} needs a path longer than one pixel", cmd.index)
         a["moves"] = moves
-    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.source or cmd.raw)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.source or cmd.raw, comment=cmd.comment)
     out.raw = format_line(out)
     return out
 

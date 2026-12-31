@@ -263,6 +263,43 @@ public struct AXQuery: Codable, Equatable, Sendable {
     public var app: String?
     /// True: answer with window rects only, no element walk.
     public var windows_only: Bool?
+    /// `ax.hit`: a hit test at [x, y], pixels of frame `frame_seq`, in the
+    /// app commands go to; the answer's `hit`, no elements.
+    public var point: [Int]?
+    public var frame_seq: UInt32?
+    /// `ax.focus`: read the keyboard focus of the app keys go to after
+    /// command `after_cmd` finished; the answer's `focus`, no elements.
+    public var focus: Bool?
+    public var after_cmd: String?
+    /// Search the app's full accessibility tree past the 150-row table cap for
+    /// visible controls matching `name`; answered with numbered `elements` and
+    /// their registered `table` id.
+    public var name: String?
+}
+
+/// The answer to an `ax.query` with `focus` (capability `ax.focus`): the
+/// focused element of the app keys go to, read after `after_cmd` finished.
+/// Never a value; a password field is role AXSecureTextField, `secure` true.
+public struct AXFocusRead: Codable, Equatable, Sendable {
+    public var role: String
+    public var title: String
+    public var context: String?
+    public var after_cmd: String
+    public var bundle: String?
+    public var keys_bundle: String?
+    public var secure: Bool?
+    public var standard_no_default: Bool?
+    public init(role: String, title: String, context: String? = nil, after_cmd: String, bundle: String? = nil,
+                keys_bundle: String? = nil, secure: Bool? = nil, standard_no_default: Bool? = nil) {
+        self.role = role
+        self.title = title
+        self.context = context
+        self.after_cmd = after_cmd
+        self.bundle = bundle
+        self.keys_bundle = keys_bundle
+        self.secure = secure
+        self.standard_no_default = standard_no_default
+    }
 }
 
 /// One actionable element, frame in screenshot pixels of the latest frame.
@@ -289,11 +326,26 @@ public struct AXElementInfo: Codable, Equatable, Sendable {
     public var dialog: String?
     /// The open menu, popover, sheet or dialog it sits in (`ElementContext.layer`), on top of the app.
     public var layer: String?
+    /// true for a suggestion of a field's list in an open layer (a page
+    /// combo box's "Where from?" list): static text that takes AXPress, right
+    /// under a list. Omitted otherwise.
+    public var suggestion: Bool?
+    /// Focused browser bar or a hit on its canvas. No query or fragment.
+    public var page_url: String?
+    public var page_title: String?
+    public var page_rect: [Int]?
+    /// Only on the focused editor. A missing dirty flag means unknown.
+    public var editor_file: String?
+    public var editor_dirty: Bool?
+    /// Finder preference read for its focused window. Absent when unknown.
+    public var finder_shows_hidden: Bool?
     public init(role: String, title: String? = nil, label: String? = nil, placeholder: String? = nil, id: String? = nil, value: String? = nil,
                 x: Int, y: Int, w: Int, h: Int, n: Int? = nil, enabled: Bool? = nil,
-                help: String? = nil, ancestor: String? = nil, dialog: String? = nil, layer: String? = nil) {
+                help: String? = nil, ancestor: String? = nil, dialog: String? = nil, layer: String? = nil,
+                suggestion: Bool? = nil) {
         self.n = n
         self.layer = layer
+        self.suggestion = suggestion
         self.enabled = enabled
         self.help = help
         self.ancestor = ancestor
@@ -323,14 +375,26 @@ public struct AXResult: Codable, Equatable, Sendable {
     /// something in front of the app: its windows on every layer, alerts and
     /// system prompts; not the menu bar, the clock, the Dock or notifications.
     public var covers: [[Int]]?
+    /// The answer to a query with `point`: what the hit test found there,
+    /// as a table row lists it; nil when another app's window is in front.
+    public var hit: AXElementInfo?
+    /// The answer to a query with `focus`; nil when the client had not
+    /// finished `after_cmd`, could not read focus or two reads disagreed.
+    public var focus: AXFocusRead?
+    /// The answer to a query with `name`: the element table id registered for
+    /// the returned `elements` so `press #N` can act on them.
+    public var table: String?
     public init(queryID: String, app: String?, elements: [AXElementInfo], windows: [[Int]]? = nil, frame: [Int]? = nil,
-                covers: [[Int]]? = nil) {
+                covers: [[Int]]? = nil, hit: AXElementInfo? = nil, focus: AXFocusRead? = nil, table: String? = nil) {
+        self.focus = focus
+        self.table = table
         query_id = queryID
         self.app = app
         self.elements = elements
         self.windows = windows
         self.frame = frame
         self.covers = covers
+        self.hit = hit
     }
 }
 
@@ -349,9 +413,18 @@ public struct AXElements: Codable, Equatable, Sendable {
     public var elements: [AXElementInfo]?
     public var truncated: Bool?
     public var unchanged: Bool?
+    /// When the read behind these elements finished (session clock, as a
+    /// frame's `captured`). The read runs after its frame is sent, so the
+    /// app can have moved on: the brain pairs the table with a frame
+    /// captured at or after this time. Sent with elements only.
+    public var read_t: Double?
+    /// Top-level menu bar titles of the listed app (e.g. File, Edit, View,
+    /// Format, Window, Help). Sent with elements; an unchanged table keeps them.
+    public var menu_bar: [String]?
     public init(
         table: String, frameSeq: UInt32, frame: [Int], elements: [AXElementInfo]?, truncated: Bool? = nil,
-        unchanged: Bool? = nil, app: String? = nil, covered: [Int]? = nil
+        unchanged: Bool? = nil, app: String? = nil, covered: [Int]? = nil, readT: Double? = nil,
+        menuBar: [String]? = nil
     ) {
         self.table = table
         frame_seq = frameSeq
@@ -361,6 +434,8 @@ public struct AXElements: Codable, Equatable, Sendable {
         self.elements = elements
         self.truncated = truncated
         self.unchanged = unchanged
+        read_t = readT
+        menu_bar = menuBar
     }
 }
 
@@ -470,6 +545,11 @@ public struct ClientState: Codable, Equatable, Sendable {
         /// `focus.bundle`): a read from the app in front before a switch never
         /// counts for the app in front now.
         public var bundle: String?
+        /// The focused element is the app's own chrome, not page content: the
+        /// walk up its parents reached the window without meeting an
+        /// AXWebArea (a page cannot put a field outside its web area). nil
+        /// when the walk could not tell (too deep, or it stopped early).
+        public var chrome: Bool? = nil
     }
     public var held: [String]
     public var frontmost_app: String?
@@ -489,14 +569,20 @@ public struct ClientState: Codable, Equatable, Sendable {
     /// (closed, minimised, on another Space, not running), so there is
     /// nothing to send. Absent otherwise.
     public var shared_app_hidden: Bool? = nil
+    /// True while frames go out from a page that shows its content to no
+    /// Accessibility reader (a lifted Mail hold): the planner works from the
+    /// pixels. Absent otherwise.
+    public var page_unreadable: Bool? = nil
     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
-                focusContext: String? = nil, focusAfterCmd: String? = nil, focusBundle: String? = nil) {
+                focusContext: String? = nil, focusAfterCmd: String? = nil, focusBundle: String? = nil,
+                focusChrome: Bool? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
         let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         self.ax_focus = axFocus.map {
-            Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd, bundle: focusBundle)
+            Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd, bundle: focusBundle,
+                  chrome: focusChrome)
         }
     }
 }
@@ -603,6 +689,25 @@ public struct WireCommand: Codable, Equatable, Sendable {
     }
     public var cmd_id: String
     public var line: String
+    /// The focused element the gate judged this line on (a focus read on
+    /// demand): right before the keys the client reads focus again and
+    /// refuses with `stale_target` when it is another element.
+    public struct ExpectFocus: Codable, Equatable, Sendable {
+        public var role: String
+        public var title: String
+        /// The frame seq of the element table the gate judged this line on,
+        /// when the brain fetched it after the focus read (the read's sheet,
+        /// dialog or window was not in the line's own table). Only then does
+        /// the client check focus from the read on; without it, or when that
+        /// frame is older than the read, from the line's frame as before.
+        public var table_seq: UInt32?
+        public init(role: String, title: String, table_seq: UInt32? = nil) {
+            self.role = role
+            self.title = title
+            self.table_seq = table_seq
+        }
+    }
+    public var expect_focus: ExpectFocus?
     public var target: Target?
     public var mode: String?
     public var image: Picture?
@@ -616,11 +721,16 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// The user said yes to this line. The client types into a password
     /// field only with it (`secure_field` otherwise).
     public var confirmed: Bool?
+    public var local_menu: Bool? = nil
     /// The task whose Drive grant this line runs under (mode drive in Background).
     public var task_id: String? = nil
     /// Background `open` of an app or folder only: bring it forward. The
     /// brain sets it on the one line of an open-only task (docs/PROTOCOL.md).
     public var activate: Bool?
+    /// `press #N` only: the task asks to complete or uncomplete a to-do, so
+    /// a press on a reminder's row may change its done state. Without it the
+    /// client selects such a row instead (docs/PROTOCOL.md).
+    public var toggle: Bool? = nil
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
                 axOnly: Bool? = nil, confirmed: Bool? = nil, activate: Bool? = nil) {
         self.cmd_id = cmdID
@@ -842,19 +952,22 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
 }
 
 public enum Freefall {
-    public static let version = "0.3.2"
-    public static let clientName = "Freefall.app/0.3"
+    public static let version = "0.6.0"
+    public static let clientName = "Freefall.app/0.6"
     /// Value put in kCGEventSourceUserData on every event Freefall posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.
     public static let eventTag: Int64 = 0x05C7_D1FE
     public static let defaultBrainURL = "ws://127.0.0.1:8765/v1/session"
-    /// Freefall speaks back: spoken replies and Live's voice. Off in v0.4.0:
+    /// Freefall speaks back: spoken replies and Live's voice. Off in v0.6.0:
     /// answers are written on screen only. With it off the client never
     /// claims voice.out, never asks Live for its voice, and makes no speaker
     /// (no SystemSpeech, OpenAISpeech or VoicePlayer).
     public static let voiceOutput = false
     /// `focus.bundle`: every `ax_focus` names the app it was read in.
-    public static let capabilities = ["ax.query", "ax.elements", "live", "focus.bundle"] + (voiceOutput ? ["voice.out"] : [])
+    /// `ax.hit`: an `ax.query` with a point gets a hit test there.
+    /// `ax.focus`: an `ax.query` with `focus` gets the focus read after its `after_cmd`.
+    /// `ax.ocr`: an `ax.query` with `name` falls back to local on-device Vision OCR when AX finds 0 matches.
+    public static let capabilities = ["ax.query", "ax.elements", "ax.hit", "live", "focus.bundle", "ax.focus", "ax.ocr"] + (voiceOutput ? ["voice.out"] : [])
     /// Instant commands that need no model or key (src/freefall/instant.py).
     public static let instantExamples = ["scroll down", "next tab", "zoom in", "open Safari", "again"]
 }

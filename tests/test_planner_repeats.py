@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from freefall.commands import MAX_STROKE_POINTS
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
@@ -15,12 +16,13 @@ from test_brain import _clicks, _live, _screen_moves_after_each_action
 def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
     brain, provider, backend, _ = _live('click 746 519\ndone "opened"\n', max_turns=limit)
     result = asyncio.run(brain.run("open the video"))
-    assert result.status == "stuck" and result.turns == 3
-    assert _clicks(backend) == 2 and len(provider.calls) == 3
+    # The click changed nothing, so done was refused before the verifier
+    # (public #624); the second done with no change ends the task as not
+    # done (public #1297), before a third copy.
+    assert result.status == "no_effect" and result.turns == 2
+    assert _clicks(backend) == 2 and len(provider.calls) == 2
     assert "click 746 519" in result.error
-    feedback = provider.calls[2]["messages"][1].content
-    # The click changed nothing, so done was refused before the verifier (public #624).
-    assert "changed nothing on screen" in feedback and "exactly the same actions" in feedback
+    assert "changed nothing on screen" in provider.calls[1]["messages"][1].content
 
 
 def test_a_failed_verifier_check_does_not_reset_repeated_actions():
@@ -36,11 +38,11 @@ def test_a_failed_verifier_check_does_not_reset_repeated_actions():
 
 
 def test_shorter_third_attempt_reports_only_the_skipped_prefix():
-    pair = "click 1 1\nclick 20 20\n"
-    brain, _, backend, _ = _live([pair, pair, "click 1 1\n"])
+    pair = "click 11 11\nclick 20 20\n"
+    brain, _, backend, _ = _live([pair, pair, "click 11 11\n"])
     result = asyncio.run(brain.run("select"))
     assert result.status == "stuck" and _clicks(backend) == 4
-    assert "third attempt" in result.error and "click 1 1" in result.error and "click 20 20" not in result.error
+    assert "third attempt" in result.error and "click 11 11" in result.error and "click 20 20" not in result.error
 
 
 def test_a_repeated_done_batch_is_stuck_even_when_the_screen_moves():
@@ -91,9 +93,9 @@ def test_a_failed_done_check_does_not_settle_twice():
 @pytest.mark.parametrize("verb", ["type", "write"])
 def test_stuck_error_omits_typed_text(verb):
     # Regression suggested by @5aranx in #274. Keep comparison on the original lines.
-    brain, _, _, _ = _live(f'click 1 1\n{verb} "sample message"\n')
+    brain, _, _, _ = _live(f'click 11 11\n{verb} "sample message"\n')
     result = asyncio.run(brain.run("fill the box"))
-    assert result.status == "stuck" and "click 1 1" in result.error
+    assert result.status == "stuck" and "click 11 11" in result.error
     assert "type [redacted]" in result.error and "sample message" not in result.error
 
 
@@ -101,6 +103,53 @@ def test_different_text_after_two_attempts_is_still_a_new_action():
     brain, _, backend, _ = _live(['type "one"\n', 'type "one"\n', 'type "two"\n'], max_turns=3)
     asyncio.run(brain.run("fill the box"))
     assert [e.text for e in backend.posted if e.kind == "unicode"] == ["one", "one", "two"]
+
+
+def _strokes(starts):
+    # Thin strokes can leave the screen change count flat (public #3577). All
+    # end at the same point, so only the start point tells them apart.
+    return [f"move {x} 100\nhold mouse left\nmove 150 105\nmove 160 100\nrelease mouse\n" for x in starts]
+
+
+def _presses(backend):
+    return sum(e.kind == "mouse_down" for e in backend.posted)
+
+
+@pytest.mark.parametrize("starts", [[100, 120, 140], [100, 100, 120]])
+def test_mouse_strokes_started_at_another_point_are_not_a_repeat(starts):
+    # Public #3577: the third stroke was skipped as a third copy of
+    # `hold mouse left`, and recover.py skipped it as a line that changed nothing.
+    brain, _, backend, _ = _live(_strokes(starts), max_turns=3)
+    result = asyncio.run(brain.run("draw curves on the canvas"))
+    assert result.status == "max_turns" and result.turns == 3, result
+    assert _presses(backend) == 3
+    assert sum(e.kind == "mouse_drag" for e in backend.posted) == 6
+
+
+def test_a_mouse_stroke_started_at_the_same_point_a_third_time_is_still_skipped():
+    brain, _, backend, _ = _live(_strokes([100, 100, 100]), max_turns=3)
+    result = asyncio.run(brain.run("draw curves on the canvas"))
+    assert result.status == "stuck" and result.turns == 3, result
+    assert _presses(backend) == 2 and "hold mouse left" in result.error
+
+
+@pytest.mark.parametrize("bare_retry", [False, True])
+def test_a_move_skipped_past_the_stroke_limit_does_not_change_the_press_point(bare_retry):
+    # The path ends where it started. The skipped move must not change the
+    # posted point. A capped turn also invalidates the planned point, so a
+    # bare hold is refused and must not count toward the repeat limit.
+    path = "move 110 105\nmove 100 100\n" * (MAX_STROKE_POINTS // 2)
+    stroke = "hold mouse left\n" + path + "move 200 100\nrelease mouse\n"
+    start = "move 100 100\n" + stroke
+    brain, _, backend, _ = _live([start, stroke if bare_retry else start, start], max_turns=3)
+    result = asyncio.run(brain.run("draw a closed path"))
+    assert any(t.extra.get("hold_needs_point") for t in result.timings) == bare_retry
+    assert _presses(backend) == 2, result
+    assert sum(e.kind == "mouse_drag" for e in backend.posted) == 2 * MAX_STROKE_POINTS
+    if bare_retry:
+        assert brain._posted_pointer == (100, 100)
+    else:
+        assert result.status == "stuck", result
 
 
 @pytest.mark.parametrize("rest", ["", 'click 30 10\ndone "selected"\n'])
@@ -123,11 +172,11 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
 
         s.emit, s.request = emit, request
         try:
-            click = "click 1 1\n"
+            click = "click 11 11\n"
             brain = s.brain(model=FakeProvider(script=[click, click, click + rest]))
             result = await brain.run("select the button")
             assert result.status == ("done" if rest else "stuck")
-            assert sent == ["click 1 1", "click 1 1", *rest.splitlines()]
+            assert sent == ["click 11 11", "click 11 11", *rest.splitlines()]
             assert [cmd_id for cmd_id, _ in finished] == started
             assert finished[2][1] == "block"
             assert not brain.killswitch.stopped

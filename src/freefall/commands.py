@@ -37,7 +37,7 @@ written inside it never run.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Union
 
 from . import draw
@@ -58,6 +58,8 @@ VERBS = {
     "hold",
     "release",
     "wait",
+    "wait_for",
+    "wait_gone",
     "inspect",
     "say",
     "done",
@@ -65,6 +67,7 @@ VERBS = {
     "note",
     "point",
     "focus",
+    "menu",
     "open",
     "ink",
     "copy",
@@ -88,7 +91,23 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+# `press "Name"` (named_press.py): a control by name, resolved by the brain on
+# the table it has when the line runs, then sent as `el_press`. Only the
+# planner's parser reads it (`named=True`); it never reaches a client.
+NAMED_VERB = "el_named"
+MUTATING = {
+    "click",
+    "double",
+    "drag",
+    "type",
+    "press",
+    "hold",
+    "scroll",
+    "open",
+    "menu",
+    "copy",
+    NAMED_VERB,
+} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -109,9 +128,11 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # Everything Guide mode lets through. Anything else (including `open`) is
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
-GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
-STRING_VERBS = {"type", "say", "done", "note", "point", "open"}
+GUIDE_VERBS = {"say", "done", "note", "task", "wait", "wait_for", "wait_gone", "inspect"} | SHOW_VERBS
+STRING_VERBS = {"type", "say", "done", "note", "point", "open", "menu"}
 MAX_WAIT_MS = 10_000
+MAX_SEMANTIC_WAIT_MS = 5_000
+MAX_WAIT_TEXT_CHARS = 120
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 # How many lines one act call may carry. Every caller that hands lines to the
@@ -124,6 +145,8 @@ MAX_OPEN_CHARS = 200
 MAX_LABEL_CHARS = 120
 MAX_ELEMENT_ID = 100_000
 _ELEMENT = re.compile(r"#(\d{1,6})\b(.*)$", re.S)
+# The second word of `double click`, `double-click`, `right click`.
+_TWO_WORD_CLICK = re.compile(r"^[\s-]*click\b(.*)$", re.I | re.S)
 
 
 def quote(text: str) -> str:
@@ -209,6 +232,9 @@ class Command:
     # The line as the model wrote it, when `raw` was rewritten (coordinates
     # converted from the model's grid). Shown back to that model.
     source: str | None = None
+    # A trailing `# ...` or `// ...` comment cut from the line (_drop_comment).
+    # Never sent to the client; the gate's risk question shows it after `raw`.
+    comment: str | None = None
 
     def summary(self) -> str:
         return self.raw
@@ -250,20 +276,54 @@ def _unquote(text: str) -> str:
     return s
 
 
-def _unterminated_quote(text: str) -> bool:
-    """True when `text` opens a quote that never closes (a cut-off line)."""
-    s = text.strip()
+def _quote_end(s: str) -> int:
+    """Index of the quote that closes the one `s` opens with, or -1 (no
+    opening quote, or it never closes)."""
     if not s or s[0] not in "\"'":
-        return False
+        return -1
     i = 1
     while i < len(s):
         if s[i] == "\\":
             i += 2
             continue
         if s[i] == s[0]:
-            return False
+            return i
         i += 1
-    return True
+    return -1
+
+
+def _unterminated_quote(text: str) -> bool:
+    """True when `text` opens a quote that never closes (a cut-off line)."""
+    s = text.strip()
+    return bool(s) and s[0] in "\"'" and _quote_end(s) < 0
+
+
+def _after_quote(rest: str) -> str:
+    """What follows the closing quote of a line's quoted text, stripped: in
+    `type "notion.com" press return` that is `press return`. "" when the text
+    is quoted to the end of the line, or not quoted at all."""
+    s = rest.strip()
+    end = _quote_end(s)
+    return s[end + 1 :].strip() if end > 0 else ""
+
+
+def _quoted_then_prose(text: str) -> str | None:
+    """The quoted part of `text` when a closed quote is followed by more words and
+    the text does not end with that quote: `say "Done." - no, the task is set` is
+    the planner's own reasoning after the say, which the user must not hear. None
+    otherwise (the whole text then reads as before)."""
+    s = text.strip()
+    if len(s) < 2 or s[0] not in "\"'" or s[-1] == s[0]:
+        return None
+    i = 1
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+            continue
+        if s[i] == s[0]:
+            return s[: i + 1] if s[i + 1 :].strip() else None
+        i += 1
+    return None
 
 
 def _clean(line: str) -> str:
@@ -273,6 +333,99 @@ def _clean(line: str) -> str:
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
     return s
+
+
+# Options copied with the prompt's brackets: `click X Y [left] [x2]`, `hold
+# mouse [left]` (public #3630, #2397). Only on a point, #N or mouse line, so a
+# quoted label (`click "Align [left]"`) is never read as options.
+_OPTION_HEAD = re.compile(
+    rf"(?:((?:right_?)?click)\s+(?:{_NUM}[\s,]+{_NUM}|#\d+)|(?:hold|release)\s+mouse)(?![\w.])", re.I
+)
+_BRACKETED_OPTION = re.compile(r"\[\s*(left|right|middle|x[1-3])\s*\]", re.I)
+
+
+def _unbracket_options(s: str) -> str:
+    """`click 10 20 [left]` -> `click 10 20 left`: the brackets go only when
+    every option after the point is one button and one count at most (one
+    button for a mouse line, `right` for a right click), so conflicting
+    (`[left][right]`, `left [right]`), repeated or leftover options are
+    refused as written. Unbracketed lines are unchanged."""
+    m = _OPTION_HEAD.match(s)
+    tail = s[m.end() :] if m else ""
+    if not ("[" in tail or "]" in tail) or '"' in tail or "'" in tail:
+        return s
+    tail = _BRACKETED_OPTION.sub(r" \1 ", tail)
+    if "[" in tail or "]" in tail:
+        return s
+    options = [t.lower() for t in re.split(r"[\s,]+", tail) if t]
+    buttons = [t for t in options if t in {"left", "right", "middle"}]
+    counts = [t for t in options if re.fullmatch(r"x[1-3]", t)]
+    click = m.group(1)
+    ok = (
+        len(buttons) <= 1
+        and len(counts) <= (1 if click else 0)
+        and len(buttons) + len(counts) == len(options)
+        and (click is None or click.lower() == "click" or buttons in ([], ["right"]))
+    )
+    return " ".join((s[: m.end()] + tail).split()) if ok else s
+
+
+def _strip_notes(text: str) -> str:
+    """Remove balanced [bracket] and (parenthesis) notes, respecting nested
+    brackets and quotes (an element name may itself contain parentheses)."""
+    out: list[str] = []
+    stack: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in text:
+        if quote is not None:
+            if not stack:
+                out.append(ch)
+            if quote == '"' and escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            continue
+        if stack:
+            if ch in "\"'":
+                quote = ch
+            elif ch in "([":
+                stack.append(ch)
+            elif ch == ")" and stack[-1] == "(":
+                stack.pop()
+            elif ch == "]" and stack[-1] == "[":
+                stack.pop()
+            continue
+        if ch in "\"'":
+            quote = ch
+            out.append(ch)
+        elif ch in "([":
+            stack.append(ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _trailing_command(tokens: list[str]) -> bool:
+    """True when tokens after a verb's own arguments include another command
+    word ("scroll 10 20 0 -5 click 30 40"), so the line is rejected instead of
+    silently dropping the tail. Balanced bracket/parenthesis notes the brain
+    appends ("[release where pressed]", "(button \"Delete selected\")") are
+    not commands and keep parsing.
+    """
+    if not tokens:
+        return False
+    text = _strip_notes(" ".join(tokens))
+    for word in text.split():
+        m = re.match(r"([A-Za-z_]+)\b", word)
+        if m is None:
+            continue
+        leading = m.group(1).lower()
+        if VERB_ALIASES.get(leading, leading) in VERBS:
+            return True
+    return False
 
 
 def _nums(tokens: list[str], n: int) -> list[int] | None:
@@ -305,6 +458,31 @@ def _label(tail: str) -> str | None:
     return text
 
 
+# What the planner's history says after an element line: ` on button "Send"`,
+# ` on textfield in "list view"` or ` on statictext`, then maybe its status
+# (` (ok)`). A planner that copies its history writes it back.
+_ECHO_STATUS = re.compile(r"\s*\([^()\r\n]{1,300}\)$")
+_ECHO = re.compile(r'on [a-z][a-z ]{0,40}?(?: (?:in )?"(?:[^"\\]|\\.)*")?')
+_QUOTED = re.compile(r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')""", re.S)
+_TYPE_ECHO = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s+(on .*)""", re.S)
+
+
+def _echoed(tail: str, el: dict, named: bool = False) -> bool | None:
+    """Whether what follows an element line is the history's words for that
+    very element: True (role and name are `el`'s), False (they name another
+    one), None (not the history's words at all). `named`: a quoted name alone
+    (`press #19 "Play"`) counts too, and must be the element's whole name (or
+    the 80 characters the history shows of it)."""
+    if named and _QUOTED.fullmatch(tail):
+        name = element_name(el).translate(_SMART)
+        return bool(name) and _unquote(tail) in (name, name[:80])
+    mine = f"on {element_describe(el)}".translate(_SMART)
+    bare = _ECHO_STATUS.sub("", tail)
+    if mine in (tail, bare):
+        return True
+    return False if _ECHO.fullmatch(bare) else None
+
+
 def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str, index: int, elements) -> Parsed | None:
     """`press #N`, `click #N`, `type #N "text"`, `focus #N`, `point #N "label"`."""
 
@@ -319,6 +497,20 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         return bad(f"no element #{n} in the table")
     text = None
     label = None
+    echoed = False
+    el = elements.get(n) if elements is not None else None
+    if isinstance(el, dict) and verb != "point" and verb_raw not in {"rightclick", "right_click"}:
+        # The history's own words after the line say nothing new when they
+        # name #N, and are dropped. When they name another element, #N is not
+        # the one meant: never pressed.
+        m = _TYPE_ECHO.fullmatch(tail) if verb == "type" else None
+        words = m.group(2) if m else tail if verb != "type" else ""
+        same = _echoed(words, el, named=verb in {"press", "click"}) if words else None
+        if same is False:
+            said = _ECHO_STATUS.sub("", words).removeprefix("on ")[:100]
+            return bad(f"the line says #{n} is {said}, but #{n} is {element_describe(el)} now; nothing was sent")
+        if same:
+            echoed, tail = True, m.group(1) if m else ""
     if verb == "point":
         label = _label(tail)
         if label is None:
@@ -345,7 +537,6 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         kind = "el_type"
     if elements is None:
         return bad("no element table this turn; use coordinates")
-    el = elements.get(n)
     if not isinstance(el, dict):
         return bad(f"no element #{n} in the table")
     if kind not in {"el_focus", "el_point"} and el.get("enabled") is False:
@@ -360,21 +551,130 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
         args["text"] = text
         remember_typed(text)  # written down only as its length (typed_text.py)
         line = f"type #{n} {quote(text)}"
-    return Command(kind, args, line, index, source=raw if raw != line else None)
+    return Command(kind, args, line, index, source=raw if raw != line and not echoed else None)
+
+
+_NAMED_LINE = re.compile(r"(?:([A-Za-z][A-Za-z _-]{0,20}?)\s+)?(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')\s*$", re.S)
+
+
+def _named_line(verb_raw: str, rest: str, raw: str, index: int) -> Parsed | None:
+    """`press "Name"`, `press button "Name"`, `click "Name"`: a control by
+    name (named_press.py). None when `rest` is not one quoted name with an
+    optional role word before it (the line is read as before)."""
+    m = _NAMED_LINE.fullmatch(rest.strip())
+    if not m:
+        return None
+    from .named_press import ROLE_WORDS, role_word
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=raw, reason=reason, index=index)
+
+    role = None
+    if m.group(1):
+        role = role_word(m.group(1))
+        if role is None:
+            return bad(f"unknown role {m.group(1).strip()!r} in a named press; use one of {', '.join(ROLE_WORDS)}")
+    if verb_raw in {"rightclick", "right_click"}:
+        return bad('a right click needs coordinates or #N; press "Name" presses a control')
+    name = " ".join(_unquote(m.group(2)).split())
+    if not name:
+        return bad('press "Name" needs a name')
+    if len(name) > MAX_LABEL_CHARS or not name.isprintable():
+        return bad(f'press "Name" takes one control name of 1-{MAX_LABEL_CHARS} printable chars')
+    line = "press " + (f"{role} " if role else "") + quote(name)
+    return Command(NAMED_VERB, {"name": name, "role": role}, line, index, source=raw if raw != line else None)
+
+
+def _drop_comment(s: str) -> str:
+    """The line without a trailing `# comment` or `// comment`: `wait 2000 #
+    wait for load` is `wait 2000`. It is cut here, before parsing, so the line
+    the client is sent (`raw`) is the line that ran: a client parses that
+    line again and has no comment rule. The cut comment stays on the Command
+    (`comment`) for the gate's risk question. A comment is a word outside
+    quotes, after the verb and at least one word of its own, that starts
+    with `//` or with `#` and no digit (`#N` is an element id). A string
+    verb's text must be quoted for this (`type use # here` keeps all of its
+    text), and a quote that never closes leaves the line as it is."""
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+    if m is None:
+        return s
+    verb = m.group(1).lower()
+    if VERB_ALIASES.get(verb, verb) in STRING_VERBS:
+        text = m.group(2).strip()
+        text = text[1:].strip() if text.startswith(":") else text
+        if not text or text[0] not in "\"'":
+            return s
+    words = 0
+    i = m.end(1)
+    gap = True  # the first word may touch the verb: type"hello"
+    while i < len(s):
+        ch = s[i]
+        if ch.isspace():
+            gap = True
+            i += 1
+            continue
+        if gap:
+            words += 1
+            gap = False
+            digit = s[i + 1 : i + 2] in tuple("0123456789")
+            if words >= 2 and (s.startswith("//", i) or (ch == "#" and not digit)):
+                return s[:i].rstrip()
+        if ch in "\"'":
+            end = _quote_end(s[i:])
+            if end < 0:
+                return s
+            i += end + 1
+            continue
+        i += 1
+    return s
+
+
+COPY_TOO_SMALL = f"copy needs W and H of at least {MIN_COPY_PX}"
+
+
+def _copy_too_small(w: int, h: int) -> bool:
+    """The client refuses a copy region under MIN_COPY_PX pixels either way."""
+    return w < MIN_COPY_PX or h < MIN_COPY_PX
 
 
 def parse_line(
-    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements=None
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements=None,
+    grid: bool = False,
+    named: bool = False,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
     `elements`: the element table the model was shown this turn (anything
     with `.get(n) -> dict`, optionally `.table` for its id). Without it,
     element lines are rejected so the model falls back to coordinates.
+    `grid`: the line is on the 0-1000 grid and goes through grid_to_frame
+    next, which checks pixel sizes (copy's minimum) once they are pixels.
+    `named`: read `press "Name"` as a named press (the planner's brain
+    resolves it); off, such a line reads as before (a bad key).
     """
     s = _clean(line)
     if not s or s.startswith("#") or s.startswith("//"):
         return None
+    cut = _drop_comment(s)
+    out = _parse_cut(
+        _unbracket_options(cut), width=width, height=height, index=index, elements=elements, grid=grid, named=named
+    )
+    if isinstance(out, Command) and cut != s:
+        # The gate reads the comment too: `click 100 200 # the Delete
+        # account button` is asked about with its comment, as written.
+        out = replace(out, comment=s[len(cut) :].strip())
+    return out
+
+
+def _parse_cut(
+    s: str, *, width: int | None, height: int | None, index: int, elements, grid: bool = False, named: bool = False
+) -> Parsed | None:
+    """parse_line on a cleaned line with its trailing comment already cut."""
     m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
     if not m:
         return None
@@ -382,6 +682,31 @@ def parse_line(
     rest = m.group(2).strip()
     verb_raw = verb
     verb = VERB_ALIASES.get(verb, verb)
+    if verb in {"double", "right"} and (two := _TWO_WORD_CLICK.match(rest)):
+        # `double click X Y`, `double-click X Y`, `right click X Y`: how models
+        # write the clicks the grammar spells `double X Y` and `click X Y
+        # right`. They read as prose before, so the double click never ran
+        # and nothing said why. The line runs, written back in the grammar's
+        # words (`raw`) so the clients read it; `source` keeps the model's.
+        tail = two.group(1).strip()
+        if tail.startswith("#"):
+            return Rejected(
+                raw=s,
+                reason=f"{verb} click #N is not a command: write {'double X Y' if verb == 'double' else 'click X Y right'}"
+                " with the element's @X,Y from the table",
+                index=index,
+            )
+        out = parse_line(
+            f"{'double' if verb == 'double' else 'rightclick'} {tail}",
+            width=width,
+            height=height,
+            index=index,
+            elements=elements,
+            grid=grid,
+        )
+        if isinstance(out, Command):
+            return Command(out.verb, out.args, format_command(out), index, source=s)
+        return replace(out, raw=s) if isinstance(out, Rejected) else None
     if verb not in VERBS:
         return None
     # A capitalised prose sentence like "Move the mouse to..." has no numbers;
@@ -404,8 +729,16 @@ def parse_line(
             return None if verb_word[0].isupper() else bad("ink needs a shape: box, circle, arrow, line, pen, clear...")
         verb, rest = sub_verb, sub.group(2).strip()
 
+    if verb == "double" and rest.startswith("#"):
+        # Element lines press once; a double click needs the point.
+        return bad("double #N is not a command: write double X Y with the element's @X,Y from the table")
+
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
+
+    named_verb = verb_raw in {"press", "click", "rightclick", "right_click"}
+    if named and named_verb and (p := _named_line(verb_raw, rest, raw, index)) is not None:
+        return p
 
     if verb == "point" and re.match(_NUM, rest):
         # Guide mode: show a place (the pointer overlay flies there with a label).
@@ -429,8 +762,21 @@ def parse_line(
             return None  # "Type the query into..." is prose, not a command
         if rest.startswith(":"):
             rest = rest[1:].strip()
+        if verb == "say" and (q := _quoted_then_prose(rest)) is not None:
+            # Keep a second command for the rejection below. A separated
+            # aside can end in ordinary words like "Done.".
+            aside = rest[len(q) :].strip()
+            if aside.startswith(("- ", "| ")) or not _trailing_command(aside.split()):
+                rest = q
         if _unterminated_quote(rest):
             return bad("unterminated quoted string")
+        if not quoted and (tail := _after_quote(rest)):
+            # A second command after the quoted text (`type "notion.com" press
+            # return`) used to be typed as part of the text, quotes and all,
+            # and the Return never ran. `type` and `open` take nothing after
+            # their text; the others only refuse a command word there.
+            if verb in {"type", "open", "menu"} or _trailing_command(tail.split()):
+                return bad(f"{verb} takes one quoted text and nothing after it: send one command per line")
         text = _unquote(rest)
         if verb in {"type"} and not text:
             return bad("type needs text")
@@ -438,6 +784,16 @@ def parse_line(
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
+        if verb == "menu":
+            parts = text.split(">")
+            if not (
+                quoted
+                and text.isprintable()
+                and len(text) <= 200
+                and 2 <= len(parts) <= 3
+                and all(p.strip() for p in parts)
+            ):
+                return bad("menu needs a quoted path of 2 or 3 titles (up to 200 printable chars)")
         if verb == "open":
             if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
                 return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
@@ -455,6 +811,8 @@ def parse_line(
             return bad(f"{verb} needs X Y") if tokens and re.match(_NUM, tokens[0]) else None
         if not in_bounds(*xy):
             return bad(f"point {xy[0]},{xy[1]} outside screenshot")
+        if _trailing_command(tokens[2:]):
+            return bad(f"{verb} takes X Y and nothing after it: send one command per line")
         return Command(verb, {"x": xy[0], "y": xy[1]}, raw, index)
 
     if verb == "click":
@@ -483,6 +841,8 @@ def parse_line(
             return bad("drag needs X1 Y1 X2 Y2")
         if not (in_bounds(v[0], v[1]) and in_bounds(v[2], v[3])):
             return bad("drag point outside screenshot")
+        if _trailing_command(tokens[4:]):
+            return bad("drag takes X1 Y1 X2 Y2 and nothing after it: send one command per line")
         return Command("drag", {"x1": v[0], "y1": v[1], "x2": v[2], "y2": v[3]}, raw, index)
 
     if verb == "scroll":
@@ -491,6 +851,8 @@ def parse_line(
             return bad("scroll needs X Y DX DY")
         if not in_bounds(v[0], v[1]):
             return bad("scroll point outside screenshot")
+        if _trailing_command(tokens[4:]):
+            return bad("scroll takes X Y DX DY and nothing after it: send one command per line")
         return Command("scroll", {"x": v[0], "y": v[1], "dx": v[2], "dy": v[3]}, raw, index)
 
     if verb == "inspect":
@@ -499,21 +861,28 @@ def parse_line(
             return bad("inspect needs X Y W H")
         if v[2] <= 0 or v[3] <= 0:
             return bad("inspect needs positive W H")
+        if _trailing_command(tokens[4:]):
+            return bad("inspect takes X Y W H and nothing after it: send one command per line")
         return Command("inspect", {"x": v[0], "y": v[1], "w": v[2], "h": v[3]}, raw, index)
 
     if verb == "copy":
         v = _nums(tokens, 4)
         if v is None:
             return bad("copy needs X Y W H")
-        if v[2] < MIN_COPY_PX or v[3] < MIN_COPY_PX:
-            return bad(f"copy needs W and H of at least {MIN_COPY_PX}")
+        # On the grid the minimum is in pixels: grid_to_frame checks it (public #3571).
+        if not grid and _copy_too_small(v[2], v[3]):
+            return bad(COPY_TOO_SMALL)
         if not in_bounds(v[0], v[1]):
             return bad("copy region starts outside screenshot")
+        if _trailing_command(tokens[4:]):
+            return bad("copy takes X Y W H and nothing after it: send one command per line")
         return Command("copy", {"x": v[0], "y": v[1], "w": v[2], "h": v[3]}, raw, index)
 
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
+        if _trailing_command(tokens[1:]):
+            return bad("press takes one combo and nothing after it: send one command per line")
         combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
         if combo is None:
             return bad(f"unknown key in {rest!r}")
@@ -528,12 +897,18 @@ def parse_line(
             button = tokens[1].lower() if len(tokens) > 1 else "left"
             if button not in {"left", "right", "middle"}:
                 return bad(f"unknown mouse button {tokens[1]!r}")
+            if _trailing_command(tokens[2:]):
+                return bad(f"{verb} mouse takes a button and nothing after it: send one command per line")
             return Command(verb, {"key": "mouse", "button": button, "modifier": False}, raw, index)
         key = normalize_key(tokens[0])
         if key is None:
             if verb == "release" and tokens[0].lower() == "all":
+                if _trailing_command(tokens[1:]):
+                    return bad("release all takes nothing after it: send one command per line")
                 return Command("release", {"key": "all"}, raw, index)
             return bad(f"unknown key {tokens[0]!r}")
+        if _trailing_command(tokens[1:]):
+            return bad(f"{verb} takes one key and nothing after it: send one command per line")
         return Command(verb, {"key": key, "modifier": key in MODIFIERS}, raw, index)
 
     if verb == "wait":
@@ -542,7 +917,33 @@ def parse_line(
             return bad("wait needs MS")
         if not 0 <= v[0] <= MAX_WAIT_MS:
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
+        if _trailing_command(tokens[1:]):
+            return bad("wait takes MS and nothing after it: send one command per line")
         return Command("wait", {"ms": v[0]}, raw, index)
+
+    if verb in {"wait_for", "wait_gone"}:
+        if not rest or rest[0] not in "\"'":
+            return None if verb_word[0].isupper() else bad(f'{verb} needs quoted text: {verb} "text" [MS]')
+        if _unterminated_quote(rest):
+            return bad("unterminated quoted string")
+        end = _quote_end(rest)
+        quoted_part = rest[: end + 1]
+        text = _unquote(quoted_part).strip()
+        if not text or len(text) > MAX_WAIT_TEXT_CHARS or not text.isprintable():
+            return bad(f"{verb} needs 1-{MAX_WAIT_TEXT_CHARS} printable chars")
+        tail = rest[end + 1 :].strip()
+        ms = MAX_SEMANTIC_WAIT_MS
+        if tail:
+            tail_tokens = [t for t in re.split(r"[\s,]+", tail) if t]
+            if _trailing_command(tail_tokens):
+                return bad(f'{verb} takes "text" [MS] and nothing after it: send one command per line')
+            v = _nums(tail_tokens, 1)
+            if v is None or len(tail_tokens) != 1:
+                return bad(f"{verb} takes quoted text and optional MS (0-{MAX_SEMANTIC_WAIT_MS})")
+            if not 0 <= v[0] <= MAX_SEMANTIC_WAIT_MS:
+                return bad(f"{verb} timeout must be 0-{MAX_SEMANTIC_WAIT_MS} ms")
+            ms = v[0]
+        return Command(verb, {"text": text, "ms": ms}, raw, index)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")
@@ -630,9 +1031,12 @@ def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
             a[kx], a[ky] = grid_to_px(a[kx], width), grid_to_px(a[ky], height)
     if cmd.verb in RECT_VERBS:
         a["w"], a["h"] = grid_len_to_px(a["w"], width), grid_len_to_px(a["h"], height)
+        if cmd.verb == "copy" and _copy_too_small(a["w"], a["h"]):
+            # The same region passes or fails on the grid as in pixels.
+            return Rejected(cmd.as_written, COPY_TOO_SMALL, cmd.index)
     if cmd.verb == "circle":
         a["r"] = grid_len_to_px(a["r"], round((width + height) / 2))
-    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw)
+    out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.raw, comment=cmd.comment)
     out.raw = format_command(out)
     return out
 
@@ -673,6 +1077,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    named: bool = False  # read press "Name" as a named press (the planner's brain only)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -721,11 +1126,21 @@ class LineParser:
             line = rest
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
+            p = parse_line(
+                line,
+                width=GRID + 1,
+                height=GRID + 1,
+                index=self.count,
+                elements=self.elements,
+                grid=True,
+                named=self.named,
+            )
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
         else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+            p = parse_line(
+                line, width=self.width, height=self.height, index=self.count, elements=self.elements, named=self.named
+            )
         if p is None:
             if stripped:
                 self.prose.append(stripped)

@@ -5,7 +5,8 @@ import SwiftUI
 // A search field, a Search button, a result label, and a Send button that asks
 // for confirmation. An Archive button, a More popover (with its own Archive
 // and a password field) and an Actions menu test transient targets; set
-// FIXTURE_SCENARIO=popover or menu to open one at launch. Every control has an accessibility identifier so tests can
+// FIXTURE_SCENARIO=popover or menu to open one at launch, or sidebar for a
+// settings-style table sidebar instead of the usual content. Every control has an accessibility identifier so tests can
 // read state back through AX. It never activates itself, so tests can prove
 // that input reaches it while another app stays frontmost.
 
@@ -20,6 +21,17 @@ final class FixtureModel: ObservableObject {
     @Published var showMore = false  // the More popover
     @Published var showMenu = false  // the Actions menu
     @Published var passcode = ""
+    // FIXTURE_SCENARIO=browser: an address bar whose Return loads the page,
+    // and a video tile that opens only on a double click (public reviews:
+    // "head over to notion.com", "double click the video with the most views").
+    let browser = ProcessInfo.processInfo.environment["FIXTURE_SCENARIO"] == "browser"
+    @Published var address = ""
+    @Published var page = "No page loaded"
+    @Published var video = "No video open"
+
+    func load() {
+        page = address.isEmpty ? "Type an address first" : "Loaded \(address)"
+    }
 
     func search() {
         searches += 1
@@ -83,6 +95,28 @@ struct FixtureView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Fixture").font(.system(size: 20, weight: .semibold))
+            if model.browser {
+                // Named like Firefox's address bar (the gate's ADDRESS_BAR_NAMES),
+                // so Return here loads, it does not send.
+                TextField("Search or enter address", text: $model.address)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("address-field")
+                    .onSubmit { model.load() }
+                Text(model.page)
+                    .font(.system(size: 12, design: .monospaced))
+                    .accessibilityIdentifier("page-label")
+                HStack(spacing: 8) {
+                    Text("Most viewed video: 2.1M views")
+                        .padding(8)
+                        .background(Color.accentColor.opacity(0.15))
+                        .onTapGesture(count: 2) { model.video = "Playing the most viewed video" }
+                        .onTapGesture { model.video = "Selected the most viewed video (double click to open)" }
+                        .accessibilityIdentifier("video-most-views")
+                    Text(model.video)
+                        .font(.system(size: 12))
+                        .accessibilityIdentifier("video-label")
+                }
+            }
             HStack(spacing: 8) {
                 TextField("Search", text: $model.query)
                     .textFieldStyle(.roundedBorder)
@@ -161,12 +195,56 @@ struct FixtureView: View {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 420, height: 340, alignment: .topLeading)
+        .frame(width: 420, height: model.browser ? 460 : 340, alignment: .topLeading)
+    }
+}
+
+/// FIXTURE_SCENARIO=sidebar: a settings-style sidebar, an AppKit table whose
+/// rows have no AXPress and are chosen by selection (public #1297: System
+/// Settings' sidebar). The selected row's name shows in "sidebar-selected".
+final class Sidebar: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    static let rows = ["Wi-Fi", "Bluetooth", "Network"]
+    let table = NSTableView()
+    let label = NSTextField(labelWithString: "Nothing selected")
+
+    /// Rows are large and fill the window's width, so a test can aim at one
+    /// from the window's size alone: row i spans 80*i to 80*(i+1) points from
+    /// the top of the content.
+    func view() -> NSView {
+        let column = NSTableColumn(identifier: .init("name"))
+        column.width = 400
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowHeight = 78  // plus 2 of spacing: 80 a row
+        table.intercellSpacing = NSSize(width: 0, height: 2)
+        table.dataSource = self
+        table.delegate = self
+        table.setAccessibilityIdentifier("sidebar")
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 340 - 240, width: 420, height: 240))
+        scroll.documentView = table
+        label.frame = NSRect(x: 20, y: 40, width: 380, height: 24)
+        label.font = .systemFont(ofSize: 18)
+        label.setAccessibilityIdentifier("sidebar-selected")
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 340))
+        root.addSubview(scroll)
+        root.addSubview(label)
+        return root
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { Self.rows.count }
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let cell = NSTextField(labelWithString: Self.rows[row])
+        cell.setAccessibilityIdentifier("sidebar-\(Self.rows[row])")
+        return cell
+    }
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        label.stringValue = table.selectedRow >= 0 ? "Selected \(Self.rows[table.selectedRow])" : "Nothing selected"
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = FixtureModel()
+    let sidebar = Sidebar()
     var window: NSWindow?
 
     func installMenu() {
@@ -191,10 +269,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installMenu()
         startEventLog()
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: model.browser ? 460 : 340),
             styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         w.title = "FixtureApp"
-        w.contentView = NSHostingView(rootView: FixtureView(model: model))
+        if ProcessInfo.processInfo.environment["FIXTURE_SCENARIO"] == "sidebar" {
+            w.contentView = sidebar.view()
+        } else {
+            w.contentView = NSHostingView(rootView: FixtureView(model: model))
+        }
         w.isReleasedWhenClosed = false
         if let screen = NSScreen.main {
             // bottom-right corner of the main screen, away from where people work
@@ -214,7 +296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // FIXTURE_SCENARIO=popover|menu: open the More popover or the
         // Actions menu at launch, without activating, so tests read them
-        // through AX with no input at all.
+        // through AX with no input at all. FIXTURE_SCENARIO=browser adds the
+        // address field and the double-click video tile (FixtureModel.browser).
         switch ProcessInfo.processInfo.environment["FIXTURE_SCENARIO"] {
         case "popover":
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.model.showMore = true }

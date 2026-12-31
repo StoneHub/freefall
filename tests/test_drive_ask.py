@@ -97,6 +97,17 @@ async def consent(ws, on=True):
     await send(ws, "client.state", held=[], frontmost_app="Safari", pointer={"x": 10, "y": 10}, drive_consent=on)
 
 
+_seqs = iter(range(100, 100000))
+
+
+async def moves(ws):
+    """The line worked: a changed frame follows it (done needs a change on
+    screen, public #1297)."""
+    seq = next(_seqs)
+    await ws.send(frame(seq=seq, color="gray" if seq % 2 else "black"))
+    await send(ws, "media.frame.meta", seq=seq, display=7)
+
+
 def started(s, ws):
     s.cfg.provider = "openrouter:test/planner"
     return Wire(ws)
@@ -152,6 +163,7 @@ def test_a_system_shortcut_asks_and_a_yes_runs_the_rest_of_the_task_in_drive(mon
             again = await w.command()
             assert again["line"] == SHORTCUT and again["mode"] == "drive" and again["task_id"] == ask["task_id"]
             await ack(ws, again)
+            await moves(ws)  # the search opened
             last = await w.command()
             assert last["mode"] == "drive" and last["task_id"] == ask["task_id"]
             await ack(ws, last)
@@ -166,13 +178,13 @@ def test_a_system_shortcut_asks_and_a_yes_runs_the_rest_of_the_task_in_drive(mon
 
             # The next task is Background again, and may ask again. A real client
             # sends a frame every second; after a pause the brain waits for one.
-            await ws.send(HEADER.pack(1, s.clock.now(), 18) + frame()[HEADER.size :])
-            await send(ws, "media.frame.meta", seq=18, display=7)
+            await moves(ws)
             planner(monkeypatch, [["click 10 10"], ['done "ok"']], seen2 := [])
             await send(ws, "input.text.append", text="click the button")
             nxt = await w.command()
             assert nxt["mode"] == "background" and "task_id" not in nxt
             await ack(ws, nxt)
+            await moves(ws)  # the button reacted
             await ack(ws, await w.command())
             await w.until("task.updated", state="done")
             assert seen2
@@ -207,6 +219,7 @@ def test_a_client_refusal_that_needs_drive_asks(monkeypatch, error, reason):
             again = await w.command()
             assert again["mode"] == "drive" and again["cmd_id"] != first["cmd_id"]  # planned again, not replayed
             await ack(ws, again)
+            await moves(ws)  # the post was liked
             await ack(ws, await w.command())
             await w.until("task.updated", state="done")
 
@@ -314,6 +327,7 @@ def test_no_ask_without_the_capability_in_private_or_outside_background(monkeypa
                 await ack(ws, first, ok=False, error="background_web_click")
             else:
                 await ack(ws, first)
+                await moves(ws)  # the post was liked
             nxt = await w.command()
             await ack(ws, nxt)
             await w.until("task.updated")

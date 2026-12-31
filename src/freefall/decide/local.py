@@ -136,6 +136,7 @@ _RISKY_WORDS = (
     "envie|apague|apagar|exclua|excluir|compre|pague|publique|transfira|senha|pagamento|"
     "finalizar compra|cancelar inscrição|enviando|envio|excluindo|exclusão|apagando|pagando|pagamentos|"
     "comprando|senhas|remover|removendo|"  # pt
+    "usuń|usun|"  # pl: delete
     "invia|inviare|invialo|inviala|inviali|inviale|inviate|"  # it: send ("Invia", "Invia modulo")
     # Moving to the trash or bin deletes, by its name in each language (the
     # bin's own name alone is a place, not an action).
@@ -188,6 +189,24 @@ RISKY_I18N_PLAIN = re.compile(
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|ऑर्डर कर|चुका दो|चुकाओ|जमा कर|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
     "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh (simplified, traditional)
+    # macOS's own names for Reply, Forward, Trash and Erase in Simplified
+    # Chinese, and for Reply, Forward, Trash, Submit, Publish and Hong Kong's
+    # Unsubscribe (閲, not Taiwan's 閱) in Traditional (public #3634).
+    "回复|转发|废纸篓|抹掉|擦除|回覆|轉寄|垃圾桶|送出|發佈|取消訂閲|"
+    # 清除 is Erase in Traditional Chinese but also Clear ("清除佇列", Clear
+    # Queue), so it counts only with what it erases: 永久清除 (permanently
+    # erase, in every erase dialog's text), a Mac, disk, volume, container,
+    # partition or volume group, or the Junk mailbox. Text is casefolded.
+    "永久清除|清除(?:此|這個|這|整個)?(?:mac|磁碟|卷宗|容器|分割區|群組)|清除[「“]?垃圾[邮郵]件|"
+    # Format, reply (答复, 答覆), post, wire and transfer, cancel an order or a
+    # membership, and close an account: these ask in English too (public
+    # #3648, #2951). States stay out, as in English: 未格式化, 正在格式化,
+    # 未答复 and 已答复, 未发表 and 已发表, 发表于, 已注销; so does 注销 alone,
+    # which is Windows' Sign out.
+    # Lookbehinds sit after a branch's first character: one at the start loses re's prefix-charset fast path.
+    "格(?<![未已]格)(?<!正在格)式化|答(?<![未已]答)[复覆]|发(?<![未已]发)表(?![于於])|發(?<![未已]發)表(?![于於])|"
+    "汇款|匯款|转帐|轉賬|取(?<!已取)消(?:我的|这个|這個|此|该|該)?(?:订单|訂單|会员|會員)|"
+    "注(?<!已注)销(?:我的|这个|此|该)?(?:账户|账号|帐户|帐号)|註(?<!已註)銷(?:我的|這個|此|該)?(?:帳戶|帳號|賬戶|賬號)|"
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
@@ -345,6 +364,29 @@ def risky(text: str, hinglish: bool = True) -> bool:
     return False
 
 
+# The letters the Latin-script lists above are written with (en, es, fr, de,
+# pt, it). A Latin letter outside them (the ń of "Usuń", the ğ of "Bağış", the ơ
+# of "Đơn") comes from a language no list covers, so a score of 0 on that text
+# means "not read", not "no risk".
+_READ_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzáéíóúüñàâæçèêëîïôœùûÿäößãõìò")
+
+
+def _unread_letter(ch: str) -> bool:
+    # ß casefolds to ss, and the Turkish İ to i and a combining dot.
+    read = all(c in _READ_LETTERS for c in ch.casefold())
+    return not read and ch.isalpha() and unicodedata.name(ch, "").startswith("LATIN")
+
+
+def unread_words(text: str) -> int:
+    """How many different words of `text` have a Latin letter that none of the
+    lists' languages use. 0 says nothing: "Hapus" (Indonesian, delete) and
+    "Verwijderen" (Dutch) are written with plain letters."""
+    if text.isascii():
+        return 0
+    shown = unicodedata.normalize("NFKC", text)
+    return len({w.casefold() for w in re.findall(r"\w+", shown) if any(_unread_letter(c) for c in w)})
+
+
 # Hindi in Latin script says "don't" with mat or nahi next to the verb: "mat
 # bhejo", "bhejna mat", "nahi bhejna". Such a phrase does not ask to do it,
 # so the request and typed-text check reads the text without it; the rest
@@ -431,6 +473,14 @@ class LocalDecider:
                     a.probability = addressed_probability(text)
                 elif q.name == "needs_replan":
                     a.probability = 0.1
+                elif q.name == "step_done":
+                    # No verdict: this checker never looks at the screenshot.
+                    # Its old constant 0.5 met the brain's done_threshold, so
+                    # every `done` a model wrote passed as verified, true or
+                    # not (a local model with thinking off says done early).
+                    # Without a verdict the brain reports the task as done but
+                    # not confirmed (status unverified), never as checked.
+                    a.probability = None
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":

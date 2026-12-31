@@ -283,6 +283,7 @@ fn the_runner_stops_on_escape_twice_from_the_monitor() {
         consent: None,
         owner_token: None,
         drive: None,
+        window_changed: None,
         user_events: Box::new(move || {
             polls += 1;
             if polls == 2 { vec![esc(1.0), esc(1.3)] } else { vec![] }
@@ -336,6 +337,9 @@ fn private_background_script_with_the_real_brain_stays_on_the_target() {
         return;
     };
     let (backends, h) = fakes::backends(Some(APP));
+    // The typed phrase shows on the next frames: the brain refuses a done
+    // after a `type` that changed nothing on screen (public #214).
+    *h.shows_input.borrow_mut() = true;
     h.tree.borrow_mut().push(AxNode {
         role: "button".into(),
         title: Some("Search".into()),

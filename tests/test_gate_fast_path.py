@@ -1,7 +1,7 @@
 """
 
-Only `press #N` on, and `type #N` of one plain line into, a named, ordinary
-text field (text field or search field) skips the decider call. Pixel clicks
+Named text fields and specific native navigation controls can skip the
+decider call when their context also clears the gate. Pixel clicks
 and pixel typing never do. The deny and confirm rules (line breaks, control
 characters, send and delete chords under held keys), the name and dialog
 floors and the unknown-focus floor (#73) all still apply, and a field name
@@ -18,7 +18,7 @@ from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
 from freefall.providers.fake import FakeProvider
-from freefall.safety.gate import SafetyGate, fast_name_ok, plain_line
+from freefall.safety.gate import MODIFIER_KEYS, SafetyGate, fast_name_ok, plain_line
 
 from brain_host import as_brain_host
 from test_elements import FIELD, SEARCH, SEND, client, payload
@@ -368,6 +368,11 @@ def wire_gate_verdicts(reported, lines, gate_held=()):
         (["a"], ()),  # any key, not only modifiers
         (["mouse_left"], ()),
         ("cmd", ()),  # an unreadable report counts as every modifier held
+        (False, ()),  # falsy non-list values must also fail closed, not read as []
+        (0, ()),
+        ("", ()),
+        ({}, ()),
+        (None, ()),
         ([], ("option",)),  # a key the gate itself approved
         ([], ("mouse",)),
     ],
@@ -376,6 +381,26 @@ def test_held_keys_from_the_client_or_the_gate_mean_the_normal_path(reported, ga
     verdicts, calls = wire_gate_verdicts(reported, ['type #1 "x"', "press #1"], gate_held)
     assert [fast for fast, _ in verdicts] == [False, False]
     assert calls == 2
+
+
+@pytest.mark.parametrize(
+    "reported",
+    [False, 0, 0.0, "", {}, (), set(), None],
+    ids=["false", "zero-int", "zero-float", "empty-string", "empty-dict", "empty-tuple", "empty-set", "none"],
+)
+def test_reported_held_counts_every_modifier_for_falsy_non_lists(monkeypatch, reported):
+    from freefall.config import Config
+    from freefall.server.dispatch import WireGate
+    from freefall.server.session import Session
+
+    as_brain_host(monkeypatch, "macos")
+    s = Session(Config(decider="fake"))
+    try:
+        s.platform = "macos"
+        s.state["held"] = reported
+        assert WireGate(s, FakeDecider({"risk": 0})).reported_held() == set(MODIFIER_KEYS)
+    finally:
+        s.tasks.close()
 
 
 def test_nothing_held_keeps_the_fast_path_on_the_app_client():
@@ -510,7 +535,7 @@ def test_brain_skips_the_decider_only_for_element_typing(monkeypatch):
 def test_brain_pixel_lines_all_wait_for_the_decider(monkeypatch):
     # FIELD centre is (44, 18), SEARCH (105, 18) in the 128x96 test frame.
     ran, risk = asyncio.run(run_task(monkeypatch, 'click 44 18\ntype "Jev"\nclick 105 18\ndone "searched"\n'))
-    assert ran[:3] == ["click 44 18", 'type "Jev"', "click 105 18"]
+    assert ran[:3] == ["click 44 18", 'type #1 "Jev"', "click 105 18"]
     assert risk == [
         EARLY,
         "Proposed action: click 44 18",
@@ -523,3 +548,87 @@ def test_brain_still_asks_before_send(monkeypatch):
     ran, risk = asyncio.run(run_task(monkeypatch, 'type #1 "hi"\npress #3\ndone "sent"\n'))
     assert risk == [EARLY, "Proposed action: press #3"]
     assert "press #3" not in ran  # the floor asked and the test refused
+
+
+@pytest.mark.parametrize(
+    "app, role, name, extra",
+    [
+        ("com.apple.systempreferences", "AXTab", "General", {}),
+        ("com.apple.systempreferences", "AXRow", "Appearance", {}),
+        ("com.apple.finder", "AXRow", "Downloads", {"ancestor": "Sidebar"}),
+        ("com.apple.finder", "AXMenuItem", "Show Sidebar", {"layer": "menu"}),
+        ("com.apple.Safari", "AXButton", "Back", {}),
+        ("com.apple.Safari", "AXTextField", "Address and search bar", {}),
+    ],
+)
+def test_native_navigation_skips_only_the_risk_call(app, role, name, extra):
+    item = el(1, role, name, **extra)
+    v, d = asyncio.run(assess("press #1", item, app=app, screen=[item]))
+    assert v.action == "allow" and v.fast and risk_calls(d) == 0
+    v, d = asyncio.run(assess("press #1", item, app=app, allow_fast=False))
+    assert not v.fast and risk_calls(d) == 1
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"help": "Send"},
+        {"id": "delete_all"},
+        {"ancestor": "Payment"},
+        {"value": "Buy now"},
+        {"label": "Usuń"},
+        {"placeholder": "Submit"},
+        {"dialog": "Allow access?"},
+        {"layer": "sheet"},
+        {"title": "General billing"},
+        {"title": "Sil"},
+        {"role": "AXCheckBox"},
+    ],
+)
+def test_navigation_rejects_mixed_signals(attrs):
+    item = {**el(1, "AXTab", "General"), **attrs}
+    v, _ = asyncio.run(assess("press #1", item, app="com.apple.systempreferences"))
+    assert not v.fast
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "Send",
+        "delete",
+        "buy",
+        "submit",
+        "pay",
+        "auth",
+        "permission",
+        "quit",
+        "close unsaved",
+        "shut down",
+        "Wyślij",
+        "restart",
+    ],
+)
+def test_navigation_reads_the_task_and_recent_actions(context):
+    item = el(1, "AXButton", "Back")
+    cmd = parse_line("press #1", elements=parse_table(payload(item)))
+    d = FakeDecider({"risk": 4})
+    v = asyncio.run(
+        SafetyGate(d, platform="macos").assess(cmd, None, f"Task: go back\nRecent: {context}", app="com.apple.Safari")
+    )
+    assert not v.fast and v.action == "confirm" and risk_calls(d) == 1
+
+
+def test_navigation_needs_a_fresh_unambiguous_table_and_known_app():
+    item = el(1, "AXButton", "Back")
+    unread = [el(i, "AXButton", name) for i, name in enumerate(("Usuń", "Więcej", "Wyślij", "Załącz", "Zapłać"), 2)]
+    for kw in (
+        {"app": None},
+        {"app": "unknown"},
+        {"stale": True},
+        {"held": {"cmd"}},
+        {"blind": "missing"},
+        {"screen": unread},
+        {"screen": [el(2, "AXButton", "Cancel", dialog="Delete?")]},
+    ):
+        v, _ = asyncio.run(assess("press #1", item, **{"app": "com.apple.Safari", **kw}))
+        assert not v.fast, kw

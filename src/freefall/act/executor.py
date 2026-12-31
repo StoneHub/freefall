@@ -6,13 +6,14 @@ import asyncio
 import sys
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from ..clock import SessionClock
 from ..commands import ELEMENT_VERBS, Command
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
+from .keys import KEY_CODES
 from .mapping import Mapping
 
 INPUT_VERBS = {"move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait"}
@@ -39,11 +40,42 @@ class ExecResult:
     posted_client_t: float | None = None
     injected: bool = False
     error: str | None = None
+    # The input went out but its effect could not be confirmed or ruled out
+    # (a remote client's ack with observed.confirm "unconfirmed"): neither ok
+    # nor failed, so the planner checks the screen instead of repeating it.
+    unconfirmed: bool = False
     opened_app: str | None = None
+    # A remote client's AX read-back for the line (its ack's "observed"):
+    # untrusted app text, read only by the safety gate and the brain.
+    observed: dict | None = None
     # What an `open` opened, as the client reports it: app | folder | url | draft.
     opened_kind: str | None = None
     # How a remote client acted (its observed.via: pid-events, ax-press, ...).
     via: str | None = None
+    # A type line the client sent but could not read back to show the text
+    # arrived (observed.verified false): its observed.unverified code. Never
+    # proof that the text is there (public #3454).
+    unverified: str | None = None
+    # The text the agent's own copy chord put on the clipboard, as the client
+    # reported it (capped at MAX_COPIED_CHARS). Kept out of `observed`, which
+    # test traces log; read only by the written done check (done_proof).
+    copied_text: str | None = None
+    # A remote client's refusal: its observed.detail, at most 200 characters
+    # (untrusted text, read only by the brain to tell refusals apart).
+    refusal_detail: str | None = None
+
+
+MAX_COPIED_CHARS = 500
+
+
+def take_copied_text(verb: str, observed: Any) -> str | None:
+    """Takes the copied clipboard text out of a client's observed fields
+    (it is never kept there: test traces log them) and returns it, capped at
+    MAX_COPIED_CHARS, for a press line; anything else gives None."""
+    copied = observed.pop("copied_text", None) if isinstance(observed, dict) else None
+    if verb != "press" or not isinstance(copied, str) or not copied.strip():
+        return None
+    return copied[:MAX_COPIED_CHARS]
 
 
 class Executor:
@@ -58,6 +90,7 @@ class Executor:
         # button went down: release_all lets go there.
         self.pointer: tuple[float, float] | None = None
         self.pressed_at: tuple[float, float] | None = None
+        self.release_errors: list[str] = []
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
         res = ExecResult(cmd)
@@ -168,19 +201,35 @@ class Executor:
         dragged back to where it went down and let go there, since a button
         fires where it is released. Posts even after the kill switch: it only
         lets go. A `release all` line from the planner is planned like any
-        line and lets go where the pointer is."""
+        line and lets go where the pointer is.
+
+        Only events that post without error are returned and cleared from
+        `self.held`; failures are recorded in `self.release_errors` while
+        still attempting the remaining held inputs."""
+        self.release_errors = []
+        # A key name with no key code has nothing to let go of (public #2582):
+        # forget it, so a retry is not stuck on it.
+        self.held.keys = [k for k in self.held.keys if k in KEY_CODES]
         back = self.pressed_at if self.held.button else None
-        self.pressed_at = None
-        evs = release_all(self.held)
+        evs = release_all(deepcopy(self.held))
         if back is not None:
             x, y = back
             evs = [OSEvent("mouse_drag", x, y, button=evs[0].button)] + [
                 OSEvent("mouse_up", x, y, button=e.button) if e.kind == "mouse_up" else e for e in evs
             ]
-            self.pointer = back
+        posted: list[OSEvent] = []
         for ev in evs:
             try:
                 self.backend.post(ev)
-            except Exception:
-                pass
-        return evs
+            except Exception as exc:
+                self.release_errors.append(f"{ev.describe()}: {exc}")
+                continue
+            posted.append(ev)
+            if ev.kind == "mouse_drag" and back is not None:
+                self.pointer = back
+            elif ev.kind == "mouse_up":
+                self.held.button = None
+                self.pressed_at = None
+            elif ev.kind == "key_up" and ev.key in self.held.keys:
+                self.held.keys.remove(ev.key)
+        return posted

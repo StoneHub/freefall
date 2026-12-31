@@ -265,6 +265,22 @@ pub struct AxElement {
     /// of the app ("menu", "popover", "sheet" or "dialog"); listed first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_rect: Option<[i64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finder_shows_hidden: Option<bool>,
+    /// true for a suggestion of a field's list in an open layer (static
+    /// text that takes a press, right under a list); omitted otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<bool>,
     pub x: i64,
     pub y: i64,
     pub w: i64,
@@ -295,6 +311,13 @@ pub struct AxElements {
     /// (`privacy::gate_table`), never a target. Sent with `elements`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offscreen: Option<Vec<AxElement>>,
+    /// When the read behind `elements` finished (session clock, as a
+    /// frame's `captured`). Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_t: Option<f64>,
+    /// Top-level menu bar titles of the listed app. Sent with `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu_bar: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -312,6 +335,43 @@ pub struct AxResult {
     pub covers: Option<Vec<[i64; 4]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<[u32; 2]>,
+    /// The answer to a query with `point` (capability `ax.hit`, the Mac app):
+    /// the element a hit test found there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hit: Option<AxElement>,
+    /// The answer to a query with `focus` (capability `ax.focus`, the Mac
+    /// app): the keyboard focus read after `after_cmd` finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<AxFocusRead>,
+    /// The answer to a query with `name`: the registered table id for `elements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+}
+
+/// The keyboard focus of the app keys go to, read on demand (ax.query with
+/// `focus`). Never a value; a password field comes as AXSecureTextField with
+/// `secure` true.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AxFocusRead {
+    /// Native focus in a standard nonmodal window with no default button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standard_no_default: Option<bool>,
+    pub role: String,
+    pub title: String,
+    /// cmd_id of the last command the client had finished when it read focus.
+    pub after_cmd: String,
+    /// Title and text of the dialog around the focused element.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Bundle id of the app focus was read in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
+    /// Bundle id of the app a key line would go to now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_bundle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -398,6 +458,8 @@ pub struct DrawEvent {
 }
 
 /// A decoded client event, as the brain receives it.
+// The focus read rides on the AX result, so that variant is large; boxing it is a follow-up.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientEvent {
     SessionCreate(SessionCreate),

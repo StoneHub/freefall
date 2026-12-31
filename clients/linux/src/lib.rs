@@ -70,7 +70,7 @@ use freefall_client_core::consent::{ControlGate, Gate};
 use freefall_client_core::fakes;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use freefall_client_core::runner::{self, Args, Drive, FAKE_TARGET, RunHooks};
+use freefall_client_core::runner::{self, Args, Drive, FAKE_TARGET, RunHooks, WindowChanged};
 use freefall_client_core::session::UserMonitor;
 
 use crate::monitor::{ChannelMonitor, StopMethods};
@@ -107,6 +107,9 @@ pub struct Real {
     pub monitor_error: Option<String>,
     /// What can stop this run, printed at its start.
     pub stops: StopMethods,
+    /// X11 Private mode: the target's windows were minimized, moved to
+    /// another desktop or back (`RunHooks::window_changed`).
+    pub window_changed: Option<WindowChanged>,
 }
 
 /// Acting modes need a way for the user to stop the agent.
@@ -253,6 +256,7 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
         owner_token: None,
         drive,
+        window_changed: real.window_changed,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -423,7 +427,8 @@ mod linux {
                     })?),
                     _ => None,
                 };
-                let capture = x11::X11Capture::new(x, target)?;
+                let capture = x11::SharedCapture::new(x11::X11Capture::new(x, target)?);
+                let window_changed = target.is_some().then(|| capture.watch());
                 let input: Box<dyn Input> = if mode == Mode::Drive {
                     Box::new(x11::XTestInput::new(x11::X11::connect()?)?)
                 } else {
@@ -449,6 +454,7 @@ mod linux {
                     monitor,
                     monitor_error,
                     stops,
+                    window_changed,
                 })
             }
             DisplayServer::Wayland => {
@@ -496,6 +502,7 @@ mod linux {
                     monitor,
                     monitor_error,
                     stops,
+                    window_changed: None,
                 })
             }
         }

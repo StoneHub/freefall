@@ -253,11 +253,51 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def downloaded(exclude: str = "") -> str | None:
+# Parakeet detects these languages itself and takes no language option.
+# https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+_PARAKEET_V3_LANGUAGES = frozenset("en es fr de bg hr cs da nl et fi el hu it lv lt mt pl pt ro sk sl sv ru uk".split())
+
+
+def _whisper_languages(spec: str) -> set[str]:
+    """The codes a Whisper export knows: one <|xx|> token per language (Turbo
+    adds <|yue|>)."""
+    tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
+    if not isinstance(tokens, dict):
+        raise ValueError("invalid Whisper token table")
+    return {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+
+
+def _knows(spec: str, code: str) -> bool:
+    model = MODELS[spec]
+    if code in model.languages or (spec == "parakeet:v3" and code in _PARAKEET_V3_LANGUAGES):
+        return True
+    if model.kind != "whisper":
+        return False
+    try:
+        return code in _whisper_languages(spec)
+    except (OSError, ValueError):
+        return False  # not downloaded, being removed, or unreadable: no match
+
+
+def _by_language(language_hint: str) -> list[str]:
+    """The catalog with the models that know the spoken language first. Ties,
+    automatic detection and a language no model knows keep catalog order."""
+    from .languages import normalize_language
+
+    try:
+        code = normalize_language(language_hint)
+    except ValueError:
+        code = ""  # a bad setting must not replace the configured speech's error
+    return sorted(MODELS, key=lambda spec: not _knows(spec, code)) if code else list(MODELS)
+
+
+def downloaded(exclude: str | set[str] = "", *, language_hint: str = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
-    push to talk's fallback when the configured speech-to-text cannot work."""
-    for spec in MODELS:
-        if spec != exclude and problem(spec) is None:
+    push to talk's fallback when the configured speech-to-text cannot work.
+    One that knows `language_hint` comes before one that does not."""
+    skipped = {exclude} if isinstance(exclude, str) else exclude
+    for spec in _by_language(language_hint):
+        if spec not in skipped and problem(spec) is None:
             return spec
     return None
 
@@ -276,6 +316,34 @@ def installed(spec: str) -> bool:
     return True
 
 
+def _verified_file(path: Path, size: int, sha: str) -> bool:
+    """A previous install may already have the right file, even after a cancellation."""
+    try:
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        with path.open("rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest() == sha
+    except OSError as exc:
+        raise LocalSpeechError(f"Cannot read the speech model: {exc.strerror or exc}") from exc
+
+
+# Windows: another installer or a virus scan can briefly hold the destination
+# open; retry only the rename, never the download (same pattern as catalog.py).
+SHARING_RETRY_S = (0.001, 0.004, 0.016, 0.032, 0.064)
+
+
+def _replace_file(src: Path, dst: Path) -> None:
+    for delay in SHARING_RETRY_S:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    os.replace(src, dst)
+
+
 def ca_problem() -> str | None:
     """httpx loads SSL_CERT_FILE, or else SSL_CERT_DIR, when it builds a
     client, so a path that is not there fails every download. One line that
@@ -290,6 +358,29 @@ def ca_problem() -> str | None:
                 f"Point {var} at your CA certificates or unset it, then try again."
             )
     return None
+
+
+def _mb_hint(size: int) -> str:
+    """Add a decimal estimate for large files alongside the exact byte count."""
+    return f" ({size / 1_000_000:.1f} MB)" if size >= 1_000_000 else ""
+
+
+def _check_install_space(folder: Path, model: LocalModel) -> None:
+    """Reject a definite shortfall before copying or requesting the first file."""
+    try:
+        free = shutil.disk_usage(folder).free
+        # Count only absent files. Existing files may be reusable or need
+        # replacing, and the actual writes still handle changes in free space.
+        needed = sum(size for name, (_, size, _) in model.files.items() if not (folder / name).exists())
+    except OSError:
+        return
+    if free < needed:
+        shortfall = needed - free
+        raise LocalSpeechError(
+            f"Not enough disk space for the speech model. Missing files need {needed} bytes{_mb_hint(needed)}, "
+            f"{free} bytes{_mb_hint(free)} are free. Free at least {shortfall} more bytes{_mb_hint(shortfall)} "
+            "and try again."
+        )
 
 
 def install(
@@ -309,6 +400,7 @@ def install(
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise LocalSpeechError(f"Cannot create the speech model folder: {exc.strerror or exc}") from exc
+    _check_install_space(folder, model)
     total = sum(size for _, size, _ in model.files.values())
     done = 0
     client = http
@@ -355,7 +447,7 @@ def install(
                             progress(min(1.0, (done + got) / total))
                     if digest.hexdigest() != sha:
                         return False
-                    part.replace(target)
+                    _replace_file(part, target)
                     return True
                 finally:
                     part.unlink(missing_ok=True)
@@ -365,7 +457,14 @@ def install(
                     while chunk := f.read(CHUNK):
                         yield chunk
 
-            sources = [target, *(d / model.folder / remote for d in (other_copies() if copies is None else copies))]
+            # Do not copy a verified file onto itself. It may be open in a
+            # running recognizer and a second copy can need hundreds of MB.
+            if _verified_file(target, size, sha):
+                done += size
+                progress(done / total)
+                continue
+
+            sources = (d / model.folder / remote for d in (other_copies() if copies is None else copies))
             gone = 0
             revisions = (model.revision, *model.older)
             try:
@@ -446,8 +545,7 @@ class Model:
         # onnx-asr refuses a code without one, so any other hint detects.
         self.hint_languages = set(m.languages)
         if m.kind == "whisper":
-            tokens = json.loads((model_dir(spec) / "added_tokens.json").read_text(encoding="utf-8"))
-            self.hint_languages = {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+            self.hint_languages = _whisper_languages(spec)
         self.asr = onnx_asr.load_model(
             m.kind, str(model_dir(spec)), quantization=m.variant, sess_options=opts, providers=["CPUExecutionProvider"]
         )
@@ -469,6 +567,26 @@ _model: Model | SpeechWorker | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 _isolate = False  # set by preload: only the long-lived server needs the helper
 WORKER_FAILED = "On-device speech stopped. Please repeat."
+
+
+def language_fallback(spec: str, hint: str) -> str | None:
+    """The language Canary-style models use instead of an unsupported or
+    automatic hint: a code, "" when the speech helper holds it, or None when
+    the hint is used as given or the model detects the language itself."""
+    from .languages import normalize_language
+
+    model = MODELS.get(spec)
+    if model is None or not model.languages:
+        return None
+    if normalize_language(hint) in model.languages:
+        return None
+    # A warm model keeps the default it picked at load time, even after the
+    # user's language preferences change.
+    loaded = _model
+    if loaded is not None and loaded.spec == spec:
+        # The helper process keeps its decoder options; this one cannot read them.
+        return loaded.options["language"] if isinstance(loaded, Model) else ""
+    return language(model.languages)
 
 
 def wants_worker() -> bool:

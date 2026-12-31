@@ -17,7 +17,7 @@ import asyncio
 import pytest
 
 from brain_host import as_brain_host
-from test_drive_ask import ASKS, Wire, ack, consent, planner, started
+from test_drive_ask import ASKS, Wire, ack, consent, moves, planner, started
 from test_server import client, send
 
 from freefall import instant
@@ -62,9 +62,11 @@ def test_switch_to_an_app_is_an_instant_open():
 
 def test_switch_to_never_reads_a_folder_of_home(tmp_path):
     (tmp_path / "Projects").mkdir()
-    assert instant.match("open my Projects folder", home=tmp_path) == instant.Intent("open", text="~/Projects")
+    assert instant.match("open my Projects folder", home=tmp_path) == instant.Intent(
+        "open", text="~/Projects", local=True
+    )
     assert instant.match("switch to my Projects folder", home=tmp_path) == instant.Intent(
-        "open", text="Projects", switch=True
+        "open", text="Projects", switch=True, local=True
     )
 
 
@@ -149,6 +151,8 @@ def test_a_task_with_other_actions_never_activates(monkeypatch):
             await front(ws, "Code", c)
             return True
         await ack(ws, c, observed=dict(via="pid-events"))
+        if c["line"].startswith("click"):
+            await moves(ws)  # the click worked: done needs a change on screen (public #1297)
         return not c["line"].startswith("done")
 
     (w, end, s), _ = run_open_only(

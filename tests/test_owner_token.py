@@ -15,7 +15,8 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 
 from freefall.config import Config
 from freefall.server import OWNER_APP_ROLE, OWNER_BRAIN_ROLE, OWNER_TOKEN_ENV, Hub, owner_proof, take_owner_token
-from freefall.server.session import DriveNotAllowed, LiveStartError, Session
+from freefall.server import session as session_mod
+from freefall.server.session import DriveRefused, LiveStartError, Session
 
 STRANGERS = [
     {},  # no proof: another local process or user
@@ -113,19 +114,18 @@ def test_another_client_cannot_turn_confirmations_off_or_allow_drive(token):
             assert not s.owner
             assert s.confirmations is True
             assert s.consent is False
-            with pytest.raises(DriveNotAllowed, match="drive_allowed = true"):
+            with pytest.raises(DriveRefused, match="explicit app consent"):
                 s.validate_mode("drive")
-            # Withdrawing consent reverts to the missing-consent error.
+            # Withdrawing consent keeps the missing-consent refusal.
             await send(ws, "client.state", drive_consent=False)
             await asyncio.sleep(0.05)
-            with pytest.raises(ValueError, match="explicit app consent") as missing:
+            with pytest.raises(DriveRefused, match="explicit app consent"):
                 s.validate_mode("drive")
-            assert not isinstance(missing.value, DriveNotAllowed)
             # A later client.state cannot grant Drive either.
             await send(ws, "client.state", drive_consent=True)
             await asyncio.sleep(0.05)
             assert s.consent is False
-            with pytest.raises(DriveNotAllowed):
+            with pytest.raises(DriveRefused):
                 s.validate_mode("drive")
 
     asyncio.run(run())
@@ -138,11 +138,10 @@ def test_another_client_asking_for_drive_at_session_create_is_refused():
             async with client("drive", owner_token=None, drive_consent=True):
                 pass
         assert closed.value.rcvd.code == 1008
-        assert closed.value.rcvd.reason == DriveNotAllowed.MESSAGE
+        assert closed.value.rcvd.reason == session_mod.DRIVE_REFUSED
         assert "drive_allowed = true" in closed.value.rcvd.reason
-        assert "active server config" in closed.value.rcvd.reason
         assert "~/.config/freefall/config.toml" not in closed.value.rcvd.reason
-        assert len(DriveNotAllowed.MESSAGE.encode()) <= 123
+        assert len(session_mod.DRIVE_REFUSED.encode()) <= 123
 
     asyncio.run(run())
 
@@ -161,7 +160,7 @@ def test_custom_config_controls_drive_allowed_independently_of_default(tmp_path,
         refused_hub = Hub(config_mod.load_config(custom_cfg))
         answer = await _create(refused_hub, modes=["dry-run", "drive"], mode="drive", drive_consent=True)
         assert answer.code == 1008
-        assert answer.reason == DriveNotAllowed.MESSAGE
+        assert answer.reason == session_mod.DRIVE_REFUSED
         assert len(answer.reason.encode()) <= 123
         assert "~/.config/freefall/config.toml" not in answer.reason
 
@@ -175,17 +174,17 @@ def test_custom_config_controls_drive_allowed_independently_of_default(tmp_path,
 
 
 @pytest.mark.parametrize("extra", [{}, {"drive_consent": False}, {"drive_consent": "yes"}])
-def test_drive_missing_consent_keeps_generic_close_reason(extra):
+def test_drive_missing_consent_refuses_drive(extra):
     async def run():
         base = {"modes": ["dry-run", "drive"], "mode": "drive"}
         for hub in (Hub(Config()), Hub(Config(drive_allowed=True))):
             answer = await _create(hub, **base, **extra)
             assert answer.code == 1008
-            assert answer.reason == "invalid session.create or missing consent"
+            assert answer.reason == session_mod.DRIVE_REFUSED
         owner_hub = Hub(Config(), owner_token=APP_OWNER_TOKEN)
         owner_answer = await _create(owner_hub, **base, **owner_fields(), **extra)
         assert owner_answer.code == 1008
-        assert owner_answer.reason == "invalid session.create or missing consent"
+        assert owner_answer.reason == session_mod.DRIVE_REFUSED
         # A stranger on an owner-only brain is rejected before drive_allowed is checked.
         stranger = await _create(owner_hub, **base, drive_consent=True)
         assert stranger.code == 1008
@@ -278,3 +277,38 @@ def test_without_an_owner_token_no_client_is_the_owner():
     for fields in [owner_fields(), {"owner_token": APP_OWNER_TOKEN}, {}]:
         assert not hub.is_owner(fields)
     assert not hub.owner_only
+
+
+def test_a_hand_started_brain_names_drive_allowed_when_it_refuses_drive():
+    """The Mac app on a brain it did not start asks for Drive: the brain
+    still refuses (drive_allowed is off), but the close says why, so the app
+    can name the setting instead of showing the brain as not reachable
+    (public #2862). Background on the same brain still opens."""
+
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake"))  # no owner token: started by hand
+        answer = await _create(hub, mode="drive", modes=["dry-run", "background", "drive"], drive_consent=True)
+        assert answer.code == 1008
+        assert answer.reason == session_mod.DRIVE_REFUSED
+        assert "drive_allowed" in answer.reason and len(answer.reason.encode()) <= 123
+        assert not hub.sessions
+        opened = await _create(hub, mode="background", modes=["dry-run", "background", "drive"], drive_consent=True)
+        assert opened["type"] == "session.created"
+
+    asyncio.run(run())
+
+
+def test_other_bad_session_creates_keep_the_generic_close():
+    async def run():
+        hub = Hub(Config(provider="fake", decider="fake"))
+        answer = await _create(hub, mode="background", modes=["dry-run"])  # a mode the client did not offer
+        assert answer.code == 1008 and answer.reason == "invalid session.create or missing consent"
+
+    asyncio.run(run())
+
+
+def test_drive_refusal_is_still_a_value_error_for_mode_switches():
+    s = Session(Config())
+    s.modes, s.consent = {"dry-run", "drive"}, False
+    with pytest.raises(ValueError, match="drive requires explicit app consent"):
+        s.validate_mode("drive")

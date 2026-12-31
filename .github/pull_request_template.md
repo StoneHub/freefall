@@ -1,6 +1,7 @@
 <!--
-We review PRs that show their work and move the project forward: real bugs with
-a repro, measured speed or accuracy gains, and safety fixes. Fill in every
+We welcome changes that help Freefall finish hard real-world tasks.
+We close small edge-case fixes, including those from AI coding agents,
+when they make no visible difference to users. Fill in every
 section below; a check reads them when you open or edit this PR. The full rules
 are in CONTRIBUTING.md under "What a PR needs". Remove keys and personal data
 from everything you paste.
@@ -14,9 +15,13 @@ from everything you paste.
 
 ## Demo video
 
-<!-- A link to a short recording showing the problem, your fix working, and the tests:
-     YouTube, Loom or Vimeo, a video dragged into this description, or a link to an
-     .mp4, .mov or .webm file. You or your agent can record it. -->
+<!-- Every PR needs one unedited video. Link a Loom or upload an MP4.
+     Show your face or your whole screen throughout as you use Freefall.
+     No cuts, edits or synthetic demos. Hide private data before recording.
+     Before (main): Show where the workflow breaks and why it matters to the user.
+     After (your branch): Show Freefall completing the same hard real-world task
+     end to end in real apps or sites. Show the final result.
+     Synthetic tests and toy terminal demos cannot replace this recording. -->
 
 ## Before and after proof
 
@@ -45,6 +50,7 @@ from everything you paste.
 
 ## Checklist
 
+- [ ] My unedited video shows my face or my whole screen throughout, including the failure on main and Freefall completing the same task on my branch.
 - [ ] One topic, no unrelated changes, and nothing in release, signing, CI or secrets.
 - [ ] A test in this PR fails on main and passes here; `make ci` passes on my machine.
 - [ ] Tests stay offline: fake provider, synthetic frames, no network, no real input.

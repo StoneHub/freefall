@@ -7,14 +7,15 @@ and the CLI with the fake provider and a fake capture. No model, no input."""
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from freefall import cli
-from freefall.brain import RunResult
+from freefall.brain import Brain, RunResult
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
@@ -55,11 +56,237 @@ def test_anything_else_stays_one_task(text):
     assert queue.split(text) is None
 
 
+NOTE = "make a note in Notes with:\n   - milk\n   - eggs"
+
+
+def test_localized_checklists_skip_finished_tasks():
+    assert queue.split("任务清单：\n- [x] 打开邮件\n- [ ] 打开日历") == queue.TaskList(
+        ["打开日历"], checked=["打开邮件"]
+    )
+    assert queue.split("タスク一覧：\n（１）[x] メールを開く\n（２）[X] 地図を開く") == queue.TaskList(
+        [], checked=["メールを開く", "地図を開く"]
+    )
+    assert queue.split("任務列表：\n一、[X] 打開地圖") == queue.TaskList([], checked=["打開地圖"])
+    assert queue.split("任务清单：\n1、[x] 打开邮件\n3、[ ] 打开日历") is None
+    assert queue.split("任务清单：\n- [x] 打开邮件\n- [ ] 再打开日历") is None
+    with pytest.raises(ValueError, match="at most"):
+        queue.split("任务清单：\n- [x] 打开邮件" + "\n- [ ] 打开日历" * (queue.MAX_ITEMS + 1))
+
+
+def test_a_numbered_note_keeps_its_indented_bullets():
+    """Public #3528 (reported by NieHaiXiao): "1. " before a note whose body
+    is indented bullets made each bullet a task of its own."""
+    assert queue.from_texts([NOTE]).items == [NOTE]
+    assert queue.split("1. " + NOTE) is None
+    assert queue.from_texts(["1. " + NOTE]).items == ["1. " + NOTE]
+
+    listed = queue.split("1. " + NOTE + "\n2. Open Calendar")
+    assert listed == queue.TaskList([NOTE, "Open Calendar"])
+    assert queue.from_texts(["1. " + NOTE + "\n2. Open Calendar"]).items == [NOTE, "Open Calendar"]
+
+
+def test_numbered_steps_inside_a_note_stay_in_the_note():
+    """The Wi-Fi note of public #3528: its own "1. ... 2. ..." steps are the
+    note's text, and the next outer item is still a task of its own."""
+    note = "make a note in Notes with how to reach Wi-Fi:\n    1. Open Settings\n    2. Select Wi-Fi"
+    listed = queue.split("1. " + note + "\n2. Open Calendar\n3. Open Safari")
+    assert listed == queue.TaskList([note, "Open Calendar", "Open Safari"])
+
+    tabbed = queue.split("- write the steps down:\n\t1) Open Settings\n\t2) Select Wi-Fi\n- Open Mail")
+    assert tabbed == queue.TaskList(["write the steps down:\n\t1) Open Settings\n\t2) Select Wi-Fi", "Open Mail"])
+
+
+def test_an_open_child_under_a_checked_parent_still_runs():
+    """A checked parent is done, but an open box under it is not (public
+    #3528's caution): it runs, and a checked child is still not run."""
+    listed = queue.split("- [x] buy groceries\n  - [ ] milk\n  - [x] eggs\n- [ ] Open Calendar")
+    assert listed == queue.TaskList(["milk", "Open Calendar"], checked=["buy groceries", "eggs"])
+    nested = queue.split("- [ ] pack:\n  - passport\n  - charger\n- [x] book the hotel")
+    assert nested == queue.TaskList(["pack:\n  - passport\n  - charger"], checked=["book the hotel"])
+
+
+@pytest.mark.parametrize("pad", [" ", "  ", "   ", "\t"])
+def test_a_stray_space_before_the_next_number_is_still_the_next_task(pad):
+    """Public #3528: an extra space, or two, three or a
+    tab, before "2." made it part of task 1. The next number is the next task."""
+    assert queue.split("1. Open Notes\n" + pad + "2. Open Calendar") == queue.TaskList(["Open Notes", "Open Calendar"])
+    three = queue.split("1. Open Notes\n" + pad + "2. Open Calendar\n3. Open Mail")
+    assert three == queue.TaskList(["Open Notes", "Open Calendar", "Open Mail"])
+    assert queue.split("1) Open Notes\n" + pad + "2) Open Calendar\n" + pad + "3) Open Mail").items == [
+        "Open Notes",
+        "Open Calendar",
+        "Open Mail",
+    ]
+    # The stray item keeps its own indented lines.
+    padded = queue.split("1. Open Notes\n" + pad + "2. make a note with:\n" + pad + "    - milk\n3. Open Mail")
+    assert padded == queue.TaskList(["Open Notes", "make a note with:\n" + pad + "    - milk", "Open Mail"])
+
+
+def test_lines_indented_under_a_numbered_item_stay_with_it():
+    """Bullets and the item's own steps, with any indent, are its content;
+    its steps restart at 1, so their 2. is a step, not the next task."""
+    for pad in (" ", "  ", "   ", "\t"):
+        bullets = queue.split(f"1. make a note with:\n{pad}- milk\n{pad}- eggs\n2. Open Calendar")
+        assert bullets == queue.TaskList([f"make a note with:\n{pad}- milk\n{pad}- eggs", "Open Calendar"])
+        steps = queue.split(f"1. write down:\n{pad}1. Open Settings\n{pad}2. Select Wi-Fi\n2. Open Calendar")
+        assert steps == queue.TaskList([f"write down:\n{pad}1. Open Settings\n{pad}2. Select Wi-Fi", "Open Calendar"])
+    # Under a bullet, numbered lines are the bullet's own steps.
+    assert queue.split("- write down:\n  1. Open Settings\n  2. Select Wi-Fi\n- Open Mail").items == [
+        "write down:\n  1. Open Settings\n  2. Select Wi-Fi",
+        "Open Mail",
+    ]
+    # Indented prose is not a list line: the text is one task, as before.
+    assert queue.split("1. make a note with:\n   buy milk\n2. Open Calendar") is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1. make a note with:\n   milk and eggs\n2. Open Calendar",  # indented prose is not a list line
+        "1. a\n   - b\nplain prose in between\n2. c",
+        "In Mail:\n1. reply to Anna:\n   - say yes\n2. archive it",
+    ],
+)
+def test_nesting_never_splits_what_stayed_one_task(text):
+    assert queue.split(text) is None
+
+
+# A client trims a request before it sends it, so a pasted list whose every line
+# was indented arrives with its first line at the margin and the rest indented.
+@pytest.mark.parametrize(
+    "pasted, items",
+    [
+        ("  1. open Notes\n  2. open Mail\n  3. open Safari", ["open Notes", "open Mail", "open Safari"]),
+        ("\t1.\topen Notes\n\t2.\topen Mail\n\t3.\topen Safari", ["open Notes", "open Mail", "open Safari"]),
+        ("\t•\topen Notes\n\t•\topen Mail\n\t•\topen Safari", ["open Notes", "open Mail", "open Safari"]),
+        ("\n".join(f"{i:>2}. task {i}" for i in range(1, 12)), [f"task {i}" for i in range(1, 12)]),
+    ],
+    ids=["spaces", "tabs", "macOS bullets", "right-aligned numbers"],
+)
+def test_a_pasted_list_that_lost_its_first_indent_is_still_its_tasks(pasted, items):
+    assert pasted[0].isspace()
+    assert queue.split(pasted) == queue.TaskList(items)
+    assert queue.split(pasted.strip()) == queue.TaskList(items)
+
+
+def test_an_extra_space_before_the_next_number_is_not_nesting():
+    """The follow-up in public #3528: a stray space made task 2 part of task 1."""
+    assert queue.split("1. open Notes\n 2. open Mail\n3. open Safari") == queue.TaskList(
+        ["open Notes", "open Mail", "open Safari"]
+    )
+
+
+def test_a_pasted_list_that_lost_its_first_indent_keeps_its_nested_lines():
+    steps = "  1. write the steps down:\n     1. Open Settings\n     2. Select Wi-Fi\n  2. open Mail"
+    listed = queue.TaskList(["write the steps down:\n     1. Open Settings\n     2. Select Wi-Fi", "open Mail"])
+    assert queue.split(steps) == listed
+    assert queue.split(steps.strip()) == listed
+
+    bullets = "\t•\tmake a note with:\n\t\t•\tmilk\n\t\t•\teggs\n\t•\topen Mail"
+    listed = queue.TaskList(["make a note with:\n\t\t•\tmilk\n\t\t•\teggs", "open Mail"])
+    assert queue.split(bullets) == listed
+    assert queue.split(bullets.strip()) == listed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- make a note with:\n  - milk\n  - eggs",  # nested bullets, or a list that lost its indent: not known
+        "1. write the steps down:\n   1. Open Settings\n   2. Select Wi-Fi",
+        "• make a note with:\n\t• milk\n\t• eggs",
+    ],
+)
+def test_one_item_and_its_own_lines_stay_one_task(text):
+    assert queue.split(text) is None
+
+
 def test_cli_texts_make_a_list_and_the_keep_going_line_is_not_a_task():
     listed = queue.from_texts(["open Notes", "keep going if one fails", "open Safari"])
     assert listed.items == ["open Notes", "open Safari"] and listed.keep_going
     assert queue.from_texts(["open Notes"]).items == ["open Notes"]
     assert queue.from_texts(["1. a\n2. b"]).items == ["a", "b"]
+
+
+def test_cli_texts_split_a_list_given_next_to_other_texts():
+    """Public #3480: a list in one `--text` next to another `--text` is still
+    a list, with its keep-going line and its checked items."""
+    listed = queue.from_texts(["1. open Notes\n2. open Safari", "keep going if one fails"])
+    assert listed.items == ["open Notes", "open Safari"] and listed.keep_going
+
+    before = queue.from_texts(["keep going if one fails", "1. open Notes\n2. open Safari"])
+    assert before.items == ["open Notes", "open Safari"] and before.keep_going
+
+    combined = queue.from_texts(["1. open Notes\n2. open Safari\nkeep going if one fails", "open Mail"])
+    assert combined.items == ["open Notes", "open Safari", "open Mail"] and combined.keep_going
+
+    content = queue.from_texts(["make a note with:\n- milk\n- eggs", "keep going if one fails"])
+    assert content.items == ["make a note with:\n- milk\n- eggs"] and not content.keep_going
+
+    checklist = queue.from_texts(["- [x] already done\n- [ ] open Safari\n- [ ] open Notes", "keep going if one fails"])
+    assert checklist.items == ["open Safari", "open Notes"]
+    assert checklist.checked == ["already done"] and checklist.keep_going
+
+    all_done = queue.from_texts(["- [x] pay rent\n- [x] send invoice", "keep going if one fails"])
+    assert all_done.items == [] and all_done.checked == ["pay rent", "send invoice"] and not all_done.keep_going
+
+    mixed = queue.from_texts(["- [x] pay rent\n- [x] send invoice", "open Mail"])
+    assert mixed.items == ["open Mail"] and mixed.checked == ["pay rent", "send invoice"]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("任务清单：\n1、打开备忘录\n2、打开日历", ["打开备忘录", "打开日历"]),
+        ("任務清單：\n１．打開備忘錄\n２．打開日曆", ["打開備忘錄", "打開日曆"]),
+        ("タスク一覧：\n（１）メモを開く\n（２）カレンダーを開く", ["メモを開く", "カレンダーを開く"]),
+        (
+            "任务列表:\r\n一、查找 ＡＢＣ－１２\r\n\r\n2）检查“预算”\r\n（３）整理记录",
+            ["查找 ＡＢＣ－１２", "检查“预算”", "整理记录"],
+        ),
+        ("タスクリスト:\n1. メモを開く\n二、予定を確認する", ["メモを開く", "予定を確認する"]),
+    ],
+    ids=["simplified", "traditional", "japanese", "mixed", "spaced"],
+)
+def test_localized_task_lists_preserve_the_item_text(text, expected):
+    assert queue.split(text) == queue.TaskList(expected)
+    assert queue.from_texts([text]) == queue.TaskList(expected)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1、打开备忘录\n2、打开日历",
+        "在备忘录中写入：\n1、苹果\n2、梨",
+        "引用这段话：\n任务清单：\n1、打开备忘录\n2、打开日历",
+        "手順：\n（１）設定を開く\n（２）保存する",
+        "確認後に送信：\n1、宛先を確認する\n2、送信する",
+        "任务清单：\n1、核对库存\n2、如果库存充足才下单",
+        "任务清单：\n1、核对价格\n2、金额低于预算时才下单",
+        "任务列表：\n1、校对收件人\n2、审批后发送邮件",
+        "任務清單：\n1、檢查收件人\n2、確認後再發送",
+        "タスク一覧：\n1、金額を確認する\n2、予算内なら注文する",
+        "タスクリスト：\n1、宛先を確認する\n2、承認後に送信する",
+        "任务清单：\n1、核对草稿\n2、Send the draft if approved",
+        "任务清单：\n1、写下这些条件：\n2、打开首页",
+        "任务清单：\n1、整理资料\n未编号的条件\n2、核对报价",
+        "任务清单：\n1、整理资料\n3、核对报价",
+        "任务清单：\n1、整理资料\n一、核对报价",
+        "任务清单：\n1、整理资料\n2、",
+        "任务清单：\n1．2.3\n2．0.1",
+        "任务清单：\n1、‘整理资料’\n2、‘核对报价’",
+        "任务清单：\n1、整理资料\n2、核对报价\n继续执行",
+    ],
+)
+def test_localized_lists_preserve_ambiguous_requests_as_one(text):
+    assert queue.split(text) is None
+    assert queue.from_texts([text]) == queue.TaskList([text])
+
+
+def test_localized_task_lists_keep_the_same_limit_without_truncating():
+    request = "任务清单：\n" + "\n".join(f"{i}、任务{i}" for i in range(1, 21))
+    assert queue.split(request) == queue.TaskList([f"任务{i}" for i in range(1, 21)])
+    assert queue.split(request + "\n21、任务21") is None
+    assert queue.split("任务清单：\n一、仅此一项") is None
 
 
 # --------------------------------------------------------------------- runner
@@ -180,6 +407,65 @@ def test_the_session_runs_a_list_in_order_each_task_with_its_own_brain():
     with_session(body)
 
 
+@pytest.mark.parametrize("platform", ["windows", "linux"])
+def test_localized_task_list_requires_a_new_confirmation_and_stops_on_decline(monkeypatch, platform):
+    from brain_host import as_brain_host
+    from test_server import ack, client, frame, send
+
+    # A simulated client acknowledges one shortcut, then declines the next.
+    # The third task must never start or inherit the first task's approval.
+    # Under the Windows Background chord rule, chord lines are refused before
+    # they are sent, so there the risky line is Delete, which asks outside a
+    # text input.
+    risky = "press delete" if platform == "windows" else "press ctrl+w"
+    script = f'{risky}\ndone "ok"\n'
+    as_brain_host(monkeypatch, platform)
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script=script))
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", '{"risk":0,"step_done":1.0}')
+
+    async def run():
+        async with client("background", target_app="FixtureApp", platform=platform) as (ws, session):
+            text = "任务清单：\n１、关闭标签页甲\n2．关闭标签页乙\n（３）关闭标签页丙"
+            first = await session.call("run_task", text=text)
+            assert len(first.get("list", [])) == 3
+            questions, actions = [], []
+            async with asyncio.timeout(10):
+                while True:
+                    event = json.loads(await ws.recv())
+                    kind, data = event["type"], event["data"]
+                    if kind == "confirm.request":
+                        questions.append(data["confirm_id"])
+                        await send(ws, "confirm.reply", confirm_id=questions[-1], approved=len(questions) == 1)
+                    elif kind == "computer.commands":
+                        for cmd in data["cmds"]:
+                            await ack(ws, cmd)
+                            if cmd["line"].startswith("press"):
+                                actions.append(cmd["line"])
+                                await ws.send(frame(18, "black"))
+                                await send(ws, "media.frame.meta", seq=18, display=7)
+                    elif kind == "task.updated" and data["task_id"] == first["list"][-1] and data["state"] == "stopped":
+                        break
+            assert len(questions) == len(set(questions)) == 2
+            assert actions == [risky]
+            assert [t["state"] for t in await session.call("tasks")] == ["done", "stopped", "stopped"]
+
+    asyncio.run(run())
+
+
+def test_the_session_runs_each_task_of_a_pasted_macos_list():
+    """macOS writes a bulleted list as TAB, bullet, TAB; the Mac app sends it trimmed."""
+    log = []
+
+    async def body(s):
+        scripted(s, ["done", "done", "done"], log)
+        await s.start(user=True, text="\t•\topen Notes\n\t•\tmake a note\n\t•\topen Safari\n".strip())
+        await (s.list_job or s.job)
+        assert log == ["open Notes", "make a note", "open Safari"]
+        assert [t["outcome"] for t in await s.call("tasks")] == ["completed"] * 3
+
+    with_session(body)
+
+
 def test_the_session_stops_the_list_after_a_failure_and_says_why_on_the_rest():
     log = []
 
@@ -247,6 +533,70 @@ def test_a_follow_up_while_one_task_runs_runs_after_it():
         await s.list_job
         assert log == ["make a note milk", "then write a summary"]
         assert [t["outcome"] for t in await s.call("tasks")] == ["completed", "completed"]
+
+    with_session(body)
+
+
+@pytest.mark.parametrize("typed", [True, False], ids=["typed", "spoken"])
+def test_every_task_of_a_list_keeps_whether_it_was_typed(typed):
+    # Grounding skips long typed tasks only (#1953): also those a list, or a
+    # follow-up queued behind a running task, starts later on.
+    log = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        made = scripted(s, ["hold", "done", "done", "done", "done"], log, hold)
+        await s.start(LIST, user=True, typed=typed)
+        await asyncio.sleep(0.05)
+        await s.start("then write a summary", user=True, typed=typed)  # joins the list
+        await s.start("describe this chart", user=True, typed=not typed)  # its own mark, not the list's
+        hold.set()
+        await s.list_job
+        assert len(log) == 5
+        assert [b.typed_task for b in made] == [typed] * 4 + [not typed]
+
+    with_session(body)
+
+
+def test_a_typed_request_that_arrives_as_the_list_ends_is_still_typed():
+    # The list has closed but still reports its end: queue_next starts the
+    # request as usual, with its mark (#1953).
+    async def body(s):
+        made = scripted(s, ["done"], [])
+        s.list_job = asyncio.create_task(asyncio.sleep(0.01))
+        await s.queue_next("summarize this page", user=True, typed=True)
+        await s.job
+        assert [b.typed_task for b in made] == [True]
+
+    with_session(body)
+
+
+def cjk_list(start, count):
+    return "任务清单：\n" + "\n".join(f"{i}、任务{start + i - 1}" for i in range(1, count + 1))
+
+
+@pytest.mark.parametrize("first, accepted", [(18, True), (19, False)])
+def test_a_localized_follow_up_list_keeps_the_same_limit(first, accepted):
+    # 18 + 2 reaches the limit and joins; 19 + 2 would pass it: refused, and
+    # nothing of the follow-up is queued (public #3234).
+    log = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        scripted(s, ["hold"] + ["done"] * (queue.MAX_ITEMS - 1), log, hold)
+        started = await s.start(cjk_list(1, first), user=True)
+        assert len(started["list"]) == first
+        await asyncio.sleep(0.05)
+        if accepted:
+            joined = await s.start(cjk_list(first + 1, 2), user=True)
+            assert len(joined["list"]) == queue.MAX_ITEMS == 20
+        else:
+            with pytest.raises(ValueError, match="at most 20 tasks"):
+                await s.start(cjk_list(first + 1, 2), user=True)
+        hold.set()
+        await s.list_job
+        total = first + 2 if accepted else first
+        assert log == [f"任务{i}" for i in range(1, total + 1)]
 
     with_session(body)
 
@@ -397,6 +747,26 @@ def test_cli_runs_each_text_as_its_own_task(monkeypatch, tmp_path, capsys):
     prompts = [c["messages"][-1].content for c in planner.calls]
     assert "[active] first job" in prompts[0] and "[active] second job" in prompts[1]
     assert "task 1/2: first job" in out and "task 2/2: second job" in out and "task list: 2 of 2 done" in out
+
+
+def test_cli_marks_each_text_of_a_list_typed(monkeypatch, tmp_path, capsys):
+    typed = []
+    run_brain = Brain.run
+
+    async def record(self, task, **kw):
+        typed.append(self.typed_task)
+        return await run_brain(self, task, **kw)
+
+    monkeypatch.setattr(Brain, "run", record)
+    cli_run(monkeypatch, tmp_path, ["first job", "second job"], ['done "one"\n', 'done "two"\n'], capsys)
+    assert typed == [True, True]
+
+
+def test_localized_task_list_reaches_the_cli_as_two_tasks(monkeypatch, tmp_path, capsys):
+    text = "タスク一覧：\n（１）資料を整理する\n（２）予定を確認する"
+    rc, titles, planner, _ = cli_run(monkeypatch, tmp_path, [text], ['done "one"\n', 'done "two"\n'], capsys)
+    assert rc == 0 and len(planner.calls) == 2
+    assert titles == [("資料を整理する", "done"), ("予定を確認する", "done")]
 
 
 def test_cli_stops_the_list_after_a_task_that_did_not_finish(monkeypatch, tmp_path, capsys):
@@ -671,6 +1041,36 @@ def test_a_question_still_stops_the_rest_of_a_written_list():
     with_session(body)
 
 
+def test_a_list_queued_behind_a_running_task_still_stops_at_a_question():
+    # Public #3547 (reported by NieHaiXiao): the lines of a list sent while
+    # another task runs are tasks, not the answer to a question one of them asks.
+    ran = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        scripted(s, ["hold", "asked", "done"], ran, hold)
+        await s.start("Summarize my notes", user=True)
+        await s.start("1. Book a table\n2. Open Calendar", user=True)
+        hold.set()
+        await s.list_job
+        assert ran == ["Summarize my notes", "Book a table"]
+        assert [t["state"] for t in await s.call("tasks")][2:] == ["stopped"]
+
+    with_session(body)
+
+
+def test_the_same_list_sent_to_an_idle_session_stops_at_its_question_too():
+    ran = []
+
+    async def body(s):
+        scripted(s, ["asked", "done"], ran)
+        await s.start("1. Book a table\n2. Open Calendar", user=True)
+        await s.list_job
+        assert ran == ["Book a table"]
+
+    with_session(body)
+
+
 def test_a_closing_session_starts_no_next_task():
     log = []
 
@@ -695,6 +1095,56 @@ def test_the_report_counts_a_dismissed_task_as_dismissed_not_done():
 
 # ------------------------------------------- Markdown checklists (public #3324)
 CHECKLIST = "Tasks:\n- [x] Completed one\n- [ ] Read new\n- [X] Completed two\n- [ ] Compare new"
+ONE_DONE = "- [x] Already done"
+OVER_LIMIT = ONE_DONE + "".join(f"\n- [ ] Draft {i}" for i in range(queue.MAX_ITEMS + 1))
+
+
+@pytest.mark.parametrize("text, reason", [(ONE_DONE, "already checked off"), (OVER_LIMIT, "at most 20 tasks")])
+def test_checked_boundaries_never_start_a_raw_task(text, reason):
+    log = []
+
+    async def body(s):
+        scripted(s, ["done"], log)
+        with pytest.raises(ValueError, match=reason):
+            await s.start(text, user=True)
+        assert not log and await s.call("tasks") == []
+
+    with_session(body)
+
+
+@pytest.mark.parametrize("text, reason", [(ONE_DONE, queue.ALL_CHECKED), (OVER_LIMIT, "at most 20 tasks")])
+def test_checked_boundaries_never_run_as_one_cli_task(monkeypatch, tmp_path, capsys, text, reason):
+    rc, titles, planner, out = cli_run(monkeypatch, tmp_path, [text], ['done "x"\n'], capsys)
+    assert rc == 2 and not titles and not planner.calls
+    assert reason in out
+
+
+def test_oversized_checklist_follow_up_leaves_the_running_list_intact():
+    log = []
+
+    async def body(s):
+        hold = asyncio.Event()
+        scripted(s, ["hold", "done"], log, hold)
+        await s.start("1. First\n2. Second", user=True)
+        try:
+            with pytest.raises(ValueError, match="at most 20 tasks"):
+                await s.start(OVER_LIMIT, user=True)
+            assert [t["title"] for t in await s.call("tasks")] == ["First", "Second"]
+        finally:
+            hold.set()
+        await s.list_job
+        assert log == ["First", "Second"]
+
+    with_session(body)
+
+
+def test_checked_boundaries_keep_the_limit_on_open_items_and_leave_note_content_alone():
+    at_limit = OVER_LIMIT.rsplit("\n", 1)[0]
+    listed = queue.from_texts([at_limit])
+    assert listed.items == [f"Draft {i}" for i in range(queue.MAX_ITEMS)]
+    assert listed.checked == ["Already done"]
+    note = OVER_LIMIT + "\nPut the list above into a note."
+    assert queue.split(note) is None
 
 
 def test_a_checklist_runs_only_its_open_items():
@@ -743,6 +1193,43 @@ def test_the_session_refuses_a_checklist_with_every_item_checked():
         with pytest.raises(ValueError, match="already checked off"):
             await s.start(text="- [x] a\n- [x] b", user=False)  # as MCP's run_task calls it
         assert log == [] and await s.call("tasks") == []
+
+    with_session(body)
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_local_run_task_refuses_an_all_checked_list_before_screen_setup(monkeypatch, unavailable):
+    # MCP reaches call() before start() (public #3615): a missing desktop must
+    # not mask the all-checked reason, and a working one must not start capture.
+    backend = Mock(name="make_backend", side_effect=ValueError("test backend unavailable") if unavailable else None)
+    display, capturer = Mock(name="pick_display"), Mock(name="Capturer")
+    monkeypatch.setattr("freefall.capture.backends.make_backend", backend)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", display)
+    monkeypatch.setattr("freefall.capture.capturer.Capturer", capturer)
+
+    async def body(s):
+        with pytest.raises(queue.AllChecked, match="already checked off"):
+            await s.call("run_task", text="- [x] a\n- [X] b", mode="dry-run")
+        backend.assert_not_called()
+        display.assert_not_called()
+        capturer.assert_not_called()
+        assert s.capture is None and await s.call("tasks") == []
+
+    with_session(body)
+
+
+def test_local_run_task_still_checks_the_mode_and_needs_a_screen_for_open_items(monkeypatch):
+    backend = Mock(name="make_backend", side_effect=ValueError("test backend unavailable"))
+    monkeypatch.setattr("freefall.capture.backends.make_backend", backend)
+
+    async def body(s):
+        with pytest.raises(ValueError, match="mode unavailable"):
+            await s.call("run_task", text="- [x] a\n- [x] b", mode="unknown")
+        backend.assert_not_called()
+        with pytest.raises(ValueError, match="test backend unavailable"):
+            await s.call("run_task", text="- [x] a\n- [ ] b", mode="dry-run")
+        backend.assert_called_once()
+        assert s.capture is None and await s.call("tasks") == []
 
     with_session(body)
 

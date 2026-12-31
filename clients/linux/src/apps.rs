@@ -248,7 +248,7 @@ mod tests {
             "javascript:alert(1)",
             "https://",
             "https://a b",
-            "mailto:a@b.c",
+            "mailto:user@example.com",
             "-new",
         ] {
             assert!(!is_web_link(no), "{no}");

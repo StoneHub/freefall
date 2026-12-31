@@ -18,6 +18,7 @@ import Testing
         x.frontmostPID = { 4242 }
         x.ownWindowAt = { _ in false }
         x.ownWindowHasKeys = { false }
+        x.readFocus = { _ in .element(FocusedInput(role: "AXTextField", editable: true, name: "Field")) }
         x.typesIntoSecureField = { false }
         x.overlayYield = OverlayYield()
         return x

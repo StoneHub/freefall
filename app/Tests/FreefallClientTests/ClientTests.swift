@@ -51,6 +51,115 @@ import Testing
         #expect(backend("dry-run") == nil)
     }
 
+    @Test func browserTabClickRequiresNativeBrowserRadio() {
+        for bundle in ["com.google.Chrome", "com.apple.Safari"] {
+            #expect(Executor.browserTab(role: "AXRadioButton", bundleID: bundle, native: { true }))
+            #expect(!Executor.browserTab(role: "AXRadioButton", bundleID: bundle, native: { false }))
+            #expect(!Executor.browserTab(role: "AXButton", bundleID: bundle, native: { true }))
+        }
+        #expect(!Executor.browserTab(role: "AXRadioButton", bundleID: "com.apple.finder", native: { true }))
+        #expect(!Executor.browserTab(role: "AXRadioButton", bundleID: nil, native: { true }))
+    }
+
+    @Test func browserTabRequiresItsOwnTitleOrGroup() {
+        // Stand-ins for Chrome's tab, its group and title, and an overlay.
+        // AXParent is unavailable, so only AXChildren proves membership.
+        let tab = AXNode.application(pid: 90_011)
+        let group = AXNode.application(pid: 90_012)
+        let title = AXNode.application(pid: 90_013)
+        let overlay = AXNode.application(pid: 90_014)
+        let roles = [tab.pid: "AXRadioButton", group.pid: "AXGroup", title.pid: "AXStaticText"]
+        func accepts(_ hit: AXNode, covering: String = "AXButton") -> Bool {
+            Executor.tabHit(hit, tab: tab, parent: { _ in nil }, role: { roles[$0.pid] ?? covering }, children: {
+                if $0.pid == tab.pid { return [group] }
+                return $0.pid == group.pid ? [title] : []
+            })
+        }
+        #expect(accepts(tab))
+        #expect(accepts(title))
+        #expect(accepts(group))
+        for role in ["AXStaticText", "AXGroup", "AXButton", "AXWindow", "AXDialog"] {
+            #expect(!accepts(overlay, covering: role))
+        }
+    }
+
+    @Test func chromeCanHitTheSameTabStripInBothProbes() {
+        let executor = Executor(mode: .drive)
+        let tab = AXNode.application(pid: 90_031)
+        let tabs = AXNode.application(pid: 90_032)
+        let strip = AXNode.application(pid: 90_033)
+        let overlay = AXNode.application(pid: 90_034)
+        let centre = CGPoint(x: 264, y: 72.5)
+        executor.parentOf = { n in
+            if n.pid == tab.pid { return tabs }
+            return n.pid == tabs.pid ? strip : nil
+        }
+        let roles = [tab.pid: "AXRadioButton", tabs.pid: "AXTabGroup", strip.pid: "AXGroup"]
+        func accepts(_ local: AXNode?, _ system: AXNode?, foreign: pid_t? = nil, covering: String = "AXGroup") -> Bool {
+            executor.systemTabHit = { $0 == centre ? system : nil }
+            return executor.browserTabHit(local, tab: tab, centre: centre,
+                                          pid: { $0.pid == foreign ? 999 : 52669 },
+                                          role: { roles[$0.pid] ?? covering })
+        }
+        #expect(accepts(strip, strip))
+        #expect(accepts(strip, tabs))
+        #expect(!accepts(strip, tabs, foreign: tabs.pid))
+        #expect(!accepts(strip, tabs, foreign: strip.pid))
+        #expect(!accepts(nil, strip))
+        #expect(!accepts(strip, nil))
+        for role in ["AXGroup", "AXButton", "AXWindow", "AXDialog", "AXPopover"] {
+            #expect(!accepts(strip, overlay, covering: role))
+            #expect(!accepts(overlay, strip, covering: role))
+        }
+    }
+
+    @Test func chromeHitsAPassiveSiblingOfTheTabGroup() {
+        let executor = Executor(mode: .drive)
+        let tab = AXNode.application(pid: 90_041)
+        let tabs = AXNode.application(pid: 90_042)
+        let shared = AXNode.application(pid: 90_043)
+        let sibling = AXNode.application(pid: 90_044)
+        let overlay = AXNode.application(pid: 90_045)
+        let strip = CGRect(x: 136, y: 52, width: 732, height: 41)
+        let centre = CGPoint(x: 264, y: 72.5)
+        let roles = [tab.pid: "AXRadioButton", tabs.pid: "AXTabGroup", shared.pid: "AXGroup"]
+        executor.parentOf = { n in
+            if n.pid == tab.pid { return tabs }
+            return n.pid == tabs.pid || n.pid == sibling.pid ? shared : nil
+        }
+        func accepts(_ hit: AXNode, _ system: AXNode, role: String = "AXGroup", foreign: pid_t? = nil,
+                     offset: CGFloat = 0, passive: Bool = true) -> Bool {
+            executor.systemTabHit = { $0 == centre ? system : nil }
+            executor.itemFrame = { $0.pid == tabs.pid ? strip : strip.offsetBy(dx: offset, dy: 0) }
+            return executor.browserTabHit(hit, tab: tab, centre: centre,
+                                          pid: { $0.pid == foreign ? 999 : 52669 },
+                                          role: { roles[$0.pid] ?? role }, passive: { _ in passive })
+        }
+        #expect(accepts(sibling, sibling))
+        #expect(accepts(shared, sibling, offset: 2))
+        #expect(!accepts(sibling, sibling, offset: 3))
+        #expect(!accepts(shared, sibling, offset: 3))
+        #expect(!accepts(sibling, sibling, passive: false))
+        #expect(!accepts(sibling, shared, foreign: sibling.pid))
+        #expect(!accepts(shared, sibling, foreign: sibling.pid))
+        #expect(!accepts(sibling, overlay))
+        for role in ["AXButton", "AXDialog", "AXSheet", "AXPopover", "AXWindow"] {
+            #expect(!accepts(sibling, sibling, role: role))
+        }
+    }
+
+    @Test func pageTextIsPressedWithAClickNotAXPress() {
+        // A live run: WebKit's AXPress on GitHub's label row ("bug Popular",
+        // AXStaticText) reported ok and changed nothing, ten turns running.
+        #expect(Executor.pressesByClick(role: "AXStaticText", axOnly: false))
+        // An AX-only line never sends a click: it keeps AXPress.
+        #expect(!Executor.pressesByClick(role: "AXStaticText", axOnly: true))
+        // Controls keep AXPress, as before.
+        for role in ["AXButton", "AXPopUpButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXCell", "AXRow"] {
+            #expect(!Executor.pressesByClick(role: role, axOnly: false))
+        }
+    }
+
     @Test func elementCommandsAreRefusedOutsideTheTargetApp() {
         let node = AXNode.application(pid: 1)  // launchd: never acted on, only its pid is read
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
@@ -60,14 +169,31 @@ import Testing
         // any mode (Guide refuses it before looking).
         for mode in InputMode.allCases {
             let none = Executor(mode: mode)
+            none.menuBarPanelPIDs = { [] }
             none.frontmostPID = { nil }
             let out = none.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
             #expect(!out.ok && out.error == (mode == .guide ? Executor.guideRefusal : "no_target_app") && out.planned.isEmpty)
             let other = Executor(mode: mode)
+            other.menuBarPanelPIDs = { [] }
             other.frontmostPID = { 42 }
             let off = other.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
             #expect(!off.ok && off.error == (mode == .guide ? Executor.guideRefusal : "off_target_element") && off.planned.isEmpty)
         }
+        // A web page: the Local Network prompt (UserNotificationCenter) came
+        // over Chrome before `press #33`. Still refused before any AX read,
+        // now under its own code that names a permission prompt.
+        for mode in [InputMode.drive, .background] {
+            let prompt = Executor(mode: mode)
+            prompt.menuBarPanelPIDs = { [] }
+            prompt.frontmostPID = { 42 }
+            prompt.bundleOfPID = { $0 == 42 ? "com.apple.UserNotificationCenter" : nil }
+            let out = prompt.executeElement(.pressElement(n: 1), node: node, expected: snap, mapping: nil)
+            #expect(!out.ok && out.error == Executor.systemPromptInFront && out.via == "none" && out.planned.isEmpty)
+            #expect(out.observed["detail"]?.contains("permission prompt") == true)
+            #expect(prompt.postedCount == 0)
+        }
+        #expect(Executor.isPromptHost("com.apple.coreservices.uiagent") && !Executor.isPromptHost("com.google.Chrome")
+            && !Executor.isPromptHost(nil))
         // The element belongs to another process than the target: refused before any AX read or action.
         let finder = Executor(mode: .background, targetApp: "com.apple.finder")
         if Apps.find("com.apple.finder") != nil {
@@ -88,17 +214,26 @@ import Testing
         e.frontmostWait = 0.05
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = { _ in true }
+        Self.focusInTextField(e)
         e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         var clicks = 0
         let out = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
                                     clickCenter: { clicks += 1; return ExecOutcome(ok: true, via: "stub-click") })
         #expect(!out.ok && out.error == "off_target_element")
+        #expect(out.via == "stub-click")  // the click went out: not "none"
         #expect(clicks == 1)  // it tried to bring the target forward first
         #expect(poster.log.isEmpty && e.postedCount == 0)
         // A refused click (e.g. another window covers the field) also posts no keys.
         let blocked = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
                                         clickCenter: { ExecOutcome(ok: false, error: "off_target_window: blocked", via: "none") })
-        #expect(blocked.error == "off_target_window: blocked" && poster.log.isEmpty)
+        #expect(blocked.error == "off_target_window: blocked" && blocked.via == "none" && poster.log.isEmpty)
+        // Clicked, then the keys themselves are refused: the click still counts.
+        e.boundTarget = { nil }
+        e.frontmostPID = { 42 }
+        let gone = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { false }, axInsert: { nil },
+                                     clickCenter: { ExecOutcome(ok: true, via: "stub-click") })
+        #expect(gone.error == "no_target_app" && gone.via == "stub-click" && poster.log.isEmpty)
+        e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         // Once the target is frontmost the key fallback runs (recorded here, not posted).
         e.frontmostPID = { 42 }
         let typed = e.typeIntoElement("Jev", pid: 42, mapping: nil, focus: { true }, axInsert: { nil },
@@ -116,9 +251,18 @@ import Testing
         e.frontmostWait = 0
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
         e.targetAlive = alive
+        Self.focusInTextField(e)
         e.bringForward = { _ in }
         e.typesIntoSecureField = { false }  // not a password field (the stub pid cannot be read)
         return (e, poster)
+    }
+
+    /// Drive types only into a verified text field (InputFocus.swift); these
+    /// tests are about where keys go, so a text field has keyboard focus.
+    static func focusInTextField(_ e: Executor) {
+        e.readFocus = { _ in .element(FocusedInput(role: "AXTextField", editable: true, name: "Search")) }
+        e.readElementAt = { _, _ in .unreadable }  // never the real screen's hit test
+        e.focusSleep = { _ in }
     }
 
     /// Keys, like a press, first bring the shared app to the front.
@@ -409,9 +553,17 @@ import Testing
             // Other keys are not refused for the field.
             let other = Executor(mode: mode, targetApp: nil, poster: RecordingPoster())
             other.typesIntoSecureField = { Issue.record("no focus read for \(mode)"); return true }
+            // cmd+c reads focus only for its clipboard report (its own seam),
+            // which a password field drops; the chord itself is not refused.
+            var copyRead = false
+            other.copySourceIsSecure = { copyRead = true; return true }
             for cmd: Command in [.press(keys: ["tab"]), .press(keys: ["cmd", "c"]), .press(keys: ["cmd", "space"]),
                                  .press(keys: ["control", "space"]), .hold(key: "shift")] {
-                #expect(other.execute(cmd, mapping: nil).error != "secure_field", "\(cmd)")
+                copyRead = false
+                let out = other.execute(cmd, mapping: nil)
+                #expect(out.error != "secure_field", "\(cmd)")
+                #expect(out.observed["copied_text"] == nil, "\(cmd)")
+                if cmd != .press(keys: ["cmd", "c"]) { #expect(!copyRead, "\(cmd)") }  // only the copy chord asks
             }
         }
     }
@@ -699,12 +851,14 @@ import Testing
             let app = StackedWindow(x: 100, y: 100, w: 200, h: 100, isTarget: true)
             let pill = StackedWindow(x: 140, y: 140, w: 100, h: 26, isTarget: false, owner: "Freefall")
             ex.windowStack = {
+                // Check at the first hit test, before the 0.4 s yield can expire during posting.
+                if asked == 0 { #expect(OwnWindows.pillYields) }
                 asked += 1
                 return yields && asked > 2 ? [app] : [pill, app]
             }
             let out = ex.execute(.click(x: 150, y: 150, button: .left, count: 1), mapping: m)
             #expect(out.ok == yields && poster.log.isEmpty == !yields)
-            #expect(OwnWindows.pillYields)
+            #expect(asked > 0)
         }
     }
 
@@ -1694,5 +1848,283 @@ import Testing
         )
         let out = ex.axType("hello", field: okField, planned: [])
         #expect(out?.ok == true && out?.via == "ax-value")
+    }
+
+    // MARK: Background type verification and re-focus fallback
+
+    @Test func backgroundTypeFallbackVerifiesTheFieldReceivedTheText() {
+        final class TypingPoster: EventPoster {
+            var value: String?
+            var targets: [PostTarget] = []
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                targets.append(target)
+                if e.kind == .unicode, let t = e.text { value = (value ?? "") + t }
+            }
+        }
+        let poster = TypingPoster()
+        poster.value = "Draft: "
+        let ex = Executor(mode: .background, poster: poster)
+        ex.axTypeSettleTimeout = 0.03
+        ex.axTypeSleep = { _ in }
+        let field = Executor.AXTextField(
+            readValue: { poster.value },
+            isSettable: { _ in false },
+            set: { _, _ in false }
+        )
+        let planned = [OSEvent(.unicode, text: "Hi")]
+        let cursor = CGPoint(x: 12, y: 34)
+        let out = ex.backgroundTypeFallback("Hi", planned: planned, pid: 42, field: field, cursor: cursor)
+        #expect(out.ok && out.via == "pid-events")
+        #expect(out.postedAt != nil && out.planned == planned && out.cursor == cursor)
+        #expect(out.observed["pid"] == "42" && out.observed["value"] == "Draft: Hi")
+        #expect(poster.targets == [.process(42)] && poster.value == "Draft: Hi")
+    }
+
+    @Test func backgroundTypeFallbackFailsWhenValueIsUnchangedOrNoFieldExists() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+        var reads = 0
+        let field = Executor.AXTextField(
+            readValue: { reads += 1; return "Draft: " },
+            isSettable: { _ in false },
+            set: { _, _ in false }
+        )
+        let planned = [OSEvent(.unicode, text: "Hi")]
+        let unchanged = ex.backgroundTypeFallback("Hi", planned: planned, pid: 42, field: field)
+        #expect(!unchanged.ok && unchanged.error == "type_not_delivered" && unchanged.via == "pid-events")
+        #expect(unchanged.postedAt != nil && unchanged.planned == planned)
+        #expect(unchanged.observed["pid"] == "42")
+        #expect(reads >= 2)  // read before posting and polled after
+        #expect(poster.log.count == 1 && poster.log[0].1 == .process(42))
+
+        let noField = ex.backgroundTypeFallback("Hi", planned: planned, pid: 42, field: nil)
+        // No field to read: unconfirmed, not ok-and-proven and not failed
+        // (keys for Calculator need no field); the brain judges the screen.
+        #expect(noField.ok && noField.error == nil && noField.via == "pid-events")
+        #expect(noField.observed["confirm"] == Executor.unconfirmed)
+        #expect(poster.log.count == 2)
+        #expect(unchanged.observed["detail"]?.contains("did not change") == true)
+        #expect(noField.observed["detail"]?.contains("no readable text field") == true)
+    }
+
+    @Test func backgroundTypeFallbackChecksTheTextBeforeATrailingLineBreak() {
+        // A single-line field ends editing on the line break: the value holds
+        // the text without it, and that counts as delivered.
+        final class SubmitPoster: EventPoster {
+            var value = ""
+            func post(_ e: OSEvent, to target: PostTarget) throws {
+                if e.kind == .unicode, let t = e.text { value += t.filter { !$0.isNewline } }
+            }
+        }
+        let poster = SubmitPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+        let field = Executor.AXTextField(readValue: { poster.value }, isSettable: { _ in false }, set: { _, _ in false })
+        let submitted = ex.backgroundTypeFallback("cats\n", planned: [OSEvent(.unicode, text: "cats\n")], pid: 42, field: field)
+        #expect(submitted.ok && submitted.via == "pid-events" && submitted.observed["value"] == "cats")
+
+        // Only a line break: nothing to read back, the posted events stand.
+        let newline = ex.backgroundTypeFallback("\r\n", planned: [OSEvent(.unicode, text: "\r\n")], pid: 42, field: field)
+        #expect(newline.ok && newline.via == "pid-events")
+
+        // Text before the line break that never arrived still fails.
+        poster.value = "x"
+        let lost = ex.backgroundTypeFallback("dogs\n", planned: [], pid: 42, field: field)
+        #expect(!lost.ok && lost.error == "type_not_delivered")
+        #expect(Executor.textToVerify("a\nb\n\n") == "a\nb" && Executor.textToVerify("\n").isEmpty)
+    }
+
+    @Test func backgroundTypeFallbackWaitsLongerForLongTextThatLandsLate() {
+        // Chromium/Electron apply posted keys asynchronously: a long text shows
+        // up in AXValue well after the 0.2 s AX settle window. The fallback
+        // waits about 1 s plus a little per event, and stops once it is seen.
+        let text = String(repeating: "The quick brown fox. ", count: 20)
+        let planned = text.map { OSEvent(.unicode, text: String($0)) }
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        var slept = 0
+        ex.axTypeSleep = { slept += Int($0) }
+        var reads = 0
+        let field = Executor.AXTextField(
+            readValue: {
+                reads += 1
+                // Read 1 is "before"; the value lands about 0.6 s after posting.
+                return reads > 61 ? text : ""
+            },
+            isSettable: { _ in false },
+            set: { _, _ in false }
+        )
+        let out = ex.backgroundTypeFallback(text, planned: planned, pid: 42, field: field)
+        #expect(out.ok && out.via == "pid-events" && out.observed["value"] == text)
+        #expect(slept == 600_000)  // returned at the first read that saw the text
+        #expect(slept > Int(ex.axTypeSettleTimeout * 1_000_000))
+
+        // The window grows with the characters typed and is capped: 2000 reach 5 s.
+        #expect(abs(ex.fallbackSettleTimeout(characters: 0) - 1.0) < 1e-9)
+        #expect(abs(ex.fallbackSettleTimeout(characters: 1000) - 3.0) < 1e-9)
+        #expect(abs(ex.fallbackSettleTimeout(characters: 2000) - 5.0) < 1e-9)
+        #expect(ex.fallbackSettleTimeout(characters: 100_000) == ex.fallbackSettleMax)
+
+        // Text that never lands still fails once the scaled window runs out.
+        slept = 0
+        let never = Executor.AXTextField(readValue: { "" }, isSettable: { _ in false }, set: { _, _ in false })
+        let lost = ex.backgroundTypeFallback(text, planned: planned, pid: 42, field: never)
+        #expect(!lost.ok && lost.error == "type_not_delivered")
+        #expect(slept == Int((ex.fallbackSettleTimeout(characters: text.utf16.count) * 100).rounded()) * 10_000)
+    }
+
+    @Test func backgroundTypeFallbackScalesItsWaitByCharactersNotPostedEvents() {
+        // 2000 characters posted as one event: the window follows the text
+        // (5 s), not the single event (1 s).
+        let text = String(repeating: "a", count: 2000)
+        let planned = [OSEvent(.unicode, text: text)]
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        var slept = 0
+        ex.axTypeSleep = { slept += Int($0) }
+        let never = Executor.AXTextField(readValue: { "" }, isSettable: { _ in false }, set: { _, _ in false })
+        let lost = ex.backgroundTypeFallback(text, planned: planned, pid: 42, field: never)
+        #expect(!lost.ok && lost.error == "type_not_delivered")
+        #expect(slept == 500 * 10_000)  // 5 s of 10 ms polls
+        // UTF-16 units, the way the keys go out: 1000 emoji count as 2000.
+        #expect(abs(ex.fallbackSettleTimeout(characters: String(repeating: "👍", count: 1000).utf16.count) - 5.0) < 1e-9)
+    }
+
+    final class SendPoster: EventPoster {
+        var value: String
+        let cleared: String
+        init(_ v: String, cleared: String) { value = v; self.cleared = cleared }
+        func post(_ e: OSEvent, to target: PostTarget) throws {
+            if e.kind == .unicode, let t = e.text, t.contains(where: \.isNewline) { value = cleared }
+            else if let t = e.text { value += t }
+        }
+    }
+
+    @Test func backgroundTypeFallbackTreatsAFieldThatHeldTextAndClearedAsSent() {
+        // A chat field sends the message on the line break and clears itself:
+        // a field that held text before and is empty now changed, so it sent.
+        for (before, cleared) in [("Draft: ", ""), ("old", " \u{00A0}\r\n")] {
+            let poster = SendPoster(before, cleared: cleared)
+            let ex = Executor(mode: .background, poster: poster)
+            ex.axTypeSleep = { _ in }
+            let field = Executor.AXTextField(readValue: { poster.value }, isSettable: { _ in false }, set: { _, _ in false })
+            let out = ex.backgroundTypeFallback("msg\n", planned: [OSEvent(.unicode, text: "msg"), OSEvent(.unicode, text: "\n")],
+                                                pid: 42, field: field)
+            #expect(out.ok && out.via == "pid-events" && out.observed["confirm"] == nil)
+            #expect(out.observed["detail"]?.contains("cleared") == true)
+        }
+
+        // Without a trailing line break an empty field is still a failure.
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSleep = { _ in }
+        let empty = Executor.AXTextField(readValue: { "" }, isSettable: { _ in false }, set: { _, _ in false })
+        let out = ex.backgroundTypeFallback("msg", planned: [OSEvent(.unicode, text: "msg")], pid: 42, field: empty)
+        #expect(!out.ok && out.error == "type_not_delivered")
+        // A field that keeps unrelated text after "msg\n" did not send it.
+        let stuck = Executor.AXTextField(readValue: { "Draft: " }, isSettable: { _ in false }, set: { _, _ in false })
+        let notSent = ex.backgroundTypeFallback("msg\n", planned: [OSEvent(.unicode, text: "msg\n")], pid: 42, field: stuck)
+        #expect(!notSent.ok && notSent.error == "type_not_delivered")
+    }
+
+    @Test func backgroundTypeFallbackNeverCallsAnEmptyBoxThatStayedEmptySent() {
+        // Review of #259: "msg\n" into an empty chat box that never got
+        // the keys must not come back ok as "cleared, treated as sent".
+        let ex = Executor(mode: .background, poster: RecordingPoster())  // keys go nowhere
+        var slept = 0
+        ex.axTypeSleep = { slept += Int($0) }
+        for empty in ["", "\n"] {
+            slept = 0
+            let field = Executor.AXTextField(readValue: { empty }, isSettable: { _ in false }, set: { _, _ in false })
+            let out = ex.backgroundTypeFallback("msg\n", planned: [OSEvent(.unicode, text: "msg\n")], pid: 42, field: field)
+            #expect(out.observed["detail"]?.contains("treated as sent") != true)
+            // It cannot be told apart from a fast send (below): unconfirmed,
+            // after the whole window, never ok-as-sent.
+            #expect(out.observed["confirm"] == Executor.unconfirmed)
+            #expect(slept == Int((ex.fallbackSettleTimeout(characters: 4) * 100).rounded()) * 10_000)
+        }
+    }
+
+    @Test func backgroundTypeFallbackReportsAFastSendFromAnEmptyBoxAsUnconfirmed() {
+        // A real send that clears an empty box before the first read looks
+        // exactly like keys that never arrived. The lead decided: neither
+        // ok nor failed. The ack is ok (the keys went out, nothing to undo)
+        // and carries confirm "unconfirmed", so the brain does not retype it
+        // blindly (that would send the message twice).
+        for cleared in ["", "\n"] {
+            let poster = SendPoster("", cleared: cleared)
+            let ex = Executor(mode: .background, poster: poster)
+            ex.axTypeSleep = { _ in }
+            let field = Executor.AXTextField(readValue: { poster.value }, isSettable: { _ in false }, set: { _, _ in false })
+            let out = ex.backgroundTypeFallback("msg\n", planned: [OSEvent(.unicode, text: "msg"), OSEvent(.unicode, text: "\n")],
+                                                pid: 42, field: field)
+            #expect(out.ok && out.error == nil && out.via == "pid-events")
+            #expect(out.observed["confirm"] == "unconfirmed")
+            #expect(out.observed["detail"]?.contains("may have been sent") == true)
+            guard case .object(let wire) = out.observedJSON else { Issue.record("observed is not an object"); return }
+            #expect(wire["confirm"] == .string("unconfirmed"))
+        }
+
+        // The text seen on a poll before the box cleared confirms it: ok.
+        var reads = 0
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSleep = { _ in }
+        let flash = Executor.AXTextField(
+            readValue: {
+                reads += 1
+                return reads == 2 ? "msg" : ""  // read 1 is "before"
+            },
+            isSettable: { _ in false }, set: { _, _ in false })
+        let seen = ex.backgroundTypeFallback("msg\n", planned: [OSEvent(.unicode, text: "msg\n")], pid: 42, field: flash)
+        #expect(seen.ok && seen.observed["confirm"] == nil && seen.observed["value"] == "msg")
+    }
+
+    @Test func backgroundTypeFallbackTrustsSecureFieldWithoutReadingItsValue() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        var reads = 0
+        let secure = Executor.AXTextField(
+            isSecure: true,
+            readValue: { reads += 1; return "secret" },
+            isSettable: { _ in false },
+            set: { _, _ in false },
+            summary: { ["role": "AXTextField", "value": "secret"] }
+        )
+        let out = ex.backgroundTypeFallback("secret", planned: [OSEvent(.unicode, text: "secret")],
+                                            pid: 42, field: secure)
+        #expect(out.ok && out.via == "pid-events")
+        #expect(reads == 0)
+        #expect(out.observed["value"] == nil)
+        #expect(!out.observed.values.contains { $0.contains("secret") })
+    }
+
+    @Test func backgroundAXTypeRefocusesLastFocusedFieldAndRetriesOnce() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        var focused = false
+        var focusCalls = 0
+        var value = ""
+        var sets = 0
+        let field = Executor.AXTextField(
+            readValue: { value },
+            isSettable: { _ in focused },
+            set: { attr, text in
+                guard focused else { return false }
+                sets += 1
+                if attr == kAXSelectedTextAttribute { value += text }
+                return true
+            },
+            isFocused: { focused },
+            focus: { focusCalls += 1; focused = true; return true }
+        )
+        let out = ex.backgroundAXType("Hi", focusedField: nil, lastFocusedField: field, planned: [])
+        #expect(out?.ok == true && out?.via == "ax-insert")
+        #expect(focusCalls == 1 && sets == 1 && value == "Hi")
+
+        // A field that is already focused is not re-focused.
+        focusCalls = 0
+        value = ""
+        let again = ex.backgroundAXType("Yo", focusedField: field, lastFocusedField: nil, planned: [])
+        #expect(again?.ok == true)
+        #expect(focusCalls == 0 && value == "Yo")
     }
 }

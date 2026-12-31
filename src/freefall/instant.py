@@ -1,6 +1,8 @@
 """Instant commands: a small English grammar matched before any model call.
 
     open <app or folder>       -> open "<name>"
+    open <pane> settings       -> open "<pane> Settings" (macOS)
+    search <site> for <query>  -> open a fixed search URL
     scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
@@ -36,6 +38,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote_plus
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
@@ -51,6 +54,43 @@ MAX_NOTCHES = 30
 MAX_OPEN_CHARS = 60
 PAGE_FRACTION = 0.85  # a page: this much of the frame height, so a little context stays
 MAX_PAGES = 10
+
+# Only the query is user text. The origin, path and parameter are fixed.
+_SEARCH_URL = {
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "google": "https://www.google.com/search?q=",
+    "github": "https://github.com/search?q=",
+    "wikipedia": "https://en.wikipedia.org/wiki/Special:Search?search=",
+}
+# The Mac executor resolves these exact names in System Settings. Raw custom
+# schemes remain invalid in the parser, including in model-written lines.
+_PANES = {
+    name.lower(): name
+    for name in (
+        "Accessibility",
+        "Appearance",
+        "Bluetooth",
+        "Displays",
+        "Keyboard",
+        "Mouse",
+        "Notifications",
+        "Privacy & Security",
+        "Sound",
+        "Trackpad",
+        "Wallpaper",
+        "Wi-Fi",
+    )
+}
+_PANES.update(
+    {
+        "wifi": "Wi-Fi",
+        "wi fi": "Wi-Fi",
+        "wi‑fi": "Wi-Fi",
+        "display": "Displays",
+        "privacy": "Privacy & Security",
+        "privacy and security": "Privacy & Security",
+    }
+)
 
 # Words that make a phrase a task for the model rather than an instant command.
 _TASKY = re.compile(
@@ -69,18 +109,16 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
-    re.I,
 )
 _NUM = {"a": 1, "one": 1, "1": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _PAGE_SCROLL = re.compile(
     r"^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?"
     r"(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|one|two|three|four|five|\d{1,2})\s+(?:full\s+|whole\s+|entire\s+)?)"
     r"(?:page|screen)s?$",
-    re.I,
 )
-_PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
-_ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
-_TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
+_PAGE_KEY = re.compile(r"^page\s+(up|down)$")
+_ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$")
+_TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$")
 _SWITCH = re.compile(r"^switch\s+to\s+(.+)$", re.I)
 # "switch to <these>" is not an app: it stays with the model. Any other name
 # no app or folder has goes to the planner too (Session.switch_fallback).
@@ -90,8 +128,8 @@ _NOT_AN_APP = frozenset(
     | {"incognito", "fullscreen", "full", "split", "dark", "light", "english", "language", "keyboard", "layout"}
     | {"drive", "background", "guide", "private", "dry-run", "it", "this", "that", "them", "him", "her"}
 )
-_ZOOM = re.compile(r"^zoom\s+(in|out)$", re.I)
-_CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$", re.I)
+_ZOOM = re.compile(r"^zoom\s+(in|out)$")
+_CLICK = re.compile(r"^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$")
 # Common app shortcuts, English and Spanish, by exact phrasing only: anything
 # longer ("find Jev on this page", "go back to the inbox") goes to the model.
 # Each is one key chord, so nothing is typed and no text field is involved.
@@ -110,7 +148,7 @@ _SHORTCUT_PHRASES = {
     "new_tab": r"(?:open\s+)?(?:a\s+)?new\s+tab|(?:abr[ea]\s+)?(?:una\s+)?nueva\s+pesta[nñ]a",
     "undo": r"undo(?:\s+(?:that|it|this))?|deshac(?:er|e)(?:\s+eso)?",
 }
-_SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$", re.I)
+_SHORTCUT = re.compile("^(?:" + "|".join(f"(?P<{name}>{rx})" for name, rx in _SHORTCUT_PHRASES.items()) + ")$")
 # These keys mean something else outside a browser: cmd+r is Run in Xcode and
 # Reply in Mail, cmd+[ outdents in code editors, cmd+t opens the Fonts panel
 # in Mail, cmd+f finds in the source, not on a page. They run locally only
@@ -176,7 +214,6 @@ def _shortcut_keys(name: str, platform: str | None) -> tuple[str, ...]:
 _REPEAT = re.compile(
     r"^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|more)"
     r"|((?:a\s+)?(?:little|tiny|bit|wee)(?:\s+bit)?\s+more))$",
-    re.I,
 )
 
 
@@ -201,6 +238,8 @@ class Intent:
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
     switch: bool = False  # open: said as "switch to <name>" (a name no app has goes to the planner)
+    local: bool = False  # open: said with an explicit app/application/folder qualifier (no site fallback)
+    direct: bool = False  # a fixed search endpoint or a named Settings pane
     element: int = 0  # element: the id of that control in the element table
 
 
@@ -213,12 +252,15 @@ def _quoted(s: str) -> str | None:
     return None
 
 
-def _open_name(rest: str) -> str | None:
-    """The app or folder name in `open <rest>` or `switch to <rest>`, or None
+def _open_target(rest: str) -> tuple[str, bool, bool] | None:
+    """The app or folder name in `open <rest>` or `switch to <rest>`, with
+    flags for explicit `app`/`application` and `folder` qualifiers, or None
     when it reads like a task, a link or something that is not a name."""
     name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-    name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
-    name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
+    name, app_n = re.subn(r"\s(app|application)$", "", name, flags=re.I)
+    name = name.strip()
+    name, folder_n = re.subn(r"\sfolder$", "", name, flags=re.I)
+    name = name.strip()
     if (
         not name
         or len(name) > MAX_OPEN_CHARS
@@ -229,7 +271,7 @@ def _open_name(rest: str) -> str | None:
         or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
     ):
         return None
-    return name
+    return name, app_n > 0, folder_n > 0
 
 
 def _home_folder(home: Path, name: str) -> str | None:
@@ -250,6 +292,22 @@ def _home_folder(home: Path, name: str) -> str | None:
     except OSError:
         return None
     return None
+
+
+def _task_between_quotes(body: str, mark: str) -> bool:
+    # Ignore escapes and word apostrophes only for this check.
+    body = re.sub(r"\\.", "", body)
+    if mark == "“":
+        body = body.replace("”", mark)
+    elif mark == "'":
+        body = re.sub(r"(?<=\w)'(?=\w)", "", body)
+
+    # With the outer quotes removed, only the first and last marks can
+    # separate two values. Searching every gap would split 'Say "yes" and "no"'.
+    _, _, tail = body.partition(mark)
+    gap, _, _ = tail.rpartition(mark)
+    separators = " ,;:!?"
+    return bool(gap and gap[0] in separators and gap.endswith(" ") and _TASKY.match(gap.lstrip(separators)))
 
 
 def match(
@@ -279,6 +337,22 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if search := re.fullmatch(r"search\s+(youtube|google|github|wikipedia)\s+for\s+(.+)", request, re.I | re.ASCII):
+        query = search[2].strip()
+        if (
+            not query
+            or not query.isprintable()
+            or re.search(
+                r"\b(?:then|and\s+(?:open|click|play|send|show|tell|find|summarize|download|type|press|delete|buy|pay|submit))\b|;",
+                query,
+                re.I,
+            )
+        ):
+            return None
+        url = _SEARCH_URL[search[1].lower()] + quote_plus(query)
+        if len(url) <= MAX_LINK_CHARS:
+            return Intent("open", text=url, direct=True)
+        return None
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
@@ -332,6 +406,8 @@ def match(
     if verb == "type" and rest:
         q = _quoted(rest)
         if q is not None:
+            if _task_between_quotes(q, rest[0]):
+                return None
             body = q
         else:
             # Unquoted: literal text only when it does not read like a task
@@ -344,23 +420,36 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
-        name = _open_name(rest)
-        if not name:
+        if resolve_platform(platform) == "macos" and rest.lower().endswith(" settings"):
+            pane = rest.lower().removeprefix("the ").removesuffix(" settings")
+            if pane in _PANES:
+                return Intent("open", text=f"{_PANES[pane]} Settings", local=True, direct=True)
+        parsed = _open_target(rest)
+        if parsed is None:
             return None
+        name, is_app, is_folder = parsed
+        if is_app and name.casefold() in _CLIENT_FOLDERS and resolve_platform(platform) == "macos":
+            # "open the Home app": the Mac client opens the home folder for
+            # a bare "Home" (OpenTarget.foldersFirst): keep the word.
+            return Intent("open", text=f"{name} app", local=True)
         # "open my Projects folder": ~/Projects when that folder exists (open only, not switch).
-        said = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-        said = re.sub(r"\s(app|application)$", "", said, flags=re.I).strip()
-        folder = re.search(r"\sfolder$", said, flags=re.I) is not None
-        if folder and home is not None and (found := _home_folder(home, name)):
-            return Intent("open", text="~/" + found)
-        return Intent("open", text=name)
+        if is_folder and home is not None and (found := _home_folder(home, name)):
+            return Intent("open", text="~/" + found, local=True)
+        if is_folder and name.casefold() in _CLIENT_FOLDERS and resolve_platform(platform) == "macos":
+            # The Mac client opens the app for a name that is both an app
+            # and a home folder ("Music", "Home"), the folder only for
+            # "<name> folder" (OpenTarget.resolve): keep the word.
+            return Intent("open", text=f"{name} folder", local=True)
+        return Intent("open", text=name, local=is_app or is_folder)
 
     # "switch to Safari": the app, as `open` (it opens the app or switches
     # to it). Tabs, windows, modes and the like go to the model.
     if (to := _SWITCH.match(s)) and not _TAB.match(low):
-        name = _open_name(to[1])
-        if name and "." not in name and "/" not in name and not set(name.lower().split()) & _NOT_AN_APP:
-            return Intent("open", text=name, switch=True)
+        parsed = _open_target(to[1])
+        if parsed is not None:
+            name, is_app, is_folder = parsed
+            if "." not in name and "/" not in name and not set(name.lower().split()) & _NOT_AN_APP:
+                return Intent("open", text=name, switch=True, local=is_app or is_folder)
         return None
 
     m = _SCROLL.match(low)
@@ -381,7 +470,12 @@ def match(
         sign = 1 if m.group(1) == "down" else -1
         if m.group(2):
             return Intent("scroll", pages=sign * 0.5)
-        n = _NUM.get(m.group(3)) or int(m.group(3))
+        word = m.group(3)
+        n = _NUM.get(word)
+        if n is None:
+            if not word.isdecimal():
+                return None
+            n = int(word)
         if not 1 <= n <= MAX_PAGES:
             return None
         return Intent("scroll", pages=float(sign * n))
@@ -437,9 +531,7 @@ def match(
     return None
 
 
-# "press Save", "click Send": one control by its name. Idea credited to Dardo
-# (github.com/manurueda/dardo, MIT), which presses a control the user names
-# when exactly one in the window has that name; this is our own code.
+# "press Save", "click Send": exactly one control in the window must match.
 _NAMED = re.compile(r"^(press|click)\s+(.+)$", re.I | re.S)
 MAX_NAME_CHARS = 60
 MAX_NAME_WORDS = 6

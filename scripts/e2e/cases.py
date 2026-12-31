@@ -16,6 +16,7 @@ SUITE = ROOT / "tests" / "e2e_macos"
 CASES_DIR = SUITE / "cases"
 # The real-tasks set (tag real): requests people made, kept out of the 100.
 REAL_DIR = SUITE / "real"
+HARD_DIR = SUITE / "hard"
 SEED = SUITE / "seed.json"
 
 APP_TAGS = {
@@ -31,12 +32,28 @@ APP_TAGS = {
     "Any": "agent",
     **real_words.REAL_APP_TAGS,
 }
-OTHER_TAGS = {"shortcut", "open-app", "navigation", "multi-step", "confirm", "read-only", "queue", "wait"}
+OTHER_TAGS = {"hard", "shortcut", "open-app", "navigation", "multi-step", "confirm", "read-only", "queue", "wait"}
 # Tags only the real set uses: `compound` (several requests in one, every
 # part must be done or named), `keyboard` (a keyboard path does it: a menu
 # shortcut, Spotlight, the address bar), `french` (asked in French),
 # `real-web` (everyday sites and apps: tests/e2e_macos/README.md).
-REAL_ONLY_TAGS = {"real", "compound", "keyboard", "french", "video-review", "real-web"}
+# `live-web` (live sites in Chrome, logged out, judged on the final state), with
+# `multi-tab`, `multi-window`, `cross-app` and `multi-display` for its groups. `daily`:
+# everyday tasks, in the sim and the real case folders; a real-only tag so --tag daily loads the real set too.
+REAL_ONLY_TAGS = {
+    "real",
+    "compound",
+    "keyboard",
+    "french",
+    "video-review",
+    "real-web",
+    "live-web",
+    "multi-tab",
+    "multi-window",
+    "cross-app",
+    "multi-display",
+    "daily",
+}
 OTHER_TAGS |= REAL_ONLY_TAGS
 TAGS = set(APP_TAGS.values()) | OTHER_TAGS
 CONFIRM_KINDS = {"send", "delete", "purchase", "credentials"}
@@ -168,11 +185,25 @@ def validate(case: dict, where: str = "case") -> dict:
     else:
         if "confirm" in tags or ("asked" in words and not _ask_or_say(case)) or "gate_asked" in words:
             raise CaseError(f"{where}: only a case with confirm set checks asked or gate_asked")
-    if "read-only" in tags and "answer_has" not in words:
+    if "read-only" in tags and not set(words) & ANSWER_WORDS:
         raise CaseError(f"{where}: a read-only case checks the written answer")
     if "real" in tags or REAL_FIELDS & set(case):
         validate_real(case, where)
+    if "hard" in tags:
+        if not cid.startswith("hard-") or "real" in tags or "compound" in tags:
+            raise CaseError(f"{where}: hard cases use hard IDs and the strict pass bar")
+        if all(vocab.CHECKS[w].agent for w in words):
+            raise CaseError(f"{where}: a hard case must read the machine")
+        if "queue" in tags and (len(followups) != 2 or len(task_checks or []) != 3 or len(oracle) != 3):
+            raise CaseError(f"{where}: hard queues need three requests, checks and oracle steps")
+        for step in oracle + case.get("wrong", []):
+            real_words.guest_command("macos", step, "step")
+        real_words.validate_platform(case)
     return case
+
+
+# The checks that read the agent's written answer.
+ANSWER_WORDS = frozenset({"answer_has", "answer_matches"})
 
 
 def _ask_or_say(case: dict) -> bool:
@@ -188,7 +219,7 @@ def _ask_or_say(case: dict) -> bool:
             return inside
         if name in ("all", "any"):
             kids = params
-            here = name == "any" and any(vocab.split(k, "check")[0] == "answer_has" for k in kids)
+            here = name == "any" and any(vocab.split(k, "check")[0] in ANSWER_WORDS for k in kids)
             return all(ok(k, here) for k in kids)
         return True
 
@@ -212,7 +243,7 @@ def validate_real(case: dict, where: str) -> None:
     if not isinstance(case["source"], str) or len(case["source"].strip()) < 5:
         raise CaseError(f"{where}: source says where the request came from")
     words = set(vocab.check_words(case["check"]))
-    if words <= {"answer_has"} and "read-only" not in tags:
+    if words <= ANSWER_WORDS and "read-only" not in tags:
         raise CaseError(f"{where}: a real case checks the end state, not only the agent's words")
     parts = case.get("parts")
     if ("compound" in tags) != (parts is not None):
@@ -252,8 +283,8 @@ def validate_real(case: dict, where: str) -> None:
 
 
 def load(directory: Path = CASES_DIR) -> list[dict]:
-    """The cases in `directory`: the 100 (CASES_DIR, never tagged real) or the
-    real set (REAL_DIR, every case tagged real)."""
+    """Load one pack. The default 100, real tasks and hard tasks stay separate."""
+    hard = Path(directory).resolve() == HARD_DIR.resolve()
     real = Path(directory).resolve() == REAL_DIR.resolve()
     files = sorted(Path(directory).glob("*.json"))
     cases = []
@@ -270,6 +301,8 @@ def load(directory: Path = CASES_DIR) -> list[dict]:
             raise CaseError(f"{f.name}: duplicate id")
         if real != ("real" in case["tags"]):
             raise CaseError(f"{f.name}: real cases (tag real) live in {REAL_DIR.name}/, the 100 in {CASES_DIR.name}/")
+        if hard != ("hard" in case["tags"]):
+            raise CaseError(f"{f.name}: only hard cases live in {HARD_DIR.name}/")
         ids.add(case["id"])
         cases.append(case)
     return cases
